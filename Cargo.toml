@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ariadne-core",
+    "crates/ariadne-desktop",
+    "crates/ariadne-agent",
+    "crates/ariadne-tools",
+    "crates/ariadne-tui",
+]
+
+[workspace.package]
+version = "0.1.0-dev"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+authors = ["ITERFORM"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+ariadne-core = { path = "crates/ariadne-core" }
+ariadne-desktop = { path = "crates/ariadne-desktop" }
+ariadne-agent = { path = "crates/ariadne-agent" }
+ariadne-tools = { path = "crates/ariadne-tools" }

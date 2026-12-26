@@ -1,0 +1,28 @@
+# Starter configuration for ariadne-rust-rewrite (aligned with ITERFORM/Ariadne).
+# Target platforms: Windows and Linux (no macOS).
+
+model:
+  base_url: "http://127.0.0.1:8088/v1"
+  name: "ariadne"
+  api_key: ""
+
+agent:
+  max_iterations: 64
+  retry:
+    attempts: 3
+    budget_ms: 60000
+    retry_after_cap_ms: 30000
+
+desktop:
+  enabled: false
+  # Linux default (Podman bind-mount):
+  socket_path: "~/.local/share/ariadne-desktop/run/desktop.sock"
+  # Windows / remote: forward the Linux AF_UNIX socket via SSH or a TCP proxy.
+  timeout_ms: 10000
+
+memory:
+  mazemaker_url: ""
+
+learn:
+  enabled: true
+  shared: true

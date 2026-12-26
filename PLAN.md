@@ -1,0 +1,141 @@
+# Ariadne Rust Rewrite — Plan & Execution Contract
+
+**Project:** `ariadne-rust-rewrite`  
+**Binary:** `ariadne`  
+**Target platforms:** Windows (x86_64) & Linux (x86_64) — TUI + headless + server  
+**Explicitly out of scope (for now):** macOS (may be revisited after v1 parity)  
+**Upstream reference:** `ITERFORM/Ariadne` (C++20, baseline commit `23b7bf6`)  
+**Desktop runtime contract:** `itsXactlY/ariadne-desktop` (`private/desktop`, `PLAN.md` & `docs/desktop/PROTOCOL.md`)
+
+---
+
+## 0. Mission
+
+Rewrite the **host-side** Ariadne agent harness in idiomatic, safe Rust so that:
+
+1. **Windows and Linux are first-class** from day one (no POSIX-only hacks, no `libcurl`/OpenSSL DLL headaches).
+2. **Existing pods and daemons are reused unchanged** — we only build the host binary `ariadne` and its workspace crates.
+3. **Memory, concurrency, and framing bugs are eliminated structurally** using Rust ownership, `Send`/`Sync`, `ArcSwap`, RAII `Drop`, and bounded framing parsers instead of hand-rolled C++ lock-free spinlocks.
+4. **Build and test cycles stay fast** via an incremental Cargo workspace (seconds instead of 20–25 minute whole-target C++ rebuilds).
+
+---
+
+## 1. Non-Negotiable Boundaries
+
+### 1.1 Reuse existing pods (do NOT rewrite them)
+
+| Existing Component | Lives In | Role | Our Responsibility |
+|---|---|---|---|
+| `desktopd` pod (`ariadne-desktop`) | Rootless Podman (C++20, Xvfb, i3, XTEST, XShm, x11vnc) | Isolated Linux desktop | Implement `DesktopRuntimeClient` against `PROTOCOL.md` v1 |
+| Inference engine (`strata` / `limbo` / OpenAI `/v1`) | Separate process/host | LLM serving | Speak OpenAI-compatible `/v1` HTTP/SSE |
+| MazeMaker pod | Separate service/pod | Long-term memory & recall | HTTP/MCP client integration |
+| MCP servers | External processes/URLs | Extended tools | Standard MCP client |
+
+See [docs/PODS.md](docs/PODS.md) for connection defaults, socket paths, and invariants.
+
+### 1.2 Concurrency & safety guidelines
+
+Unlike the original C++20 repo's "no `std::mutex`" rule (which forced fragile hand-rolled spinlocks), Rust uses standard, idiomatic primitives:
+
+- Prefer immutable snapshots (`arc_swap::ArcSwap`) on hot read paths (catalogue, config, overlay).
+- Use `std::sync::Mutex` / `parking_lot::Mutex` or channels (`crossbeam` / `tokio::sync`) where serialization is actually needed — **no hand-rolled spinlocks**.
+- Check frame/payload lengths **before allocating**, always.
+- Never silently truncate protocol frames or ignore write/record errors.
+- Avoid `unsafe` outside narrow OS interop crates (`windows-sys`, `libc`, `ratatui`/`crossterm`).
+
+### 1.3 Single executable name
+
+The shipped CLI/TUI executable is named **`ariadne`** (`crates/ariadne-tui` `[[bin]] name = "ariadne"`). All subsystems live in library crates inside this workspace so future entrypoints (headless agent, skills CLI, server) share 100% of the logic and tool schemas with zero duplication.
+
+---
+
+## 2. Workspace Architecture
+
+```text
+ariadne-rust-rewrite/
+├── Cargo.toml
+├── PLAN.md
+├── README.md
+├── CHANGELOG.md
+├── docs/
+│   └── PODS.md
+├── crates/
+│   ├── ariadne-core/      # Message model, tool calls, images, config, home paths, errors
+│   ├── ariadne-desktop/   # desktopd v1 framing, envelopes, error codes, action states, client
+│   ├── ariadne-agent/     # Agent loop, OpenAI /v1 SSE client, retry ladder, TapeWindow
+│   ├── ariadne-tools/     # ToolRegistry, ToolGate, fs/patch/shell/vision/mcp/desktop tool factories
+│   └── ariadne-tui/       # `ariadne` binary (ratatui + crossterm TUI, CLI flags, serve/gateway hooks)
+└── examples/
+    └── config.yaml
+```
+
+Planned future crates (added when their milestone begins):
+
+- `ariadne-context` — epoch/prefix-stable context tape, watermarks, recall, MazeMaker client
+- `ariadne-know` — BM25F, skill/memory catalogue, router (`rayon` parallel indexing)
+- `ariadne-learn` — cross-platform file-locked journal (`fs4`), compaction, overlay
+- `ariadne-net` — OpenAI-compatible `--serve` HTTP API (`axum`), device gateway, cron runner
+
+---
+
+## 3. Milestones
+
+### Phase 0 — Foundation & Contracts *(current)*
+- [x] Create Cargo workspace producing `ariadne` binary
+- [x] Establish `PLAN.md`, `README.md`, `CHANGELOG.md`, `docs/PODS.md`
+- [x] Port core wire types (`Message`, `ToolCall`, `ImageRef`, `collapse_system_messages`, `extract_tool_images`, `drop_image_parts`) in `ariadne-core`
+- [x] Implement `desktopd` protocol v1 framing, envelopes, size limits, error codes, action states, and client trait in `ariadne-desktop`
+- [x] Port `TapeWindow` and `parse_window_refusal` in `ariadne-agent`
+- [x] Implement `ToolRegistry` seam + `desktop_*` schema definitions in `ariadne-tools`
+- [x] Minimal runnable `ariadne` CLI (`--version`, `--help`, `status`, `desktop-ping`)
+
+### Phase 1 — Core MVP (Target: 3–5 weeks)
+- [ ] YAML config loader (`examples/config.yaml` compatible) + `--home` / `DD_HOME` resolution
+- [ ] OpenAI-compatible `/v1` streaming client (`reqwest` with `rustls`) + retry classification
+- [ ] Single `Agent::run` loop shared by TUI and headless mode
+- [ ] Core tools with Windows + Linux parity:
+  - `fs_read`, `fs_write`, `patch_apply` (bounded reads, symlink-safe handling on both OSes)
+  - `shell` (Linux process groups / Windows Job Objects, secret env filtering)
+  - `vision` (`[[IMAGE ...]]` marker extraction & MIME sniff)
+- [ ] `ratatui` + `crossterm` TUI (streaming output, markdown via `pulldown-cmark`, tool cards, interrupt)
+- [ ] Live `UnixStream` transport in `ariadne-desktop` (Linux) + TCP/SSH-forward transport option (Windows & remote hosts)
+
+### Phase 2 — Parity with C++ Ariadne (Target: 2.5–4 months)
+- [ ] `ariadne-context`: prefix-stable epochs, KV watermarks, MazeMaker pod integration
+- [ ] `ariadne-tools`: MCP client (HTTP/SSE + header CTL sanitization + schema cache), `url_safety`, `website_policy`, `delegate_task`
+- [ ] `ariadne-know`: BM25F skill/memory catalogue, router, triggers, tripwires
+- [ ] `ariadne-learn`: multi-instance safe ledger using OS file locks (`fs4`), atomic writes, explicit error propagation (fixing C++ `23b7bf6`'s ignored `record()` return value)
+- [ ] `ariadne-net`: `--serve` OpenAI-compatible endpoint, device gateway (constant-time auth), cron scheduler
+
+### Phase 3 — Hardening & Tests (Target: 4–6 months)
+- [ ] Behavioral parity tests against `ITERFORM/Ariadne` fixtures
+- [ ] Cross-platform CI matrix (`x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc`)
+- [ ] Multi-instance shared-ledger soak tests
+- [ ] Optional `#[cfg(unix)]` `limbo` integration if needed (otherwise keep external)
+
+---
+
+## 4. Known Upstream Issues NOT to Carry Over
+
+From the review of `ITERFORM/Ariadne@23b7bf6`:
+
+1. **Ignored write failures in `Ledger::merge_into_main()`** — never delete `PENDING_MERGE` unless every replayed record returns `Ok`.
+2. **Stale published stats in `Ledger::catch_up_locked()`** — always publish after adopting a newer snapshot even when `peer_recs == 0`.
+3. **Reader-count / spinlock deadlocks (`warmth.cpp`)** — never use raw counter increments without RAII `Drop`, and never hand-roll spinlocks.
+4. **Cached `getpid()` across `fork()` (`logbook.cpp`)** — use `tracing` / `std::process::id()` cleanly.
+5. **Dead dangling-symlink branch (`fs_tools.cpp`)** — explicitly choose and document symlink policy per OS.
+6. **IPv4-mapped IPv6 IMDS bypass (`url_safety.cpp`)** — normalize with `std::net::IpAddr::to_canonical()` before checking link-local/private ranges.
+
+---
+
+## 5. Desktop Protocol Invariants (`desktopd` v1)
+
+Summary from `docs/desktop/PROTOCOL.md` (source of truth stays in `ariadne-desktop`):
+
+1. 8-byte little-endian header: `metadata_length: u32`, `binary_length: u32`, followed by UTF-8 JSON metadata and optional binary payload.
+2. Limits checked **before allocation**: metadata ≤ `1 MiB`, binary ≤ `8 MiB`, whole frame ≤ `8 + 1 MiB + 8 MiB`.
+3. One request per connection; daemon closes after every response.
+4. `protocol_version` must be `1` in both directions.
+5. PNGs ride the binary channel only (on `desktop_snapshot`) — never base64-in-JSON.
+6. Mutating actions return `REJECTED | DISPATCHED | EXECUTED | VERIFIED | FAILED | UNKNOWN` (`DISPATCHED` ≠ `VERIFIED`).
+7. `desktop_click` and `desktop_scroll` require matching `capture_id` + `revision`; stale grounding returns `stale_session`.
