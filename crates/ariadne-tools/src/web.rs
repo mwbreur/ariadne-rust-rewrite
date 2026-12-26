@@ -1,0 +1,327 @@
+//! SSRF-hardened `web_fetch` tool.
+//!
+//! Validates scheme (`http`/`https` only), blocks metadata hostnames, resolves
+//! addresses and normalizes via `IpAddr::to_canonical()` (so IPv4-mapped IPv6
+//! like `::ffff:169.254.169.254` is unwrapped and caught), and disables HTTP
+//! redirects so a redirect target cannot bypass the check.
+
+use std::io::Read;
+use std::net::{IpAddr, Ipv6Addr, ToSocketAddrs};
+use std::sync::Arc;
+use std::time::Duration;
+
+use reqwest::redirect::Policy;
+use serde_json::{Value, json};
+
+use crate::ToolEntry;
+
+pub const DEFAULT_WEB_MAX_BYTES: usize = 32 * 1024;
+pub const HARD_WEB_MAX_BYTES: usize = 128 * 1024;
+
+fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || (a == 100 && (64..=127).contains(&b)) // CGNAT 100.64.0.0/10
+                || (a == 192 && b == 0 && c == 2) // TEST-NET-1
+                || (a == 198 && (b == 18 || b == 19)) // benchmarking
+                || (a == 198 && b == 51 && c == 100) // TEST-NET-2
+                || (a == 203 && b == 0 && c == 113) // TEST-NET-3
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_v6_unique_local(v6)
+                || is_v6_unicast_link_local(v6)
+                || is_v6_documentation(v6)
+        }
+    }
+}
+
+fn is_v6_unique_local(v6: Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xfe00) == 0xfc00
+}
+
+fn is_v6_unicast_link_local(v6: Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xffc0) == 0xfe80
+}
+
+fn is_v6_documentation(v6: Ipv6Addr) -> bool {
+    let seg = v6.segments();
+    seg[0] == 0x2001 && seg[1] == 0x0db8
+}
+
+/// Extract `(scheme, host, port)` from an HTTP(S) URL.
+fn parse_url_authority(raw: &str) -> Result<(String, String, u16), String> {
+    let url = raw.trim();
+    if url.is_empty() || url.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return Err("invalid URL".to_owned());
+    }
+    let Some((scheme_raw, rest)) = url.split_once("://") else {
+        return Err("URL must use http:// or https://".to_owned());
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("disallowed URL scheme '{scheme}' (only http/https)"));
+    }
+    let default_port: u16 = if scheme == "https" { 443 } else { 80 };
+
+    let authority_end = rest
+        .find(['/', '\\', '?', '#'])
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    // Strip userinfo using the LAST '@' so `http://good@evil/...` checks `evil`.
+    let hostport = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hp)| hp);
+    if hostport.is_empty() {
+        return Err("URL missing host".to_owned());
+    }
+
+    let (host, port) = if let Some(after_open) = hostport.strip_prefix('[') {
+        let Some((v6, tail)) = after_open.split_once(']') else {
+            return Err("unclosed IPv6 literal in URL".to_owned());
+        };
+        let port = if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>().map_err(|_| "invalid port in URL".to_owned())?
+        } else if tail.is_empty() {
+            default_port
+        } else {
+            return Err("invalid IPv6 authority in URL".to_owned());
+        };
+        (v6.to_ascii_lowercase(), port)
+    } else if let Some((h, p)) = hostport.rsplit_once(':') {
+        let port = p.parse::<u16>().map_err(|_| "invalid port in URL".to_owned())?;
+        (h.to_ascii_lowercase(), port)
+    } else {
+        (hostport.to_ascii_lowercase(), default_port)
+    };
+
+    if host.is_empty() {
+        return Err("URL missing host".to_owned());
+    }
+    Ok((scheme, host, port))
+}
+
+/// Validate a URL against SSRF targets (schemes, metadata names, private/local IPs).
+pub fn is_safe_url(raw: &str) -> Result<(), String> {
+    let (_scheme, host, port) = parse_url_authority(raw)?;
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "metadata.google.internal"
+        || host == "metadata.goog"
+    {
+        return Err(format!("refused host '{host}'"));
+    }
+
+    // Check IP literals directly before attempting DNS resolution.
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_forbidden_ip(ip) {
+            return Err(format!("refused non-public IP '{ip}'"));
+        }
+        return Ok(());
+    }
+
+    let addrs = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?;
+    let mut saw_any = false;
+    for sa in addrs {
+        saw_any = true;
+        if is_forbidden_ip(sa.ip()) {
+            return Err(format!("refused resolved non-public IP '{}'", sa.ip()));
+        }
+    }
+    if !saw_any {
+        return Err(format!("no addresses resolved for '{host}'"));
+    }
+    Ok(())
+}
+
+/// Lightly strip `<script>`, `<style>`, and HTML tags for compact model input.
+pub fn html_to_text(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut stripped = String::with_capacity(html.len());
+    let mut i = 0;
+    let bytes = html.as_bytes();
+    let lb = lower.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let rest = &lb[i..];
+            if rest.starts_with(b"<script")
+                && let Some(end) = lower[i..].find("</script>")
+            {
+                i += end + "</script>".len();
+                stripped.push(' ');
+                continue;
+            }
+            if rest.starts_with(b"<style")
+                && let Some(end) = lower[i..].find("</style>")
+            {
+                i += end + "</style>".len();
+                stripped.push(' ');
+                continue;
+            }
+            if let Some(gt) = html[i..].find('>') {
+                let tag = &lb[i + 1..i + gt];
+                if tag.starts_with(b"br")
+                    || tag.starts_with(b"p")
+                    || tag.starts_with(b"/p")
+                    || tag.starts_with(b"div")
+                    || tag.starts_with(b"/div")
+                    || tag.starts_with(b"li")
+                    || tag.starts_with(b"/h")
+                {
+                    stripped.push('\n');
+                } else {
+                    stripped.push(' ');
+                }
+                i += gt + 1;
+                continue;
+            }
+        }
+        let ch = html[i..].chars().next().unwrap_or(' ');
+        stripped.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let mut out = String::with_capacity(stripped.len());
+    let mut last_nl = false;
+    for line in stripped.lines() {
+        let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            if !last_nl && !out.is_empty() {
+                out.push('\n');
+                last_nl = true;
+            }
+        } else {
+            out.push_str(&collapsed);
+            out.push('\n');
+            last_nl = false;
+        }
+    }
+    out.trim().to_owned()
+}
+
+pub fn fetch_url(url: &str, max_bytes: usize) -> Result<Value, String> {
+    is_safe_url(url)?;
+    let cap = max_bytes.clamp(256, HARD_WEB_MAX_BYTES);
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .redirect(Policy::none())
+        .user_agent(concat!("ariadne-rs/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("web_fetch client error: {e}"))?;
+
+    let resp = client
+        .get(url)
+        .send()
+        .map_err(|e| format!("web_fetch failed: {e}"))?;
+    let status = resp.status().as_u16();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+
+    let mut body = Vec::new();
+    let mut truncated = false;
+    let mut reader = resp.take((cap + 1) as u64);
+    reader
+        .read_to_end(&mut body)
+        .map_err(|e| format!("web_fetch read failed: {e}"))?;
+    if body.len() > cap {
+        body.truncate(cap);
+        truncated = true;
+    }
+
+    let raw_text = String::from_utf8_lossy(&body).into_owned();
+    let final_text = if content_type.to_ascii_lowercase().contains("text/html") {
+        html_to_text(&raw_text)
+    } else {
+        raw_text
+    };
+
+    Ok(json!({
+        "url": url,
+        "status": status,
+        "content_type": content_type,
+        "bytes": body.len(),
+        "truncated": truncated,
+        "body": final_text,
+    }))
+}
+
+pub fn web_tool_entries() -> Vec<ToolEntry> {
+    vec![ToolEntry {
+        name: "web_fetch".to_owned(),
+        toolset: "web".to_owned(),
+        description: "Fetch a public HTTP/HTTPS page (SSRF-guarded, no redirects, bounded bytes)".to_owned(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Public http:// or https:// URL"},
+                "max_bytes": {"type": "integer", "minimum": 256, "maximum": HARD_WEB_MAX_BYTES, "description": "Response byte cap (default 32768)"}
+            },
+            "required": ["url"]
+        }),
+        handler: Some(Arc::new(|args: &Value| {
+            let url = args
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing string 'url'".to_owned())?;
+            let max_bytes = args
+                .get("max_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_WEB_MAX_BYTES as u64) as usize;
+            Ok(fetch_url(url, max_bytes)?.to_string())
+        })),
+    }]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_ssrf_schemes_metadata_and_mapped_ipv6() {
+        assert!(is_safe_url("file:///etc/passwd").is_err());
+        assert!(is_safe_url("gopher://1.1.1.1/").is_err());
+        assert!(is_safe_url("javascript:alert(1)").is_err());
+        assert!(is_safe_url("http://127.0.0.1:8080/v1/models").is_err());
+        assert!(is_safe_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(is_safe_url("http://[::ffff:169.254.169.254]/").is_err());
+        assert!(is_safe_url("http://[::ffff:127.0.0.1]/").is_err());
+        assert!(is_safe_url("http://[::1]/").is_err());
+        assert!(is_safe_url("http://10.0.0.1/").is_err());
+        assert!(is_safe_url("http://192.168.1.15/").is_err());
+        assert!(is_safe_url("http://metadata.google.internal/").is_err());
+        assert!(is_safe_url("http://metadata.goog/").is_err());
+        assert!(is_safe_url("http://1.1.1.1@127.0.0.1/").is_err());
+    }
+
+    #[test]
+    fn allows_public_ip_literal() {
+        assert!(is_safe_url("https://1.1.1.1/").is_ok());
+        assert!(is_safe_url("http://8.8.8.8:80/test").is_ok());
+    }
+
+    #[test]
+    fn strips_html_scripts_and_tags() {
+        let html = "<html><head><style>body{}</style><script>alert(1)</script></head><body><h1>Hello</h1><p>World   test</p></body></html>";
+        let text = html_to_text(html);
+        assert!(text.contains("Hello"));
+        assert!(text.contains("World test"));
+        assert!(!text.contains("alert(1)"));
+        assert!(!text.contains("body{}"));
+    }
+}

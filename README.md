@@ -6,7 +6,7 @@ This rewrite intentionally **reuses the existing pods and daemons** (`desktopd` 
 
 ## Status
 
-Working Phase 1 MVP (`0.1.0-dev`): interactive `ratatui` TUI (Markdown rendering, 3 skins, animated spinner, welcome card, input history), headless runner (`ask` / `-p` / piped stdin), OpenAI-compatible `/v1` SSE streaming client (`reqwest` + `rustls`), `Agent::run` loop with `TapeWindow` collapse recovery, coding/vision tools (`read_file`, `write_file`, `edit_file`, `list_dir`, `grep_files`, `run_terminal`, `view_image`), live MazeMaker MCP integration (`mazemaker_recall`, `mazemaker_remember`), and `desktopd` v1 protocol client + tool handlers.
+Working Phase 1 MVP (`0.1.0-dev`): interactive `ratatui` TUI (syntax-highlighted Markdown, 4 skins via `Ctrl+L`, live `Inspector` telemetry/pod sidebar via `Ctrl+B`, animated spinner, welcome card, input history, `/copy`, `/save`), built-in `--serve <ADDR>` OpenAI-compatible API, headless runner (`ask` / `-p` / piped stdin), OpenAI-compatible `/v1` SSE streaming client (`reqwest` + `rustls`), `Agent::run` loop with `TapeWindow` collapse recovery, coding/vision/web tools (`read_file`, `write_file`, `edit_file`, `list_dir`, `grep_files`, `run_terminal`, `view_image`, SSRF-guarded `web_fetch`), live MazeMaker MCP integration (`mazemaker_recall`, `mazemaker_remember`), and `desktopd` v1 protocol client + tool handlers.
 
 See [PLAN.md](PLAN.md) for the roadmap and [CHANGELOG.md](CHANGELOG.md) for history.
 

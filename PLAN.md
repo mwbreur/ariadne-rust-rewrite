@@ -99,8 +99,10 @@ Planned future crates (added when their milestone begins):
   - [x] `run_terminal` (secret env filtering, `sh`/`cmd`, timeouts, output caps, destructive-command guard)
   - [ ] `run_terminal` job control (Linux process groups / Windows Job Objects)
   - [x] `view_image` (`[[IMAGE ...]]` marker extraction, MIME sniff, 8 MiB cap, marker spoofing sanitization)
+  - [x] `web_fetch` (SSRF-guarded with `IpAddr::to_canonical()`, no redirects, HTML-to-text)
   - [x] MazeMaker MCP client (`mazemaker_recall`, `mazemaker_remember`) with `/health` probe and CTL-safe `Mcp-Session-Id`
-- [x] Interactive `ratatui` + `crossterm` TUI (Markdown via `pulldown-cmark`, 3 skins, animated spinner, welcome card, tool summary cards, input history, reasoning toggle, scrolling, interrupt, `/maze`, `/skin`, `/status`)
+- [x] Interactive `ratatui` + `crossterm` TUI (syntax-highlighted Markdown, 4 skins via `Ctrl+L`, live `Inspector` sidebar via `Ctrl+B`, animated spinner, welcome card, tool summary cards, input history, `/copy`, `/save`, reasoning toggle, scrolling, interrupt, `/maze`, `/status`)
+- [x] Built-in OpenAI-compatible `--serve <ADDR>` HTTP API (`/health`, `/v1/models`, `/v1/chat/completions`, constant-time Bearer auth)
 - [x] Live `UnixSocketClient` (Linux) + `TcpProxyClient` (Windows & remote hosts) in `ariadne-desktop`
 - [x] Executable `desktop_*` tool handlers (`ToolRegistry::execute`, JSON schemas, PNG binary channel → `[[IMAGE ...]]` marker)
 

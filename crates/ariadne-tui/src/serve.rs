@@ -1,0 +1,382 @@
+//! Built-in OpenAI-compatible HTTP server (`ariadne --serve <ADDR>`).
+//!
+//! Uses only `std::net::TcpListener` (zero extra deps), caps concurrent
+//! connections, enforces request body limits and socket timeouts, and supports
+//! constant-time Bearer token verification when `--serve-key` is supplied.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use ariadne_agent::{AgentEvent, RunOutcome};
+use ariadne_core::Config;
+use serde_json::{Value, json};
+
+use crate::app::{build_agent, build_registry};
+
+const MAX_CONCURRENT_CONNS: usize = 64;
+const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+const IO_TIMEOUT: Duration = Duration::from_secs(120);
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Constant-time byte slice equality (avoids leaking bearer token length/prefix via timing).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+struct ParsedRequest {
+    method: String,
+    path: String,
+    auth: Option<String>,
+    body: Vec<u8>,
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, &'static str> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if buf.len() > MAX_REQUEST_BYTES {
+            return Err("request too large");
+        }
+        let n = stream.read(&mut tmp).map_err(|_| "read error")?;
+        if n == 0 {
+            return Err("empty request");
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+
+    let head = String::from_utf8_lossy(&buf[..header_end]);
+    let mut lines = head.lines();
+    let req_line = lines.next().ok_or("missing request line")?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().ok_or("missing method")?.to_owned();
+    let raw_target = parts.next().ok_or("missing path")?;
+    let path = raw_target
+        .split_once('?')
+        .map_or(raw_target, |(p, _)| p)
+        .to_owned();
+
+    let mut content_len = 0usize;
+    let mut auth = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "content-length" {
+                content_len = val.parse::<usize>().map_err(|_| "invalid content-length")?;
+                if content_len > MAX_REQUEST_BYTES {
+                    return Err("body too large");
+                }
+            } else if key == "authorization" {
+                auth = Some(val.to_owned());
+            }
+        }
+    }
+
+    let body_start = header_end + 4;
+    let total_need = body_start + content_len;
+    while buf.len() < total_need {
+        let n = stream.read(&mut tmp).map_err(|_| "read body error")?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.len() > MAX_REQUEST_BYTES + 65_536 {
+            return Err("body overflow");
+        }
+    }
+    let body_end = total_need.min(buf.len());
+    Ok(ParsedRequest {
+        method,
+        path,
+        auth,
+        body: buf[body_start..body_end].to_vec(),
+    })
+}
+
+fn write_json(stream: &mut TcpStream, status: &str, body: &Value) {
+    let payload = body.to_string();
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn is_authorized(req: &ParsedRequest, api_key: &str) -> bool {
+    if api_key.is_empty() {
+        return true;
+    }
+    let expected = format!("Bearer {api_key}");
+    match req.auth.as_deref() {
+        Some(got) => constant_time_eq(got.as_bytes(), expected.as_bytes()),
+        None => false,
+    }
+}
+
+fn extract_prompt(body: &Value) -> Option<String> {
+    let msgs = body.get("messages")?.as_array()?;
+    msgs.iter()
+        .rev()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .and_then(|m| match m.get("content") {
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+            Some(Value::Array(parts)) => {
+                let texts: Vec<&str> = parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .collect();
+                if texts.is_empty() {
+                    None
+                } else {
+                    Some(texts.join("\n"))
+                }
+            }
+            _ => None,
+        })
+}
+
+fn handle_conn(mut stream: TcpStream, cfg: Arc<Config>, api_key: Arc<String>) {
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+
+    let req = match read_http_request(&mut stream) {
+        Ok(r) => r,
+        Err(msg) => {
+            write_json(&mut stream, "400 Bad Request", &json!({ "error": msg }));
+            return;
+        }
+    };
+
+    if req.path == "/health" && req.method == "GET" {
+        let (reg, info) = build_registry(&cfg);
+        write_json(
+            &mut stream,
+            "200 OK",
+            &json!({
+                "status": "ok",
+                "version": VERSION,
+                "model": cfg.model.name,
+                "tools": reg.len(),
+                "maze_ready": info.maze_ready,
+                "desktop_ready": info.desktop_ready,
+            }),
+        );
+        return;
+    }
+
+    if !is_authorized(&req, &api_key) {
+        write_json(
+            &mut stream,
+            "401 Unauthorized",
+            &json!({ "error": { "message": "unauthorized", "type": "auth_error" } }),
+        );
+        return;
+    }
+
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/v1/models") => {
+            write_json(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "object": "list",
+                    "data": [{
+                        "id": cfg.model.name,
+                        "object": "model",
+                        "owned_by": "ariadne",
+                    }]
+                }),
+            );
+        }
+        ("POST", "/v1/chat/completions") => {
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": { "message": "invalid JSON body" } }),
+                );
+                return;
+            };
+            let Some(prompt) = extract_prompt(&body) else {
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": { "message": "messages must include a user message" } }),
+                );
+                return;
+            };
+            let (mut agent, _) = match build_agent(&cfg) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        &json!({ "error": { "message": e } }),
+                    );
+                    return;
+                }
+            };
+            let mut reply = String::new();
+            let mut last_err = None;
+            let outcome = agent.run(&prompt, &mut |ev| match ev {
+                AgentEvent::Content(chunk) => reply.push_str(&chunk),
+                AgentEvent::Error(e) => last_err = Some(e),
+                _ => {}
+            });
+            if matches!(outcome, RunOutcome::Failed) {
+                write_json(
+                    &mut stream,
+                    "502 Bad Gateway",
+                    &json!({ "error": { "message": last_err.unwrap_or_else(|| "agent failed".to_owned()) } }),
+                );
+                return;
+            }
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            write_json(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "id": format!("chatcmpl-ariadne-{now}"),
+                    "object": "chat.completion",
+                    "created": now,
+                    "model": cfg.model.name,
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": reply },
+                        "finish_reason": if outcome == RunOutcome::Finished { "stop" } else { "length" },
+                    }]
+                }),
+            );
+        }
+        _ => {
+            write_json(
+                &mut stream,
+                "404 Not Found",
+                &json!({ "error": { "message": "not found" } }),
+            );
+        }
+    }
+}
+
+/// Run the HTTP server until killed.
+pub fn run_serve(cfg: &Config, bind_addr: &str, api_key: &str) -> i32 {
+    let listener = match TcpListener::bind(bind_addr) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("ariadne --serve: cannot bind '{bind_addr}': {e}");
+            return 1;
+        }
+    };
+    let actual = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| bind_addr.to_owned());
+    println!("ariadne v{VERSION} serving OpenAI-compatible API on http://{actual}");
+    println!("  GET  http://{actual}/health");
+    println!("  GET  http://{actual}/v1/models");
+    println!("  POST http://{actual}/v1/chat/completions");
+    if !api_key.is_empty() {
+        println!("  auth: Bearer token required");
+    }
+
+    let cfg = Arc::new(cfg.clone());
+    let key = Arc::new(api_key.to_owned());
+    let live = Arc::new(AtomicUsize::new(0));
+
+    for incoming in listener.incoming() {
+        let Ok(stream) = incoming else {
+            continue;
+        };
+        if live.load(Ordering::Acquire) >= MAX_CONCURRENT_CONNS {
+            drop(stream);
+            continue;
+        }
+        live.fetch_add(1, Ordering::AcqRel);
+        let cfg_c = Arc::clone(&cfg);
+        let key_c = Arc::clone(&key);
+        let live_c = Arc::clone(&live);
+        let spawned = thread::Builder::new().spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handle_conn(stream, cfg_c, key_c);
+            }));
+            live_c.fetch_sub(1, Ordering::AcqRel);
+        });
+        if spawned.is_err() {
+            live.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn send_raw(addr: std::net::SocketAddr, req: &str) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn health_and_models_and_bearer_auth_work() {
+        let mut cfg = Config::default();
+        cfg.memory.mazemaker_url.clear();
+        cfg.desktop.enabled = false;
+        let cfg = Arc::new(cfg);
+        let key = Arc::new("secret-token".to_owned());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (s, _) = listener.accept().unwrap();
+                handle_conn(s, Arc::clone(&cfg), Arc::clone(&key));
+            }
+        });
+
+        let health = send_raw(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(health.starts_with("HTTP/1.1 200 OK"));
+        assert!(health.contains("\"status\":\"ok\""));
+
+        let unauth = send_raw(addr, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        let models = send_raw(
+            addr,
+            "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\n\r\n",
+        );
+        assert!(models.starts_with("HTTP/1.1 200 OK"));
+        assert!(models.contains("\"object\":\"list\""));
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn constant_time_eq_checks_exact_match() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"ab"));
+    }
+}

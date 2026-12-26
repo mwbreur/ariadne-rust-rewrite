@@ -1,5 +1,9 @@
-//! Interactive `ratatui` TUI sharing the same `Agent` and `ToolRegistry` as headless mode.
+//! Interactive `ratatui` TUI with syntax-highlighted Markdown, live telemetry
+//! sidebar, switchable skins, clipboard copy, transcript export, and MazeMaker.
 
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -8,14 +12,14 @@ use std::time::{Duration, Instant};
 
 use ariadne_agent::{AgentEvent, RunOutcome};
 use ariadne_core::Config;
-use ariadne_tools::MazeClient;
+use ariadne_tools::{MazeClient, write_file_atomic};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
     KeyModifiers, MouseEventKind,
 };
 use ratatui::crossterm::execute;
-use ratatui::layout::{Constraint, Layout, Position};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
@@ -27,6 +31,7 @@ use crate::markdown::{Skin, Theme, render_markdown};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const SIDEBAR_AUTO_MIN_WIDTH: u16 = 115;
 
 enum UiCmd {
     Send(String),
@@ -180,6 +185,9 @@ enum SlashCmd {
     Clear,
     Tools,
     Status,
+    Sidebar,
+    Copy,
+    Save(String),
     ToggleReasoning,
     Skin(Option<String>),
     Maze(String),
@@ -199,6 +207,9 @@ fn parse_slash(raw: &str) -> Option<SlashCmd> {
         "/clear" | "/new" => Some(SlashCmd::Clear),
         "/tools" => Some(SlashCmd::Tools),
         "/status" => Some(SlashCmd::Status),
+        "/sidebar" => Some(SlashCmd::Sidebar),
+        "/copy" => Some(SlashCmd::Copy),
+        "/save" => arg.map(|p| SlashCmd::Save(p.to_owned())),
         "/reasoning" => Some(SlashCmd::ToggleReasoning),
         "/skin" => Some(SlashCmd::Skin(arg.map(str::to_owned))),
         "/maze" => arg.map(|q| SlashCmd::Maze(q.to_owned())),
@@ -232,13 +243,22 @@ struct TuiState {
     theme: Theme,
     busy: bool,
     busy_since: Option<Instant>,
+    turn_chars: usize,
     spinner_tick: usize,
     show_reasoning: bool,
+    sidebar_override: Option<bool>,
     auto_scroll: bool,
     scroll: u16,
     max_scroll: u16,
     status_note: String,
     tool_list: Vec<String>,
+    turns_completed: usize,
+    tool_ok: usize,
+    tool_err: usize,
+    chars_streamed: usize,
+    last_turn_secs: f32,
+    recent_tools: Vec<(String, bool, u64)>,
+    tool_started_at: Option<Instant>,
     model: String,
     base_url: String,
     cwd: String,
@@ -258,13 +278,22 @@ impl TuiState {
             theme: Skin::Neural.theme(),
             busy: false,
             busy_since: None,
+            turn_chars: 0,
             spinner_tick: 0,
             show_reasoning: false,
+            sidebar_override: None,
             auto_scroll: true,
             scroll: 0,
             max_scroll: 0,
             status_note: "idle".to_owned(),
             tool_list,
+            turns_completed: 0,
+            tool_ok: 0,
+            tool_err: 0,
+            chars_streamed: 0,
+            last_turn_secs: 0.0,
+            recent_tools: Vec::new(),
+            tool_started_at: None,
             model,
             base_url,
             cwd,
@@ -274,12 +303,59 @@ impl TuiState {
         }
     }
 
+    fn sidebar_visible(&self, width: u16) -> bool {
+        match self.sidebar_override {
+            Some(v) => v && width >= 72,
+            None => width >= SIDEBAR_AUTO_MIN_WIDTH,
+        }
+    }
+
+    fn last_assistant_text(&self) -> Option<&str> {
+        self.entries.iter().rev().find_map(|e| match e {
+            Entry::Assistant(s) if !s.is_empty() => Some(s.as_str()),
+            _ => None,
+        })
+    }
+
+    fn export_markdown(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "# Ariadne Session\n\n- Model: `{}`\n- Endpoint: `{}`\n- Working dir: `{}`\n\n---\n\n",
+            self.model, self.base_url, self.cwd
+        ));
+        for entry in &self.entries {
+            match entry {
+                Entry::Welcome => {}
+                Entry::User(t) => out.push_str(&format!("## User\n\n{t}\n\n")),
+                Entry::Assistant(t) => out.push_str(&format!("## Ariadne\n\n{t}\n\n")),
+                Entry::Reasoning(t) => {
+                    if self.show_reasoning {
+                        out.push_str(&format!("> *Thinking:* {t}\n\n"));
+                    }
+                }
+                Entry::ToolCall { name, args } => {
+                    out.push_str(&format!("- **call `{name}`** `{args}`\n"));
+                }
+                Entry::ToolResult { name, ok, output } => {
+                    let badge = if *ok { "ok" } else { "err" };
+                    out.push_str(&format!("  - `{badge}` `{name}`: {output}\n\n"));
+                }
+                Entry::Notice(t) => out.push_str(&format!("*{t}*\n\n")),
+                Entry::Error(t) => out.push_str(&format!("**Error:** {t}\n\n")),
+            }
+        }
+        out
+    }
+
     fn apply_agent_event(&mut self, ev: AgentEvent) {
         match ev {
             AgentEvent::TurnStarted { iteration } => {
                 self.status_note = format!("turn {iteration}");
             }
             AgentEvent::Content(chunk) => {
+                let n = chunk.chars().count();
+                self.turn_chars += n;
+                self.chars_streamed += n;
                 if let Some(Entry::Assistant(buf)) = self.entries.last_mut() {
                     buf.push_str(&chunk);
                 } else {
@@ -297,10 +373,25 @@ impl TuiState {
                 self.status_note = format!("tool: {name}...");
             }
             AgentEvent::ToolCall { name, arguments, .. } => {
+                self.tool_started_at = Some(Instant::now());
                 let summary = summarize_tool_args(&name, &arguments);
                 self.entries.push(Entry::ToolCall { name, args: summary });
             }
             AgentEvent::ToolResult { name, ok, output, .. } => {
+                let ms = self
+                    .tool_started_at
+                    .take()
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(0);
+                if ok {
+                    self.tool_ok += 1;
+                } else {
+                    self.tool_err += 1;
+                }
+                self.recent_tools.push((name.clone(), ok, ms));
+                if self.recent_tools.len() > 10 {
+                    self.recent_tools.remove(0);
+                }
                 let summary = summarize_tool_result(&name, ok, &output);
                 self.entries.push(Entry::ToolResult { name, ok, output: summary });
             }
@@ -315,13 +406,14 @@ impl TuiState {
                 )));
             }
             AgentEvent::Finished { iterations } => {
-                let elapsed = self
-                    .busy_since
-                    .map(|t| format!(" · {:.1}s", t.elapsed().as_secs_f32()))
-                    .unwrap_or_default();
+                self.turns_completed += 1;
+                if let Some(t) = self.busy_since {
+                    self.last_turn_secs = t.elapsed().as_secs_f32();
+                }
                 self.status_note = format!(
-                    "done ({iterations} turn{}{elapsed})",
-                    if iterations == 1 { "" } else { "s" }
+                    "done ({iterations} turn{} · {:.1}s)",
+                    if iterations == 1 { "" } else { "s" },
+                    self.last_turn_secs
                 );
             }
             AgentEvent::Interrupted => {
@@ -390,7 +482,7 @@ impl TuiState {
             ),
         ]));
         lines.push(Line::from(Span::styled(
-            "  /help commands · /skin neural|ember|mono · /maze <query> · Ctrl+R reasoning",
+            "  Ctrl+L skin · Ctrl+B sidebar · Ctrl+R reasoning · /copy · /save · /maze",
             Style::default().fg(th.muted).add_modifier(Modifier::ITALIC),
         )));
         lines.push(Line::from(Span::styled(
@@ -477,14 +569,147 @@ impl TuiState {
         lines
     }
 
+    fn draw_sidebar(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        let th = &self.theme;
+        let secs = self
+            .busy_since
+            .map(|t| t.elapsed().as_secs_f32())
+            .unwrap_or(self.last_turn_secs);
+        let rate = if secs > 0.05 && self.turn_chars > 0 {
+            self.turn_chars as f32 / secs
+        } else {
+            0.0
+        };
+
+        let mut lines = Vec::new();
+        // Telemetry
+        lines.push(Line::from(Span::styled(
+            "TELEMETRY",
+            Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(vec![
+            Span::styled("  turns   ", Style::default().fg(th.muted)),
+            Span::styled(format!("{}", self.turns_completed), Style::default().fg(th.user)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("  tools   ", Style::default().fg(th.muted)),
+            Span::styled(format!("{} ok", self.tool_ok), Style::default().fg(th.ok)),
+            Span::styled(" / ", Style::default().fg(th.muted)),
+            Span::styled(format!("{} err", self.tool_err), Style::default().fg(th.err)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("  stream  ", Style::default().fg(th.muted)),
+            Span::styled(
+                format!("{} ch ({rate:.0}/s)", self.chars_streamed),
+                Style::default().fg(th.text),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("  elapsed ", Style::default().fg(th.muted)),
+            Span::styled(format!("{secs:.1}s"), Style::default().fg(th.text)),
+        ]));
+        lines.push(Line::raw(""));
+
+        // Pods
+        lines.push(Line::from(Span::styled(
+            "PODS",
+            Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(vec![
+            Span::styled("  ● ", Style::default().fg(th.ok)),
+            Span::styled("LLM  ", Style::default().fg(th.muted)),
+            Span::styled(
+                clip_chars(self.base_url.trim_start_matches("http://").trim_start_matches("https://"), 18),
+                Style::default().fg(th.text),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(
+                "  ● ",
+                Style::default().fg(if self.maze_ready { th.ok } else { th.muted }),
+            ),
+            Span::styled("Maze ", Style::default().fg(th.muted)),
+            Span::styled(
+                if self.maze_ready { "connected" } else { "offline" },
+                Style::default().fg(if self.maze_ready { th.ok } else { th.muted }),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(
+                "  ● ",
+                Style::default().fg(if self.desktop_ready { th.ok } else { th.muted }),
+            ),
+            Span::styled("Desk ", Style::default().fg(th.muted)),
+            Span::styled(
+                if self.desktop_ready { "ready" } else { "offline" },
+                Style::default().fg(if self.desktop_ready { th.ok } else { th.muted }),
+            ),
+        ]));
+        lines.push(Line::raw(""));
+
+        // Recent Tools
+        lines.push(Line::from(Span::styled(
+            "RECENT TOOLS",
+            Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
+        )));
+        if self.recent_tools.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  (none yet)",
+                Style::default().fg(th.muted).add_modifier(Modifier::ITALIC),
+            )));
+        } else {
+            for (name, ok, ms) in self.recent_tools.iter().rev().take(8) {
+                let (glyph, col) = if *ok { ("✓", th.ok) } else { ("✗", th.err) };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {glyph} "), Style::default().fg(col)),
+                    Span::styled(clip_chars(name, 16), Style::default().fg(th.text)),
+                    Span::styled(format!(" {ms}ms"), Style::default().fg(th.muted)),
+                ]));
+            }
+        }
+        lines.push(Line::raw(""));
+
+        // Keys
+        lines.push(Line::from(Span::styled(
+            "KEYS",
+            Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
+        )));
+        for (k, desc) in [
+            ("Ctrl+L", "cycle skin"),
+            ("Ctrl+B", "toggle sidebar"),
+            ("Ctrl+R", "reasoning"),
+            ("↑ / ↓ ", "prompt history"),
+            ("Esc   ", "interrupt"),
+        ] {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {k} "), Style::default().fg(th.warn)),
+                Span::styled(desc, Style::default().fg(th.muted)),
+            ]));
+        }
+
+        let panel = Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(th.muted))
+                    .title(Span::styled(
+                        format!(" Inspector ({}) ", th.skin.name()),
+                        Style::default().fg(th.accent),
+                    )),
+            )
+            .wrap(Wrap { trim: true });
+        frame.render_widget(panel, area);
+    }
+
     fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
         let th = self.theme;
+        let area = frame.area();
         let chunks = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(3),
             Constraint::Length(3),
         ])
-        .split(frame.area());
+        .split(area);
 
         // 1. Top status bar
         let maze_tag = if self.maze_ready { "maze:ok" } else { "maze:off" };
@@ -513,10 +738,18 @@ impl TuiState {
         );
         frame.render_widget(status, chunks[0]);
 
-        // 2. Scrollable transcript
+        // 2. Body: transcript (+ optional live sidebar)
+        let (transcript_area, sidebar_area) = if self.sidebar_visible(area.width) {
+            let body = Layout::horizontal([Constraint::Min(50), Constraint::Length(32)])
+                .split(chunks[1]);
+            (body[0], Some(body[1]))
+        } else {
+            (chunks[1], None)
+        };
+
         let lines = self.build_lines();
-        let inner_width = chunks[1].width.saturating_sub(2).max(1) as usize;
-        let inner_height = chunks[1].height.saturating_sub(2);
+        let inner_width = transcript_area.width.saturating_sub(2).max(1) as usize;
+        let inner_height = transcript_area.height.saturating_sub(2);
         let visual_lines: usize = lines
             .iter()
             .map(|l| {
@@ -547,14 +780,18 @@ impl TuiState {
             )
             .wrap(Wrap { trim: false })
             .scroll((self.scroll, 0));
-        frame.render_widget(transcript, chunks[1]);
+        frame.render_widget(transcript, transcript_area);
+
+        if let Some(sb) = sidebar_area {
+            self.draw_sidebar(frame, sb);
+        }
 
         // 3. Input box
         let input_title = if self.busy {
             let spin = SPINNER[(self.spinner_tick / 3) % SPINNER.len()];
             format!(" {spin} Working — Esc / Ctrl+C to interrupt ")
         } else {
-            " Prompt (Enter send · ↑↓ history · /help · Ctrl+C quit) ".to_owned()
+            " Prompt (Enter send · Ctrl+L skin · Ctrl+B sidebar · /help) ".to_owned()
         };
         let input_border = if self.busy { th.warn } else { th.accent };
         let input_inner_w = chunks[2].width.saturating_sub(2) as usize;
@@ -576,6 +813,34 @@ impl TuiState {
     }
 }
 
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    let candidates: &[(&str, &[&str])] = &[("clip", &[])];
+    #[cfg(not(windows))]
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+    for (bin, args) in candidates {
+        if let Ok(mut child) = Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if child.wait().is_ok_and(|s| s.success()) {
+                return Ok(());
+            }
+        }
+    }
+    Err("no clipboard tool available (clip / wl-copy / xclip / xsel)".to_owned())
+}
+
 fn summarize_tool_args(name: &str, raw: &str) -> String {
     let Ok(v) = serde_json::from_str::<Value>(raw) else {
         return clip_chars(raw, 120);
@@ -594,6 +859,7 @@ fn summarize_tool_args(name: &str, raw: &str) -> String {
             let p = v.get("path").and_then(Value::as_str).unwrap_or(".");
             format!("\"{pat}\" in {p}")
         }
+        "web_fetch" => v.get("url").and_then(Value::as_str).unwrap_or("").to_owned(),
         "run_terminal" => {
             let cmd = v.get("cmd").and_then(Value::as_str).unwrap_or("");
             clip_chars(cmd, 120)
@@ -632,6 +898,11 @@ fn summarize_tool_result(name: &str, ok: bool, raw: &str) -> String {
         ),
         "list_dir" => format!("{} entries", v.get("count").and_then(Value::as_u64).unwrap_or(0)),
         "grep_files" => format!("{} match(es)", v.get("count").and_then(Value::as_u64).unwrap_or(0)),
+        "web_fetch" => format!(
+            "HTTP {} ({} B)",
+            v.get("status").and_then(Value::as_u64).unwrap_or(0),
+            v.get("bytes").and_then(Value::as_u64).unwrap_or(0)
+        ),
         "run_terminal" => {
             let code = v.get("exit_code").and_then(Value::as_i64).unwrap_or(-1);
             let ms = v.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
@@ -734,7 +1005,8 @@ pub fn run_tui(cfg: &Config) -> i32 {
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
-                handle_key(key, &mut state, &cmd_tx, &interrupt, &mut should_quit);
+                let term_w = term.terminal.size().map(|s| s.width).unwrap_or(120);
+                handle_key(key, &mut state, term_w, &cmd_tx, &interrupt, &mut should_quit);
             }
             _ => {}
         }
@@ -750,6 +1022,7 @@ pub fn run_tui(cfg: &Config) -> i32 {
 fn handle_key(
     key: KeyEvent,
     state: &mut TuiState,
+    term_width: u16,
     cmd_tx: &mpsc::Sender<UiCmd>,
     interrupt: &AtomicBool,
     should_quit: &mut bool,
@@ -772,6 +1045,15 @@ fn handle_key(
         }
         KeyCode::Char('r') if ctrl => {
             state.show_reasoning = !state.show_reasoning;
+        }
+        KeyCode::Char('l') if ctrl => {
+            let next = state.theme.skin.next();
+            state.theme = next.theme();
+            state.status_note = format!("skin: {}", next.name());
+        }
+        KeyCode::Char('b') if ctrl => {
+            let cur = state.sidebar_visible(term_width);
+            state.sidebar_override = Some(!cur);
         }
         KeyCode::Char('u') if ctrl => {
             state.input.clear();
@@ -802,7 +1084,7 @@ fn handle_key(
             if let Some(sc) = parse_slash(trimmed) {
                 match sc {
                     SlashCmd::Help => state.entries.push(Entry::Notice(
-                        "Commands: /help, /status, /tools, /skin [neural|ember|mono], /maze <query>, /reasoning (Ctrl+R), /clear (/new), /quit"
+                        "Commands: /help, /status, /tools, /sidebar (Ctrl+B), /skin [neural|ember|matrix|mono] (Ctrl+L), /maze <query>, /copy, /save <path>, /reasoning (Ctrl+R), /clear (/new), /quit"
                             .to_owned(),
                     )),
                     SlashCmd::Status => state.entries.push(Entry::Notice(format!(
@@ -814,6 +1096,30 @@ fn handle_key(
                         if state.maze_ready { "ok" } else { "off" },
                         if state.desktop_ready { "ready" } else { "off" },
                     ))),
+                    SlashCmd::Sidebar => {
+                        let cur = state.sidebar_visible(term_width);
+                        state.sidebar_override = Some(!cur);
+                    }
+                    SlashCmd::Copy => match state.last_assistant_text() {
+                        Some(text) => match copy_to_clipboard(text) {
+                            Ok(()) => state.entries.push(Entry::Notice(format!(
+                                "copied last reply ({} bytes) to clipboard",
+                                text.len()
+                            ))),
+                            Err(e) => state.entries.push(Entry::Error(e)),
+                        },
+                        None => state.entries.push(Entry::Notice("nothing to copy yet".to_owned())),
+                    },
+                    SlashCmd::Save(path) => {
+                        let md = state.export_markdown();
+                        match write_file_atomic(Path::new(&path), &md) {
+                            Ok(()) => state.entries.push(Entry::Notice(format!(
+                                "saved transcript to {path} ({} bytes)",
+                                md.len()
+                            ))),
+                            Err(e) => state.entries.push(Entry::Error(e)),
+                        }
+                    }
                     SlashCmd::Clear => {
                         if state.busy {
                             interrupt.store(true, Ordering::SeqCst);
@@ -822,6 +1128,11 @@ fn handle_key(
                         state.entries.push(Entry::Welcome);
                         state.auto_scroll = true;
                         state.scroll = 0;
+                        state.turns_completed = 0;
+                        state.tool_ok = 0;
+                        state.tool_err = 0;
+                        state.chars_streamed = 0;
+                        state.recent_tools.clear();
                         state.status_note = "cleared".to_owned();
                         let _ = cmd_tx.send(UiCmd::Reset);
                     }
@@ -848,7 +1159,7 @@ fn handle_key(
                                 state.entries.push(Entry::Notice(format!("skin: {}", skin.name())));
                             }
                             None => state.entries.push(Entry::Error(
-                                "unknown skin (use: neural, ember, mono)".to_owned(),
+                                "unknown skin (use: neural, ember, matrix, mono)".to_owned(),
                             )),
                         }
                     }
@@ -883,6 +1194,7 @@ fn handle_key(
             state.auto_scroll = true;
             state.busy = true;
             state.busy_since = Some(Instant::now());
+            state.turn_chars = 0;
             state.status_note = "sending...".to_owned();
             let _ = cmd_tx.send(UiCmd::Send(trimmed.to_owned()));
         }
@@ -949,17 +1261,37 @@ mod tests {
     fn parses_known_slash_commands() {
         assert_eq!(parse_slash("/help"), Some(SlashCmd::Help));
         assert_eq!(parse_slash("/status"), Some(SlashCmd::Status));
+        assert_eq!(parse_slash("/sidebar"), Some(SlashCmd::Sidebar));
+        assert_eq!(parse_slash("/copy"), Some(SlashCmd::Copy));
+        assert_eq!(parse_slash("/save out.md"), Some(SlashCmd::Save("out.md".to_owned())));
+        assert_eq!(parse_slash("/save"), None);
         assert_eq!(parse_slash("/clear"), Some(SlashCmd::Clear));
         assert_eq!(parse_slash("/new"), Some(SlashCmd::Clear));
         assert_eq!(parse_slash("/tools"), Some(SlashCmd::Tools));
         assert_eq!(parse_slash("/reasoning"), Some(SlashCmd::ToggleReasoning));
         assert_eq!(parse_slash("/skin"), Some(SlashCmd::Skin(None)));
-        assert_eq!(parse_slash("/skin ember"), Some(SlashCmd::Skin(Some("ember".to_owned()))));
+        assert_eq!(parse_slash("/skin matrix"), Some(SlashCmd::Skin(Some("matrix".to_owned()))));
         assert_eq!(parse_slash("/maze ports"), Some(SlashCmd::Maze("ports".to_owned())));
         assert_eq!(parse_slash("/maze"), None);
         assert_eq!(parse_slash("/quit"), Some(SlashCmd::Quit));
         assert_eq!(parse_slash("/exit"), Some(SlashCmd::Quit));
         assert_eq!(parse_slash("/unknown"), None);
         assert_eq!(parse_slash("hello"), None);
+    }
+
+    #[test]
+    fn export_markdown_includes_user_and_assistant() {
+        let info = RuntimeInfo {
+            desktop_ready: false,
+            maze_ready: true,
+            maze_client: None,
+        };
+        let mut st = TuiState::new("m".to_owned(), "http://x/v1".to_owned(), info, vec![]);
+        st.entries.push(Entry::User("hi".to_owned()));
+        st.entries.push(Entry::Assistant("hello!".to_owned()));
+        let md = st.export_markdown();
+        assert!(md.contains("## User\n\nhi"));
+        assert!(md.contains("## Ariadne\n\nhello!"));
+        assert_eq!(st.last_assistant_text(), Some("hello!"));
     }
 }

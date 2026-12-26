@@ -8,6 +8,7 @@ pub mod fs_tools;
 pub mod maze;
 pub mod shell;
 pub mod vision;
+pub mod web;
 
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
@@ -23,6 +24,7 @@ pub use fs_tools::{
 pub use maze::{MazeClient, maze_tool_entries, parse_mcp_response, sanitize_session_id};
 pub use shell::{is_secret_env_name, run_shell, shell_danger, shell_tool_entries};
 pub use vision::{VISION_MAX_BYTES, load_image_marker, sniff_mime, vision_tool_entries};
+pub use web::{DEFAULT_WEB_MAX_BYTES, fetch_url, html_to_text, is_safe_url, web_tool_entries};
 
 pub type ToolHandler = Arc<dyn Fn(&Value) -> Result<String, String> + Send + Sync>;
 

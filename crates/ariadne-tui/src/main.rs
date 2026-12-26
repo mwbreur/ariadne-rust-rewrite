@@ -1,6 +1,7 @@
 mod app;
 mod headless;
 mod markdown;
+mod serve;
 mod tui;
 
 use std::io::{self, IsTerminal, Read};
@@ -10,6 +11,7 @@ use ariadne_core::{AriadneHome, Config};
 use ariadne_desktop::{MAX_BINARY_BYTES, MAX_METADATA_BYTES, PROTOCOL_VERSION, default_socket_path};
 use ariadne_tools::{
     ToolRegistry, desktop_tool_entries, fs_tool_entries, shell_tool_entries, vision_tool_entries,
+    web_tool_entries,
 };
 use serde_json::json;
 
@@ -21,6 +23,7 @@ struct CliOverrides {
     base_url: Option<String>,
     model: Option<String>,
     api_key: Option<String>,
+    serve_key: Option<String>,
     desktop: bool,
     no_vision: bool,
 }
@@ -31,6 +34,7 @@ enum Command {
     Default,
     Tui,
     Ask(String),
+    Serve(String),
     Status,
     Tools,
     DesktopHealth,
@@ -48,7 +52,7 @@ fn print_help() {
          \task <PROMPT>    Run one turn headlessly (streams to stdout)\n\
          \t-p <PROMPT>     Alias for `ask`\n\
          \tstatus          Show resolved runtime home, config, and pod defaults\n\
-         \ttools           List registered tool schemas (fs, shell, desktop v{PROTOCOL_VERSION})\n\
+         \ttools           List registered tool schemas (fs, shell, vision, web, maze, desktop v{PROTOCOL_VERSION})\n\
          \tdesktop-health  Ping the configured desktopd pod (Unix socket or tcp_addr)\n\
          \thelp            Show this help message\n\
          \n\
@@ -57,6 +61,8 @@ fn print_help() {
          \t--base-url URL    Override model.base_url\n\
          \t--model NAME      Override model.name\n\
          \t--api-key KEY     Override model.api_key\n\
+         \t--serve ADDR      Run OpenAI-compatible HTTP API on ADDR (e.g. 127.0.0.1:8088)\n\
+         \t--serve-key KEY   Optional Bearer token required by --serve\n\
          \t--desktop         Enable desktopd tools (requires READY health check)\n\
          \t--no-vision       Disable image parts on the wire\n\
          \t-h, --help        Show help\n\
@@ -82,6 +88,10 @@ fn parse_args() -> (CliOverrides, Command) {
             "--base-url" => ov.base_url = Some(need_value("--base-url", &mut args)),
             "--model" => ov.model = Some(need_value("--model", &mut args)),
             "--api-key" => ov.api_key = Some(need_value("--api-key", &mut args)),
+            "--serve-key" => ov.serve_key = Some(need_value("--serve-key", &mut args)),
+            "--serve" if cmd.is_none() => {
+                cmd = Some(Command::Serve(need_value("--serve", &mut args)));
+            }
             "--desktop" => ov.desktop = true,
             "--no-vision" => ov.no_vision = true,
             "-h" | "--help" | "help" => return (ov, Command::Help),
@@ -196,6 +206,9 @@ fn print_tools() {
     for entry in vision_tool_entries() {
         reg.register(entry);
     }
+    for entry in web_tool_entries() {
+        reg.register(entry);
+    }
     for entry in desktop_tool_entries() {
         reg.register(entry);
     }
@@ -260,6 +273,11 @@ fn main() {
         Command::Ask(prompt) => {
             let cfg = load_config(&home, &ov);
             headless::run_headless(&cfg, &prompt)
+        }
+        Command::Serve(addr) => {
+            let cfg = load_config(&home, &ov);
+            let key = ov.serve_key.as_deref().unwrap_or("");
+            serve::run_serve(&cfg, &addr, key)
         }
         Command::Tui => {
             let cfg = load_config(&home, &ov);

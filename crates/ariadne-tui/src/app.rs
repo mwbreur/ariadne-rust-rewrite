@@ -8,7 +8,7 @@ use ariadne_core::Config;
 use ariadne_desktop::{DesktopClient, TcpProxyClient};
 use ariadne_tools::{
     MazeClient, ToolRegistry, desktop_tool_entries_with_client, fs_tool_entries,
-    maze_tool_entries, shell_tool_entries, vision_tool_entries,
+    maze_tool_entries, shell_tool_entries, vision_tool_entries, web_tool_entries,
 };
 use serde_json::json;
 
@@ -57,6 +57,9 @@ pub fn build_registry(cfg: &Config) -> (Arc<ToolRegistry>, RuntimeInfo) {
         reg.register(entry);
     }
     for entry in vision_tool_entries() {
+        reg.register(entry);
+    }
+    for entry in web_tool_entries() {
         reg.register(entry);
     }
 
