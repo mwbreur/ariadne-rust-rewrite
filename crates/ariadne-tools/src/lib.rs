@@ -5,7 +5,9 @@
 
 pub mod desktop_tools;
 pub mod fs_tools;
+pub mod maze;
 pub mod shell;
+pub mod vision;
 
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
@@ -15,10 +17,12 @@ use serde_json::{Value, json};
 
 pub use desktop_tools::{call_desktop, desktop_tool_entries, desktop_tool_entries_with_client};
 pub use fs_tools::{
-    DEFAULT_READ_CAP_BYTES, fs_tool_entries, read_file_bounded, validate_path_text,
-    write_file_atomic,
+    DEFAULT_READ_CAP_BYTES, edit_file_exact, fs_tool_entries, grep_files_bounded, list_dir_entries,
+    read_file_bounded, validate_path_text, write_file_atomic,
 };
+pub use maze::{MazeClient, maze_tool_entries, parse_mcp_response, sanitize_session_id};
 pub use shell::{is_secret_env_name, run_shell, shell_danger, shell_tool_entries};
+pub use vision::{VISION_MAX_BYTES, load_image_marker, sniff_mime, vision_tool_entries};
 
 pub type ToolHandler = Arc<dyn Fn(&Value) -> Result<String, String> + Send + Sync>;
 

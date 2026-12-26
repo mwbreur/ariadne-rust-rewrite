@@ -1,4 +1,4 @@
-//! Cross-platform bounded file tools (`fs_read`, `fs_write`).
+//! Cross-platform bounded file tools (`read_file`, `write_file`, `edit_file`, `list_dir`, `grep_files`).
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::ToolEntry;
 
 pub const DEFAULT_READ_CAP_BYTES: usize = 256 * 1024;
+const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules"];
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Reject paths containing NUL bytes or `..` traversal components.
@@ -75,7 +76,10 @@ pub fn read_file_bounded(path: &Path, cap: usize) -> Result<String, String> {
 
 /// Atomic write using a PID-unique temporary file in the target's parent directory.
 pub fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     if !parent.is_dir() {
         return Err(format!("parent directory missing: {}", parent.display()));
     }
@@ -106,6 +110,142 @@ pub fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
         return Err(format!("failed placing '{}': {e}", path.display()));
     }
     Ok(())
+}
+
+/// Replace `old_text` with `new_text` atomically. When `replace_all` is false,
+/// requires an exact unique match so edits never silently change the wrong spot.
+pub fn edit_file_exact(
+    path: &Path,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+) -> Result<usize, String> {
+    if old_text.is_empty() {
+        return Err("old_text must not be empty".to_owned());
+    }
+    let src = read_file_bounded(path, DEFAULT_READ_CAP_BYTES)?;
+    let count = src.matches(old_text).count();
+    if count == 0 {
+        return Err(format!("old_text not found in '{}'", path.display()));
+    }
+    if !replace_all && count > 1 {
+        return Err(format!(
+            "old_text matched {count} times in '{}'; provide more context or set replace_all=true",
+            path.display()
+        ));
+    }
+    let updated = if replace_all {
+        src.replace(old_text, new_text)
+    } else {
+        src.replacen(old_text, new_text, 1)
+    };
+    write_file_atomic(path, &updated)?;
+    Ok(if replace_all { count } else { 1 })
+}
+
+/// Sorted directory listing skipping noisy build/VCS dirs unless explicitly targeted.
+pub fn list_dir_entries(path: &Path, max_entries: usize) -> Result<Vec<String>, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("cannot stat '{}': {e}", path.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("'{}' is not a directory", path.display()));
+    }
+    let rd = fs::read_dir(path).map_err(|e| format!("cannot read dir '{}': {e}", path.display()))?;
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    for item in rd.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        if SKIP_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let Ok(ft) = item.file_type() else { continue };
+        if ft.is_dir() {
+            dirs.push(format!("{name}/"));
+        } else if ft.is_file() {
+            let sz = item.metadata().map(|m| m.len()).unwrap_or(0);
+            files.push(format!("{name} ({sz} B)"));
+        } else if ft.is_symlink() {
+            files.push(format!("{name}@"));
+        }
+    }
+    dirs.sort();
+    files.sort();
+    dirs.extend(files);
+    dirs.truncate(max_entries.max(1));
+    Ok(dirs)
+}
+
+/// Bounded recursive substring search skipping VCS/build/binary/oversized files.
+pub fn grep_files_bounded(
+    root: &Path,
+    pattern: &str,
+    max_matches: usize,
+    case_insensitive: bool,
+) -> Result<Vec<String>, String> {
+    if pattern.is_empty() {
+        return Err("pattern must not be empty".to_owned());
+    }
+    let needle = if case_insensitive {
+        pattern.to_lowercase()
+    } else {
+        pattern.to_owned()
+    };
+    let mut matches = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    let cap = max_matches.clamp(1, 200);
+
+    while let Some(cur) = stack.pop() {
+        if matches.len() >= cap {
+            break;
+        }
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let Ok(rd) = fs::read_dir(&cur) else {
+                continue;
+            };
+            let mut kids = Vec::new();
+            for item in rd.flatten() {
+                let name = item.file_name();
+                if let Some(s) = name.to_str()
+                    && SKIP_DIRS.contains(&s)
+                {
+                    continue;
+                }
+                kids.push(item.path());
+            }
+            kids.sort();
+            for k in kids.into_iter().rev() {
+                stack.push(k);
+            }
+            continue;
+        }
+        if !meta.is_file() || meta.len() > DEFAULT_READ_CAP_BYTES as u64 {
+            continue;
+        }
+        let Ok(text) = read_file_bounded(&cur, DEFAULT_READ_CAP_BYTES) else {
+            continue;
+        };
+        let display = cur.strip_prefix(root).unwrap_or(&cur).display().to_string();
+        for (idx, line) in text.lines().enumerate() {
+            let hit = if case_insensitive {
+                line.to_lowercase().contains(&needle)
+            } else {
+                line.contains(&needle)
+            };
+            if hit {
+                let preview: String = line.trim().chars().take(160).collect();
+                matches.push(format!("{display}:{}: {preview}", idx + 1));
+                if matches.len() >= cap {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(matches)
 }
 
 pub fn fs_tool_entries() -> Vec<ToolEntry> {
@@ -157,6 +297,98 @@ pub fn fs_tool_entries() -> Vec<ToolEntry> {
                 Ok(json!({ "path": raw, "bytes": content.len(), "ok": true }).to_string())
             })),
         },
+        ToolEntry {
+            name: "edit_file".to_owned(),
+            toolset: "fs".to_owned(),
+            description: "Replace exact text inside a UTF-8 file atomically (unique match by default)".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path"},
+                    "old_text": {"type": "string", "description": "Exact text to replace"},
+                    "new_text": {"type": "string", "description": "Replacement text"},
+                    "replace_all": {"type": "boolean", "description": "Replace all occurrences (default false)"}
+                },
+                "required": ["path", "old_text", "new_text"]
+            }),
+            handler: Some(Arc::new(|args: &Value| {
+                let raw = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing string 'path'".to_owned())?;
+                let old_text = args
+                    .get("old_text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing string 'old_text'".to_owned())?;
+                let new_text = args
+                    .get("new_text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing string 'new_text'".to_owned())?;
+                let replace_all = args
+                    .get("replace_all")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                validate_path_text(raw)?;
+                let count = edit_file_exact(Path::new(raw), old_text, new_text, replace_all)?;
+                let bytes = fs::metadata(raw).map(|m| m.len()).unwrap_or(0);
+                Ok(json!({ "path": raw, "replacements": count, "bytes": bytes }).to_string())
+            })),
+        },
+        ToolEntry {
+            name: "list_dir".to_owned(),
+            toolset: "fs".to_owned(),
+            description: "List files and directories sorted (skips .git, target, node_modules)".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Directory path (default '.')"},
+                    "max_entries": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Max entries to return (default 200)"}
+                }
+            }),
+            handler: Some(Arc::new(|args: &Value| {
+                let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
+                validate_path_text(raw)?;
+                let max = args
+                    .get("max_entries")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(200) as usize;
+                let entries = list_dir_entries(Path::new(raw), max)?;
+                Ok(json!({ "path": raw, "count": entries.len(), "entries": entries }).to_string())
+            })),
+        },
+        ToolEntry {
+            name: "grep_files".to_owned(),
+            toolset: "fs".to_owned(),
+            description: "Search text files recursively for a substring (bounded, skips binary/build dirs)".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Substring to search for"},
+                    "path": {"type": "string", "description": "Root directory or file (default '.')"},
+                    "max_matches": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Max matches (default 50)"},
+                    "case_insensitive": {"type": "boolean", "description": "Case-insensitive search (default false)"}
+                },
+                "required": ["pattern"]
+            }),
+            handler: Some(Arc::new(|args: &Value| {
+                let pattern = args
+                    .get("pattern")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing string 'pattern'".to_owned())?;
+                let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
+                validate_path_text(raw)?;
+                let max = args
+                    .get("max_matches")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(50) as usize;
+                let ci = args
+                    .get("case_insensitive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let matches = grep_files_bounded(Path::new(raw), pattern, max, ci)?;
+                Ok(json!({ "pattern": pattern, "count": matches.len(), "matches": matches }).to_string())
+            })),
+        },
     ]
 }
 
@@ -180,6 +412,44 @@ mod tests {
         write_file_atomic(&target, "hello rust").unwrap();
         assert_eq!(read_file_bounded(&target, 1024).unwrap(), "hello rust");
         assert!(read_file_bounded(&target, 4).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_file_enforces_unique_match_and_supports_replace_all() {
+        let dir = std::env::temp_dir().join(format!("ariadne-edit-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let target = dir.join("code.rs");
+
+        write_file_atomic(&target, "foo\nbar\nfoo\n").unwrap();
+        assert!(edit_file_exact(&target, "foo", "baz", false).is_err());
+        assert!(edit_file_exact(&target, "missing", "x", false).is_err());
+        assert_eq!(edit_file_exact(&target, "bar", "qux", false).unwrap(), 1);
+        assert_eq!(read_file_bounded(&target, 1024).unwrap(), "foo\nqux\nfoo\n");
+        assert_eq!(edit_file_exact(&target, "foo", "zed", true).unwrap(), 2);
+        assert_eq!(read_file_bounded(&target, 1024).unwrap(), "zed\nqux\nzed\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_dir_and_grep_skip_noisy_dirs() {
+        let dir = std::env::temp_dir().join(format!("ariadne-grep-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::create_dir_all(dir.join("target")).unwrap();
+        fs::write(dir.join("a.txt"), "needle one\n").unwrap();
+        fs::write(dir.join("sub/b.txt"), "NEEDLE two\n").unwrap();
+        fs::write(dir.join("target/ignored.txt"), "needle skip\n").unwrap();
+
+        let listed = list_dir_entries(&dir, 50).unwrap();
+        assert_eq!(listed[0], "sub/");
+        assert!(listed.iter().any(|e| e.starts_with("a.txt")));
+        assert!(!listed.iter().any(|e| e.starts_with("target")));
+
+        let hits = grep_files_bounded(&dir, "needle", 10, true).unwrap();
+        assert_eq!(hits.len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

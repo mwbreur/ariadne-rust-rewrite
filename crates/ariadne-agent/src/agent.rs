@@ -219,7 +219,7 @@ impl Agent {
 }
 
 /// Built-in system prompt used when `agent.system_prompt` is empty.
-pub fn default_system_prompt(desktop_enabled: bool) -> String {
+pub fn default_system_prompt(desktop_enabled: bool, maze_enabled: bool) -> String {
     let os = std::env::consts::OS;
     let shell = if cfg!(windows) { "cmd.exe" } else { "POSIX sh" };
     let cwd = std::env::current_dir()
@@ -229,9 +229,17 @@ pub fn default_system_prompt(desktop_enabled: bool) -> String {
         "You are Ariadne, a precise engineering agent running on {os}. \
          Working directory: {cwd}. Shell for run_terminal: {shell}.\n\
          - Measure live state with tools instead of guessing; read files before editing them.\n\
+         - Use list_dir and grep_files to explore, edit_file for surgical changes, and run_terminal to verify.\n\
          - Prefer small, verifiable steps and say what you changed.\n\
          - Keep answers concise; use Markdown code blocks for code and commands."
     );
+    if maze_enabled {
+        s.push_str(
+            "\n- You have persistent memory through mazemaker_recall and mazemaker_remember. \
+             Call mazemaker_recall before exploring when a question touches past decisions, ports, \
+             hosts, or prior work.",
+        );
+    }
     if desktop_enabled {
         s.push_str(
             "\n- You control an isolated Linux desktop through desktop_* tools. Call desktop_snapshot \

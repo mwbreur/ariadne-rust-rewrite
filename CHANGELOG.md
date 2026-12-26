@@ -32,8 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ariadne-tools`:
   - `ToolEntry`, `ToolRegistry` (`openai_tools()`, panic-contained `execute()`), and JSON schemas for all tools.
   - Executable `desktop_*` tool handlers (`desktop_tools.rs`) forwarding to `desktopd` with null-stripping and PNG binary → `[[IMAGE ...]]` conversion.
-  - Cross-platform `fs_tools` (`read_file` with bounded size + binary probe, atomic `write_file` via PID-unique temp + rename) and `shell` (`run_terminal` with expanded secret env filtering, timeouts, output caps, and destructive-command guard).
+  - Cross-platform `fs_tools` (`read_file`, atomic `write_file`, exact-match `edit_file`, sorted `list_dir`, bounded recursive `grep_files`), `vision` (`view_image` with MIME sniffing and marker-spoof sanitization), `maze` (`MazeClient` HTTP/MCP client for `mazemaker_recall`/`mazemaker_remember` with `/health` probe and CTL-safe `Mcp-Session-Id`), and `shell` (`run_terminal` with expanded secret env filtering, timeouts, output caps, and destructive-command guard).
 - `ariadne-tui`:
-  - Full `ariadne` executable: interactive `ratatui` TUI (streaming output, tool cards, reasoning toggle, scrollback, UTF-8 safe input, slash commands, interrupt), headless mode (`ask` / `-p` / piped stdin), CLI overrides (`--home`, `--base-url`, `--model`, `--api-key`, `--desktop`, `--no-vision`), `status`, `tools`, and `desktop-health`.
+  - Full `ariadne` executable: interactive `ratatui` TUI with `pulldown-cmark` Markdown rendering (`markdown.rs`), 3 switchable skins (`neural`, `ember`, `mono`), welcome card with live pod status, animated spinner + elapsed timer, compact tool summary cards, input history (`↑`/`↓`), scrollback, UTF-8 safe input, reasoning toggle (`Ctrl+R`), interrupt (`Esc`/`Ctrl+C`), and slash commands (`/help`, `/status`, `/tools`, `/skin`, `/maze`, `/reasoning`, `/clear`, `/quit`).
+  - Headless mode (`ask` / `-p` / piped stdin), CLI overrides (`--home`, `--base-url`, `--model`, `--api-key`, `--desktop`, `--no-vision`), `status`, `tools`, and `desktop-health`.
 - `examples/config.yaml`: starter configuration template (updated with `model.vision` and `desktop.tcp_addr`).
 - Unit tests across all workspace crates.

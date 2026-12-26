@@ -1,5 +1,6 @@
 mod app;
 mod headless;
+mod markdown;
 mod tui;
 
 use std::io::{self, IsTerminal, Read};
@@ -7,7 +8,9 @@ use std::path::PathBuf;
 
 use ariadne_core::{AriadneHome, Config};
 use ariadne_desktop::{MAX_BINARY_BYTES, MAX_METADATA_BYTES, PROTOCOL_VERSION, default_socket_path};
-use ariadne_tools::{ToolRegistry, desktop_tool_entries, fs_tool_entries, shell_tool_entries};
+use ariadne_tools::{
+    ToolRegistry, desktop_tool_entries, fs_tool_entries, shell_tool_entries, vision_tool_entries,
+};
 use serde_json::json;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -141,7 +144,7 @@ fn print_status(home: &AriadneHome, cfg: &Config) {
     } else {
         cfg.desktop.socket_path.clone()
     };
-    let (reg, desktop_ready) = app::build_registry(cfg);
+    let (reg, info) = app::build_registry(cfg);
     println!("ariadne {VERSION} ({os}/{arch})");
     println!("home:           {}", home.root().display());
     println!(
@@ -154,8 +157,19 @@ fn print_status(home: &AriadneHome, cfg: &Config) {
         cfg.model.name, cfg.model.base_url, cfg.model.vision
     );
     println!(
-        "tools:          {} active (desktop_ready={desktop_ready})",
-        reg.len()
+        "tools:          {} active (maze_ready={}, desktop_ready={})",
+        reg.len(),
+        info.maze_ready,
+        info.desktop_ready
+    );
+    println!(
+        "maze:           {} ({})",
+        if info.maze_ready { "ok" } else { "off" },
+        if cfg.memory.mazemaker_url.is_empty() {
+            "disabled"
+        } else {
+            &cfg.memory.mazemaker_url
+        }
     );
     println!("desktop:        enabled={} sock={sock}", cfg.desktop.enabled);
     if !cfg.desktop.tcp_addr.is_empty() {
@@ -179,12 +193,17 @@ fn print_tools() {
     for entry in shell_tool_entries() {
         reg.register(entry);
     }
+    for entry in vision_tool_entries() {
+        reg.register(entry);
+    }
     for entry in desktop_tool_entries() {
         reg.register(entry);
     }
     for entry in reg.all() {
         println!("{:<22} [{}] {}", entry.name, entry.toolset, entry.description);
     }
+    println!("{:<22} [{}] Recall relevant facts from MazeMaker (when maze:ok)", "mazemaker_recall", "maze");
+    println!("{:<22} [{}] Store a discrete fact in MazeMaker (when maze:ok)", "mazemaker_remember", "maze");
 }
 
 fn desktop_health(cfg: &Config) -> i32 {

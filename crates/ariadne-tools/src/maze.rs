@@ -1,0 +1,325 @@
+//! Lightweight HTTP/MCP client for the external MazeMaker memory pod.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use serde_json::{Value, json};
+
+use crate::ToolEntry;
+
+const MCP_SESSION_HEADER: &str = "Mcp-Session-Id";
+const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// Reject HTTP header values containing CTL bytes (`<= 0x1F` or `0x7F`).
+pub fn sanitize_session_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().any(|b| b <= 0x1F || b == 0x7F) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Parse an MCP response body delivered as either plain JSON or SSE (`data: {...}`).
+pub fn parse_mcp_response(body: &str) -> Result<Value, String> {
+    let trimmed = body.trim();
+    if trimmed.starts_with('{') {
+        return serde_json::from_str(trimmed).map_err(|e| format!("mazemaker: invalid JSON: {e}"));
+    }
+    let mut last_json: Option<Value> = None;
+    for line in trimmed.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(data) = line.strip_prefix("data:") {
+            let payload = data.trim();
+            if payload.is_empty() || payload == "[DONE]" {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(payload) {
+                last_json = Some(v);
+            }
+        }
+    }
+    last_json.ok_or_else(|| {
+        let preview: String = trimmed.chars().take(200).collect();
+        format!("mazemaker: unparseable MCP response: {preview}")
+    })
+}
+
+fn extract_mcp_text(rpc: &Value) -> Result<String, String> {
+    if let Some(err) = rpc.get("error")
+        && !err.is_null()
+    {
+        return Err(format!("mazemaker error: {err}"));
+    }
+    let Some(result) = rpc.get("result") else {
+        return Ok(rpc.to_string());
+    };
+    if let Some(items) = result.get("content").and_then(Value::as_array) {
+        let texts: Vec<&str> = items
+            .iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .collect();
+        if !texts.is_empty() {
+            return Ok(texts.join("\n"));
+        }
+    }
+    Ok(result.to_string())
+}
+
+pub struct MazeClient {
+    base_url: String,
+    probe_http: reqwest::blocking::Client,
+    rpc_http: reqwest::blocking::Client,
+    session_id: Mutex<Option<String>>,
+    next_id: Mutex<u64>,
+}
+
+impl MazeClient {
+    pub fn new(base_url: &str) -> Result<Self, String> {
+        let base = base_url.trim().trim_end_matches('/').to_owned();
+        let base = base.strip_suffix("/mcp").unwrap_or(&base).trim_end_matches('/').to_owned();
+        if base.is_empty() {
+            return Err("mazemaker_url is empty".to_owned());
+        }
+        let probe_http = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_millis(1500))
+            .timeout(Duration::from_millis(2000))
+            .user_agent(concat!("ariadne-rs/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| format!("mazemaker HTTP client: {e}"))?;
+        let rpc_http = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(30))
+            .user_agent(concat!("ariadne-rs/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| format!("mazemaker HTTP client: {e}"))?;
+        Ok(Self {
+            base_url: base,
+            probe_http,
+            rpc_http,
+            session_id: Mutex::new(None),
+            next_id: Mutex::new(1),
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Fast GET `<base>/health` check; never blocks startup for long.
+    pub fn probe(&self) -> bool {
+        let url = format!("{}/health", self.base_url);
+        let Ok(resp) = self.probe_http.get(&url).send() else {
+            return false;
+        };
+        if !resp.status().is_success() {
+            return false;
+        }
+        let Ok(text) = resp.text() else {
+            return false;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            return false;
+        };
+        v.get("status").and_then(Value::as_str) == Some("ok")
+            || v.get("mazemaker_reachable").and_then(Value::as_bool) == Some(true)
+    }
+
+    fn alloc_id(&self) -> u64 {
+        let mut g = self.next_id.lock().unwrap_or_else(|p| p.into_inner());
+        let id = *g;
+        *g = g.wrapping_add(1);
+        id
+    }
+
+    fn ensure_session(&self) -> Result<Option<String>, String> {
+        {
+            let g = self.session_id.lock().unwrap_or_else(|p| p.into_inner());
+            if g.is_some() {
+                return Ok(g.clone());
+            }
+        }
+        let url = format!("{}/mcp", self.base_url);
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": self.alloc_id(),
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "ariadne-rs",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            }
+        });
+        let payload = serde_json::to_vec(&body)
+            .map_err(|e| format!("mazemaker serialize failed: {e}"))?;
+        let resp = self
+            .rpc_http
+            .post(&url)
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "application/json, text/event-stream")
+            .body(payload)
+            .send()
+            .map_err(|e| format!("mazemaker initialize failed: {e}"))?;
+        let status = resp.status();
+        let sid = resp
+            .headers()
+            .get(MCP_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(sanitize_session_id);
+        let text = resp.text().unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("mazemaker initialize HTTP {status}: {text}"));
+        }
+        let _ = parse_mcp_response(&text)?;
+        if let Some(ref s) = sid {
+            let mut g = self.session_id.lock().unwrap_or_else(|p| p.into_inner());
+            *g = Some(s.clone());
+        }
+        Ok(sid)
+    }
+
+    pub fn call_tool(&self, name: &str, arguments: Value) -> Result<String, String> {
+        let sid = self.ensure_session()?;
+        let url = format!("{}/mcp", self.base_url);
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": self.alloc_id(),
+            "method": "tools/call",
+            "params": {
+                "name": name,
+                "arguments": arguments,
+            }
+        });
+        let payload = serde_json::to_vec(&body)
+            .map_err(|e| format!("mazemaker serialize failed: {e}"))?;
+        let mut req = self
+            .rpc_http
+            .post(&url)
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, "application/json, text/event-stream")
+            .body(payload);
+        if let Some(ref s) = sid {
+            req = req.header(MCP_SESSION_HEADER, s);
+        }
+        let resp = req
+            .send()
+            .map_err(|e| format!("mazemaker call '{name}' failed: {e}"))?;
+        let status = resp.status();
+        if let Some(new_sid) = resp
+            .headers()
+            .get(MCP_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(sanitize_session_id)
+        {
+            let mut g = self.session_id.lock().unwrap_or_else(|p| p.into_inner());
+            *g = Some(new_sid);
+        }
+        let text = resp.text().unwrap_or_default();
+        if !status.is_success() {
+            // Clear stale session so the next call re-initializes cleanly.
+            let mut g = self.session_id.lock().unwrap_or_else(|p| p.into_inner());
+            *g = None;
+            return Err(format!("mazemaker HTTP {status}: {text}"));
+        }
+        let rpc = parse_mcp_response(&text)?;
+        extract_mcp_text(&rpc)
+    }
+}
+
+pub fn maze_tool_entries(client: Arc<MazeClient>) -> Vec<ToolEntry> {
+    let recall_client = Arc::clone(&client);
+    let remember_client = client;
+    vec![
+        ToolEntry {
+            name: "mazemaker_recall".to_owned(),
+            toolset: "maze".to_owned(),
+            description: "Recall relevant facts and decisions from the MazeMaker semantic memory graph".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Semantic search query"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Maximum memories to return"}
+                },
+                "required": ["query"]
+            }),
+            handler: Some(Arc::new(move |args: &Value| {
+                let query = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing string 'query'".to_owned())?;
+                let mut params = json!({ "query": query });
+                if let Some(lim) = args.get("limit").and_then(Value::as_i64) {
+                    params["limit"] = json!(lim.clamp(1, 20));
+                }
+                recall_client.call_tool("mazemaker_recall", params)
+            })),
+        },
+        ToolEntry {
+            name: "mazemaker_remember".to_owned(),
+            toolset: "maze".to_owned(),
+            description: "Store a discrete fact, decision, bug fix, or status snapshot in MazeMaker".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Short labelled title (e.g. 'fact:ports')"},
+                    "content": {"type": "string", "description": "Body describing what is true and why"},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional tags"}
+                },
+                "required": ["title", "content"]
+            }),
+            handler: Some(Arc::new(move |args: &Value| {
+                let title = args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing string 'title'".to_owned())?;
+                let content = args
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing string 'content'".to_owned())?;
+                let mut params = json!({ "title": title, "content": content });
+                if let Some(tags) = args.get("tags").and_then(Value::as_array) {
+                    params["tags"] = Value::Array(tags.clone());
+                }
+                remember_client.call_tool("mazemaker_remember", params)
+            })),
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_session_id_against_ctl_bytes() {
+        assert_eq!(sanitize_session_id(" abc-123 \r\n"), Some("abc-123".to_owned()));
+        assert_eq!(sanitize_session_id("bad\r\ninjected"), None);
+        assert_eq!(sanitize_session_id("bad\x00id"), None);
+        assert_eq!(sanitize_session_id("   "), None);
+    }
+
+    #[test]
+    fn parses_plain_json_and_sse_mcp_responses() {
+        let plain = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"hello"}]}}"#;
+        let v = parse_mcp_response(plain).unwrap();
+        assert_eq!(extract_mcp_text(&v).unwrap(), "hello");
+
+        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"from sse\"}]}}\n\n";
+        let v2 = parse_mcp_response(sse).unwrap();
+        assert_eq!(extract_mcp_text(&v2).unwrap(), "from sse");
+    }
+
+    #[test]
+    fn surfaces_rpc_errors_and_rejects_garbage() {
+        let err_rpc = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"bad params"}}"#;
+        let v = parse_mcp_response(err_rpc).unwrap();
+        assert!(extract_mcp_text(&v).unwrap_err().contains("bad params"));
+        assert!(parse_mcp_response("not json at all").is_err());
+    }
+}
