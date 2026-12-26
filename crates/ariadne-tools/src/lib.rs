@@ -6,6 +6,7 @@
 pub mod desktop_tools;
 pub mod fs_tools;
 pub mod maze;
+pub mod patch_apply;
 pub mod shell;
 pub mod vision;
 pub mod web;
@@ -22,6 +23,7 @@ pub use fs_tools::{
     read_file_bounded, validate_path_text, write_file_atomic,
 };
 pub use maze::{MazeClient, maze_tool_entries, parse_mcp_response, sanitize_session_id};
+pub use patch_apply::{apply_patch_text, patch_tool_entries};
 pub use shell::{is_secret_env_name, run_shell, shell_danger, shell_tool_entries};
 pub use vision::{VISION_MAX_BYTES, load_image_marker, sniff_mime, vision_tool_entries};
 pub use web::{DEFAULT_WEB_MAX_BYTES, fetch_url, html_to_text, is_safe_url, web_tool_entries};

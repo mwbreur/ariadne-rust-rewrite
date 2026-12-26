@@ -107,6 +107,24 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, &'static s
     })
 }
 
+fn format_sse_chunk(id: &str, model: &str, content: Option<&str>, finish_reason: Option<&str>) -> String {
+    let delta = match content {
+        Some(c) => json!({ "content": c }),
+        None => json!({}),
+    };
+    let chunk = json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": delta,
+            "finish_reason": finish_reason,
+        }]
+    });
+    format!("data: {chunk}\n\n")
+}
+
 fn write_json(stream: &mut TcpStream, status: &str, body: &Value) {
     let payload = body.to_string();
     let resp = format!(
@@ -231,6 +249,34 @@ fn handle_conn(mut stream: TcpStream, cfg: Arc<Config>, api_key: Arc<String>) {
                     return;
                 }
             };
+            let stream_mode = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let req_id = format!("chatcmpl-ariadne-{now}");
+
+            if stream_mode {
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+                if stream.write_all(hdr.as_bytes()).is_err() {
+                    return;
+                }
+                let _ = stream.flush();
+                let outcome = agent.run(&prompt, &mut |ev| {
+                    if let AgentEvent::Content(chunk) = ev {
+                        let line = format_sse_chunk(&req_id, &cfg.model.name, Some(&chunk), None);
+                        let _ = stream.write_all(line.as_bytes());
+                        let _ = stream.flush();
+                    }
+                });
+                let fr = if outcome == RunOutcome::Finished { "stop" } else { "length" };
+                let end_chunk = format_sse_chunk(&req_id, &cfg.model.name, None, Some(fr));
+                let _ = stream.write_all(end_chunk.as_bytes());
+                let _ = stream.write_all(b"data: [DONE]\n\n");
+                let _ = stream.flush();
+                return;
+            }
+
             let mut reply = String::new();
             let mut last_err = None;
             let outcome = agent.run(&prompt, &mut |ev| match ev {
@@ -246,15 +292,11 @@ fn handle_conn(mut stream: TcpStream, cfg: Arc<Config>, api_key: Arc<String>) {
                 );
                 return;
             }
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
             write_json(
                 &mut stream,
                 "200 OK",
                 &json!({
-                    "id": format!("chatcmpl-ariadne-{now}"),
+                    "id": req_id,
                     "object": "chat.completion",
                     "created": now,
                     "model": cfg.model.name,
@@ -378,5 +420,19 @@ mod tests {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"ab"));
+    }
+
+    #[test]
+    fn formats_sse_chunks_in_openai_shape() {
+        let c = format_sse_chunk("id-1", "m", Some("hi"), None);
+        assert!(c.starts_with("data: ") && c.ends_with("\n\n"));
+        let v: Value = serde_json::from_str(c.trim_start_matches("data: ").trim()).unwrap();
+        assert_eq!(v["object"], "chat.completion.chunk");
+        assert_eq!(v["choices"][0]["delta"]["content"], "hi");
+        assert!(v["choices"][0]["finish_reason"].is_null());
+
+        let end = format_sse_chunk("id-1", "m", None, Some("stop"));
+        let ve: Value = serde_json::from_str(end.trim_start_matches("data: ").trim()).unwrap();
+        assert_eq!(ve["choices"][0]["finish_reason"], "stop");
     }
 }

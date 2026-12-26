@@ -5,6 +5,7 @@ members = [
     "crates/ariadne-desktop",
     "crates/ariadne-agent",
     "crates/ariadne-tools",
+    "crates/ariadne-learn",
     "crates/ariadne-tui",
 ]
 
@@ -16,6 +17,8 @@ authors = ["ITERFORM"]
 
 [workspace.dependencies]
 base64 = "0.22"
+crc32c = "0.6"
+fs2 = "0.4"
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = "0.29"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
@@ -30,6 +33,7 @@ ariadne-core = { path = "crates/ariadne-core" }
 ariadne-desktop = { path = "crates/ariadne-desktop" }
 ariadne-agent = { path = "crates/ariadne-agent" }
 ariadne-tools = { path = "crates/ariadne-tools" }
+ariadne-learn = { path = "crates/ariadne-learn" }
 
 [profile.release]
 lto = "thin"

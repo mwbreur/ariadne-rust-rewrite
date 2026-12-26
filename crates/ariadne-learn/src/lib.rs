@@ -1,0 +1,522 @@
+//! Multi-instance safe shared learning ledger (`ariadne-learn`).
+//!
+//! Uses cross-platform OS file locks (`fs2::FileExt::lock_exclusive`) on
+//! `<dir>/LOCK`, append-only CRC32C-framed journal segments, and explicit error
+//! propagation (fixing the two bugs found in `ITERFORM/Ariadne@23b7bf6`:
+//! ignored `record()` failures in `merge_into_main()` and stale published stats
+//! after `catch_up()`).
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+const SEGMENT_FILE: &str = "seg-00000001.jnl";
+const LOCK_FILE: &str = "LOCK";
+const PENDING_MERGE_FILE: &str = "PENDING_MERGE";
+const MAX_FRAME_BYTES: usize = 1 << 20; // 1 MiB
+const HEADER_BYTES: usize = 8; // len: u32 LE + crc32c: u32 LE
+
+#[derive(Debug, Error)]
+pub enum LearnError {
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("record payload too large ({0} bytes, max {MAX_FRAME_BYTES})")]
+    RecordTooLarge(usize),
+    #[error("failed to remove PENDING_MERGE marker: {0}")]
+    RemovePending(std::io::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RecordKind {
+    TurnEnd {
+        iterations: u32,
+        ok: bool,
+        duration_ms: u64,
+    },
+    ToolOutcome {
+        name: String,
+        ok: bool,
+        duration_ms: u64,
+    },
+    Pin {
+        note: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    pub seq: u64,
+    pub ts_unix: u64,
+    pub kind: RecordKind,
+}
+
+impl Record {
+    pub fn new(kind: RecordKind) -> Self {
+        let ts_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Self { seq: 0, ts_unix, kind }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolStats {
+    pub calls: u64,
+    pub ok: u64,
+    pub total_ms: u64,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stats {
+    pub records: u64,
+    pub turns: u64,
+    pub turns_ok: u64,
+    pub tool_calls: u64,
+    pub tool_ok: u64,
+    pub pins: u64,
+    pub torn_bytes: u64,
+    pub by_tool: BTreeMap<String, ToolStats>,
+}
+
+impl Stats {
+    pub fn apply(&mut self, r: &Record) {
+        self.records += 1;
+        match &r.kind {
+            RecordKind::TurnEnd { ok, .. } => {
+                self.turns += 1;
+                if *ok {
+                    self.turns_ok += 1;
+                }
+            }
+            RecordKind::ToolOutcome {
+                name,
+                ok,
+                duration_ms,
+            } => {
+                self.tool_calls += 1;
+                if *ok {
+                    self.tool_ok += 1;
+                }
+                let entry = self.by_tool.entry(name.clone()).or_default();
+                entry.calls += 1;
+                if *ok {
+                    entry.ok += 1;
+                }
+                entry.total_ms = entry.total_ms.saturating_add(*duration_ms);
+            }
+            RecordKind::Pin { .. } => {
+                self.pins += 1;
+            }
+        }
+    }
+
+    pub fn tool_success_pct(&self) -> Option<u32> {
+        if self.tool_calls == 0 {
+            return None;
+        }
+        Some(((self.tool_ok * 100) / self.tool_calls) as u32)
+    }
+}
+
+/// Cross-platform RAII exclusive file lock backed by `fs2`.
+struct FileLock {
+    file: File,
+}
+
+impl FileLock {
+    fn acquire(path: &Path) -> Result<Self, LearnError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|source| LearnError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+        file.lock_exclusive().map_err(|source| LearnError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, LearnError> {
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(LearnError::RecordTooLarge(payload.len()));
+    }
+    let len = payload.len() as u32;
+    let crc = crc32c::crc32c(payload);
+    let mut out = Vec::with_capacity(HEADER_BYTES + payload.len());
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+#[derive(Default)]
+struct ReplayResult {
+    records: Vec<Record>,
+    last_seq: u64,
+    torn_bytes: u64,
+}
+
+/// Replay all valid CRC32C-checked frames from `<dir>/seg-00000001.jnl`.
+/// Stops cleanly at any truncated or CRC-mismatched tail frame and records `torn_bytes`.
+fn replay_dir(dir: &Path, after_seq: u64) -> Result<ReplayResult, LearnError> {
+    let seg_path = dir.join(SEGMENT_FILE);
+    if !seg_path.exists() {
+        return Ok(ReplayResult::default());
+    }
+    let mut file = File::open(&seg_path).map_err(|source| LearnError::Io {
+        path: seg_path.display().to_string(),
+        source,
+    })?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|source| LearnError::Io {
+        path: seg_path.display().to_string(),
+        source,
+    })?;
+
+    let mut out = ReplayResult::default();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes.len() - pos < HEADER_BYTES {
+            out.torn_bytes += (bytes.len() - pos) as u64;
+            break;
+        }
+        let len = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+            as usize;
+        let expected_crc =
+            u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]);
+        if len > MAX_FRAME_BYTES || bytes.len() - pos - HEADER_BYTES < len {
+            out.torn_bytes += (bytes.len() - pos) as u64;
+            break;
+        }
+        let payload = &bytes[pos + HEADER_BYTES..pos + HEADER_BYTES + len];
+        if crc32c::crc32c(payload) != expected_crc {
+            out.torn_bytes += (bytes.len() - pos) as u64;
+            break;
+        }
+        let Ok(rec) = serde_json::from_slice::<Record>(payload) else {
+            out.torn_bytes += (bytes.len() - pos) as u64;
+            break;
+        };
+        if rec.seq > out.last_seq {
+            out.last_seq = rec.seq;
+        }
+        if rec.seq > after_seq {
+            out.records.push(rec);
+        }
+        pos += HEADER_BYTES + len;
+    }
+    Ok(out)
+}
+
+#[derive(Default)]
+struct InnerState {
+    last_seq: u64,
+    stats: Stats,
+}
+
+/// Multi-instance safe shared learning ledger.
+#[derive(Clone)]
+pub struct Ledger {
+    dir: PathBuf,
+    state: Arc<RwLock<InnerState>>,
+}
+
+impl Ledger {
+    pub fn open_shared(dir: impl Into<PathBuf>) -> Result<Self, LearnError> {
+        let dir = dir.into();
+        fs::create_dir_all(&dir).map_err(|source| LearnError::Io {
+            path: dir.display().to_string(),
+            source,
+        })?;
+        let _lk = FileLock::acquire(&dir.join(LOCK_FILE))?;
+        let replay = replay_dir(&dir, 0)?;
+        let mut stats = Stats {
+            torn_bytes: replay.torn_bytes,
+            ..Default::default()
+        };
+        for r in &replay.records {
+            stats.apply(r);
+        }
+        Ok(Self {
+            dir,
+            state: Arc::new(RwLock::new(InnerState {
+                last_seq: replay.last_seq,
+                stats,
+            })),
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Acquire the cross-process lock, catch up with peer writes, append one
+    /// durable CRC32C-framed record, sync, and publish updated `Stats`.
+    pub fn record(&self, kind: RecordKind) -> Result<u64, LearnError> {
+        let _lk = FileLock::acquire(&self.dir.join(LOCK_FILE))?;
+        let mut st = self.state.write().unwrap_or_else(|p| p.into_inner());
+        Self::catch_up_inner(&self.dir, &mut st)?;
+
+        let next_seq = st.last_seq + 1;
+        let mut rec = Record::new(kind);
+        rec.seq = next_seq;
+        let payload = serde_json::to_vec(&rec)?;
+        let frame = encode_frame(&payload)?;
+
+        let seg_path = self.dir.join(SEGMENT_FILE);
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&seg_path)
+            .map_err(|source| LearnError::Io {
+                path: seg_path.display().to_string(),
+                source,
+            })?;
+        file.write_all(&frame).map_err(|source| LearnError::Io {
+            path: seg_path.display().to_string(),
+            source,
+        })?;
+        file.sync_data().map_err(|source| LearnError::Io {
+            path: seg_path.display().to_string(),
+            source,
+        })?;
+
+        st.last_seq = next_seq;
+        st.stats.apply(&rec);
+        Ok(next_seq)
+    }
+
+    /// Fold any records written by peer instances since our last observed `seq`.
+    /// Always updates the published `Stats` snapshot (even if `torn_bytes` changed
+    /// or 0 new peer records were found).
+    pub fn catch_up(&self) -> Result<u64, LearnError> {
+        let _lk = FileLock::acquire(&self.dir.join(LOCK_FILE))?;
+        let mut st = self.state.write().unwrap_or_else(|p| p.into_inner());
+        Self::catch_up_inner(&self.dir, &mut st)
+    }
+
+    fn catch_up_inner(dir: &Path, st: &mut InnerState) -> Result<u64, LearnError> {
+        let replay = replay_dir(dir, st.last_seq)?;
+        let added = replay.records.len() as u64;
+        for r in &replay.records {
+            st.stats.apply(r);
+        }
+        st.last_seq = st.last_seq.max(replay.last_seq);
+        st.stats.torn_bytes = replay.torn_bytes;
+        Ok(added)
+    }
+
+    /// Return a snapshot of the currently published `Stats`.
+    pub fn stats(&self) -> Stats {
+        self.state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .stats
+            .clone()
+    }
+
+    /// Read-only load of all valid records in `dir` without creating files or taking a write lock.
+    pub fn load_readonly(dir: &Path) -> Result<Stats, LearnError> {
+        let replay = replay_dir(dir, 0)?;
+        let mut stats = Stats {
+            torn_bytes: replay.torn_bytes,
+            ..Default::default()
+        };
+        for r in &replay.records {
+            stats.apply(r);
+        }
+        Ok(stats)
+    }
+
+    /// Replay all records from `self.dir` into `main_dir`.
+    ///
+    /// Unlike `ITERFORM/Ariadne@23b7bf6`, every `main.record(...)` error is
+    /// propagated immediately and `PENDING_MERGE` is removed ONLY after every
+    /// record succeeds durably.
+    pub fn merge_into_main(&self, main_dir: &Path) -> Result<u64, LearnError> {
+        let main = Ledger::open_shared(main_dir)?;
+        let local = replay_dir(&self.dir, 0)?;
+        let mut merged = 0u64;
+        for rec in local.records {
+            main.record(rec.kind)?;
+            merged += 1;
+        }
+        let pending = self.dir.join(PENDING_MERGE_FILE);
+        if pending.exists() {
+            fs::remove_file(&pending).map_err(LearnError::RemovePending)?;
+        }
+        Ok(merged)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    fn temp_ledger_dir(tag: &str) -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(1);
+        let d = std::env::temp_dir().join(format!(
+            "ariadne-learn-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn roundtrip_record_and_readonly_reload() {
+        let dir = temp_ledger_dir("roundtrip");
+        let ledger = Ledger::open_shared(&dir).unwrap();
+        assert_eq!(
+            ledger
+                .record(RecordKind::ToolOutcome {
+                    name: "read_file".to_owned(),
+                    ok: true,
+                    duration_ms: 12,
+                })
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            ledger
+                .record(RecordKind::TurnEnd {
+                    iterations: 2,
+                    ok: true,
+                    duration_ms: 450,
+                })
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            ledger
+                .record(RecordKind::Pin {
+                    note: "remember this".to_owned(),
+                })
+                .unwrap(),
+            3
+        );
+
+        let ro = Ledger::load_readonly(&dir).unwrap();
+        assert_eq!(ro.records, 3);
+        assert_eq!(ro.turns, 1);
+        assert_eq!(ro.tool_calls, 1);
+        assert_eq!(ro.tool_ok, 1);
+        assert_eq!(ro.pins, 1);
+        assert_eq!(ro.torn_bytes, 0);
+        assert_eq!(ro.by_tool["read_file"].calls, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_multi_instance_convergence() {
+        let dir = temp_ledger_dir("multi");
+        let a = Ledger::open_shared(&dir).unwrap();
+        let b = Ledger::open_shared(&dir).unwrap();
+
+        for i in 0..10 {
+            a.record(RecordKind::ToolOutcome {
+                name: format!("tool_a_{}", i % 2),
+                ok: true,
+                duration_ms: 5,
+            })
+            .unwrap();
+            b.record(RecordKind::ToolOutcome {
+                name: "tool_b".to_owned(),
+                ok: i % 2 == 0,
+                duration_ms: 7,
+            })
+            .unwrap();
+        }
+
+        a.catch_up().unwrap();
+        b.catch_up().unwrap();
+        assert_eq!(a.stats().records, 20);
+        assert_eq!(b.stats().records, 20);
+        assert_eq!(a.stats(), b.stats());
+
+        let ro = Ledger::load_readonly(&dir).unwrap();
+        assert_eq!(ro, a.stats());
+        assert_eq!(ro.torn_bytes, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn torn_tail_is_ignored_cleanly() {
+        let dir = temp_ledger_dir("torn");
+        let ledger = Ledger::open_shared(&dir).unwrap();
+        ledger
+            .record(RecordKind::Pin {
+                note: "good".to_owned(),
+            })
+            .unwrap();
+
+        // Append garbage partial frame bytes.
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(dir.join(SEGMENT_FILE))
+            .unwrap();
+        f.write_all(&[0x10, 0x00, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef, 0x01])
+            .unwrap();
+        drop(f);
+
+        let ro = Ledger::load_readonly(&dir).unwrap();
+        assert_eq!(ro.records, 1);
+        assert_eq!(ro.pins, 1);
+        assert_eq!(ro.torn_bytes, 9);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_into_main_copies_records_and_clears_pending_marker() {
+        let local_dir = temp_ledger_dir("merge_local");
+        let main_dir = temp_ledger_dir("merge_main");
+        let local = Ledger::open_shared(&local_dir).unwrap();
+        local
+            .record(RecordKind::Pin {
+                note: "from local".to_owned(),
+            })
+            .unwrap();
+        fs::write(local_dir.join(PENDING_MERGE_FILE), b"1").unwrap();
+
+        let merged = local.merge_into_main(&main_dir).unwrap();
+        assert_eq!(merged, 1);
+        assert!(!local_dir.join(PENDING_MERGE_FILE).exists());
+        assert_eq!(Ledger::load_readonly(&main_dir).unwrap().pins, 1);
+
+        let _ = fs::remove_dir_all(&local_dir);
+        let _ = fs::remove_dir_all(&main_dir);
+    }
+}

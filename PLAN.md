@@ -95,14 +95,15 @@ Planned future crates (added when their milestone begins):
 - [x] Single `Agent::run` loop shared by TUI and headless mode
 - [x] Core tools with Windows + Linux parity:
   - [x] `read_file`, `write_file`, `edit_file`, `list_dir`, `grep_files` (bounded, atomic temp+rename, unique-match edits)
-  - [ ] `patch_apply` (multi-file V4A patch format)
+  - [x] `apply_patch` (multi-file V4A patch format, all-or-nothing in-memory planning)
   - [x] `run_terminal` (secret env filtering, `sh`/`cmd`, timeouts, output caps, destructive-command guard)
   - [ ] `run_terminal` job control (Linux process groups / Windows Job Objects)
   - [x] `view_image` (`[[IMAGE ...]]` marker extraction, MIME sniff, 8 MiB cap, marker spoofing sanitization)
   - [x] `web_fetch` (SSRF-guarded with `IpAddr::to_canonical()`, no redirects, HTML-to-text)
   - [x] MazeMaker MCP client (`mazemaker_recall`, `mazemaker_remember`) with `/health` probe and CTL-safe `Mcp-Session-Id`
-- [x] Interactive `ratatui` + `crossterm` TUI (syntax-highlighted Markdown, 4 skins via `Ctrl+L`, live `Inspector` sidebar via `Ctrl+B`, animated spinner, welcome card, tool summary cards, input history, `/copy`, `/save`, reasoning toggle, scrolling, interrupt, `/maze`, `/status`)
-- [x] Built-in OpenAI-compatible `--serve <ADDR>` HTTP API (`/health`, `/v1/models`, `/v1/chat/completions`, constant-time Bearer auth)
+- [x] Interactive `ratatui` + `crossterm` TUI (syntax-highlighted Markdown, 4 skins via `Ctrl+L`, live `Inspector` sidebar via `Ctrl+B`, animated spinner, welcome card, tool summary cards, input history, `/copy`, `/save`, `/learn`, `/pin`, reasoning toggle, scrolling, interrupt, `/maze`, `/status`)
+- [x] Built-in OpenAI-compatible `--serve <ADDR>` HTTP API (`/health`, `/v1/models`, `/v1/chat/completions` with `stream: true` SSE, constant-time Bearer auth)
+- [x] `ariadne-learn`: cross-platform multi-instance safe shared ledger (`fs2` file locks, CRC32C-framed journal, torn-tail recovery, explicit `merge_into_main()` error propagation, live TUI/CLI stats)
 - [x] Live `UnixSocketClient` (Linux) + `TcpProxyClient` (Windows & remote hosts) in `ariadne-desktop`
 - [x] Executable `desktop_*` tool handlers (`ToolRegistry::execute`, JSON schemas, PNG binary channel → `[[IMAGE ...]]` marker)
 

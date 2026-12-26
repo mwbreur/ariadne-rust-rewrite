@@ -8,7 +8,8 @@ use ariadne_core::Config;
 use ariadne_desktop::{DesktopClient, TcpProxyClient};
 use ariadne_tools::{
     MazeClient, ToolRegistry, desktop_tool_entries_with_client, fs_tool_entries,
-    maze_tool_entries, shell_tool_entries, vision_tool_entries, web_tool_entries,
+    maze_tool_entries, patch_tool_entries, shell_tool_entries, vision_tool_entries,
+    web_tool_entries,
 };
 use serde_json::json;
 
@@ -51,6 +52,9 @@ pub fn make_desktop_client(cfg: &Config) -> Option<Arc<dyn DesktopClient>> {
 pub fn build_registry(cfg: &Config) -> (Arc<ToolRegistry>, RuntimeInfo) {
     let mut reg = ToolRegistry::new();
     for entry in fs_tool_entries() {
+        reg.register(entry);
+    }
+    for entry in patch_tool_entries() {
         reg.register(entry);
     }
     for entry in shell_tool_entries() {

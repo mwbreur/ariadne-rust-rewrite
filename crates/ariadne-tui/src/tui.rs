@@ -11,7 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ariadne_agent::{AgentEvent, RunOutcome};
-use ariadne_core::Config;
+use ariadne_core::{AriadneHome, Config};
+use ariadne_learn::{Ledger, RecordKind};
 use ariadne_tools::{MazeClient, write_file_atomic};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
@@ -186,6 +187,8 @@ enum SlashCmd {
     Tools,
     Status,
     Sidebar,
+    Learn,
+    Pin(String),
     Copy,
     Save(String),
     ToggleReasoning,
@@ -208,6 +211,8 @@ fn parse_slash(raw: &str) -> Option<SlashCmd> {
         "/tools" => Some(SlashCmd::Tools),
         "/status" => Some(SlashCmd::Status),
         "/sidebar" => Some(SlashCmd::Sidebar),
+        "/learn" => Some(SlashCmd::Learn),
+        "/pin" => arg.map(|n| SlashCmd::Pin(n.to_owned())),
         "/copy" => Some(SlashCmd::Copy),
         "/save" => arg.map(|p| SlashCmd::Save(p.to_owned())),
         "/reasoning" => Some(SlashCmd::ToggleReasoning),
@@ -265,10 +270,17 @@ struct TuiState {
     desktop_ready: bool,
     maze_ready: bool,
     maze_client: Option<Arc<MazeClient>>,
+    ledger: Option<Ledger>,
 }
 
 impl TuiState {
-    fn new(model: String, base_url: String, info: RuntimeInfo, tool_list: Vec<String>) -> Self {
+    fn new(
+        model: String,
+        base_url: String,
+        info: RuntimeInfo,
+        tool_list: Vec<String>,
+        ledger: Option<Ledger>,
+    ) -> Self {
         let cwd = std::env::current_dir()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "unknown".to_owned());
@@ -300,6 +312,7 @@ impl TuiState {
             desktop_ready: info.desktop_ready,
             maze_ready: info.maze_ready,
             maze_client: info.maze_client,
+            ledger,
         }
     }
 
@@ -392,6 +405,13 @@ impl TuiState {
                 if self.recent_tools.len() > 10 {
                     self.recent_tools.remove(0);
                 }
+                if let Some(ref ledger) = self.ledger {
+                    let _ = ledger.record(RecordKind::ToolOutcome {
+                        name: name.clone(),
+                        ok,
+                        duration_ms: ms,
+                    });
+                }
                 let summary = summarize_tool_result(&name, ok, &output);
                 self.entries.push(Entry::ToolResult { name, ok, output: summary });
             }
@@ -407,8 +427,19 @@ impl TuiState {
             }
             AgentEvent::Finished { iterations } => {
                 self.turns_completed += 1;
+                let ms = self
+                    .busy_since
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(0);
                 if let Some(t) = self.busy_since {
                     self.last_turn_secs = t.elapsed().as_secs_f32();
+                }
+                if let Some(ref ledger) = self.ledger {
+                    let _ = ledger.record(RecordKind::TurnEnd {
+                        iterations: iterations as u32,
+                        ok: true,
+                        duration_ms: ms,
+                    });
                 }
                 self.status_note = format!(
                     "done ({iterations} turn{} · {:.1}s)",
@@ -608,6 +639,17 @@ impl TuiState {
             Span::styled("  elapsed ", Style::default().fg(th.muted)),
             Span::styled(format!("{secs:.1}s"), Style::default().fg(th.text)),
         ]));
+        if let Some(ref ledger) = self.ledger {
+            let st = ledger.stats();
+            let pct = st
+                .tool_success_pct()
+                .map(|p| format!(" ({p}%)"))
+                .unwrap_or_default();
+            lines.push(Line::from(vec![
+                Span::styled("  learn   ", Style::default().fg(th.muted)),
+                Span::styled(format!("{} rec{pct}", st.records), Style::default().fg(th.ok)),
+            ]));
+        }
         lines.push(Line::raw(""));
 
         // Pods
@@ -924,13 +966,18 @@ fn clip_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
-pub fn run_tui(cfg: &Config) -> i32 {
+pub fn run_tui(home: &AriadneHome, cfg: &Config) -> i32 {
     let (mut agent, info) = match build_agent(cfg) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("ariadne: {e}");
             return 1;
         }
+    };
+    let ledger = if cfg.learn.enabled {
+        Ledger::open_shared(home.learn()).ok()
+    } else {
+        None
     };
 
     let interrupt: Arc<AtomicBool> = agent.interrupt_handle();
@@ -963,7 +1010,7 @@ pub fn run_tui(cfg: &Config) -> i32 {
     });
 
     let mut term = TerminalGuard::enter();
-    let mut state = TuiState::new(model, cfg.model.base_url.clone(), info, tool_list);
+    let mut state = TuiState::new(model, cfg.model.base_url.clone(), info, tool_list, ledger);
     let mut should_quit = false;
 
     while !should_quit {
@@ -1084,9 +1131,33 @@ fn handle_key(
             if let Some(sc) = parse_slash(trimmed) {
                 match sc {
                     SlashCmd::Help => state.entries.push(Entry::Notice(
-                        "Commands: /help, /status, /tools, /sidebar (Ctrl+B), /skin [neural|ember|matrix|mono] (Ctrl+L), /maze <query>, /copy, /save <path>, /reasoning (Ctrl+R), /clear (/new), /quit"
+                        "Commands: /help, /status, /tools, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|ember|matrix|mono] (Ctrl+L), /maze <query>, /copy, /save <path>, /reasoning (Ctrl+R), /clear (/new), /quit"
                             .to_owned(),
                     )),
+                    SlashCmd::Learn => match &state.ledger {
+                        Some(l) => {
+                            let _ = l.catch_up();
+                            let st = l.stats();
+                            let pct = st
+                                .tool_success_pct()
+                                .map(|p| format!("{p}%"))
+                                .unwrap_or_else(|| "n/a".to_owned());
+                            state.entries.push(Entry::Notice(format!(
+                                "learn ledger: {} records | turns {}/{} ok | tools {}/{} ok ({pct}) | pins {} | torn {} B",
+                                st.records, st.turns_ok, st.turns, st.tool_ok, st.tool_calls, st.pins, st.torn_bytes
+                            )));
+                        }
+                        None => state.entries.push(Entry::Notice("learn ledger is disabled".to_owned())),
+                    },
+                    SlashCmd::Pin(note) => match &state.ledger {
+                        Some(l) => match l.record(RecordKind::Pin { note: note.clone() }) {
+                            Ok(seq) => state.entries.push(Entry::Notice(format!(
+                                "pinned (#{seq}): {note}"
+                            ))),
+                            Err(e) => state.entries.push(Entry::Error(e.to_string())),
+                        },
+                        None => state.entries.push(Entry::Error("learn ledger is disabled".to_owned())),
+                    },
                     SlashCmd::Status => state.entries.push(Entry::Notice(format!(
                         "model={} @ {} | tools={} | skin={} | maze={} | desktop={}",
                         state.model,
@@ -1262,6 +1333,9 @@ mod tests {
         assert_eq!(parse_slash("/help"), Some(SlashCmd::Help));
         assert_eq!(parse_slash("/status"), Some(SlashCmd::Status));
         assert_eq!(parse_slash("/sidebar"), Some(SlashCmd::Sidebar));
+        assert_eq!(parse_slash("/learn"), Some(SlashCmd::Learn));
+        assert_eq!(parse_slash("/pin ship it"), Some(SlashCmd::Pin("ship it".to_owned())));
+        assert_eq!(parse_slash("/pin"), None);
         assert_eq!(parse_slash("/copy"), Some(SlashCmd::Copy));
         assert_eq!(parse_slash("/save out.md"), Some(SlashCmd::Save("out.md".to_owned())));
         assert_eq!(parse_slash("/save"), None);
@@ -1286,7 +1360,7 @@ mod tests {
             maze_ready: true,
             maze_client: None,
         };
-        let mut st = TuiState::new("m".to_owned(), "http://x/v1".to_owned(), info, vec![]);
+        let mut st = TuiState::new("m".to_owned(), "http://x/v1".to_owned(), info, vec![], None);
         st.entries.push(Entry::User("hi".to_owned()));
         st.entries.push(Entry::Assistant("hello!".to_owned()));
         let md = st.export_markdown();

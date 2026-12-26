@@ -9,9 +9,10 @@ use std::path::PathBuf;
 
 use ariadne_core::{AriadneHome, Config};
 use ariadne_desktop::{MAX_BINARY_BYTES, MAX_METADATA_BYTES, PROTOCOL_VERSION, default_socket_path};
+use ariadne_learn::Ledger;
 use ariadne_tools::{
-    ToolRegistry, desktop_tool_entries, fs_tool_entries, shell_tool_entries, vision_tool_entries,
-    web_tool_entries,
+    ToolRegistry, desktop_tool_entries, fs_tool_entries, patch_tool_entries, shell_tool_entries,
+    vision_tool_entries, web_tool_entries,
 };
 use serde_json::json;
 
@@ -37,6 +38,7 @@ enum Command {
     Serve(String),
     Status,
     Tools,
+    Learn,
     DesktopHealth,
 }
 
@@ -53,6 +55,7 @@ fn print_help() {
          \t-p <PROMPT>     Alias for `ask`\n\
          \tstatus          Show resolved runtime home, config, and pod defaults\n\
          \ttools           List registered tool schemas (fs, shell, vision, web, maze, desktop v{PROTOCOL_VERSION})\n\
+         \tlearn           Show shared learning ledger stats (read-only)\n\
          \tdesktop-health  Ping the configured desktopd pod (Unix socket or tcp_addr)\n\
          \thelp            Show this help message\n\
          \n\
@@ -61,7 +64,7 @@ fn print_help() {
          \t--base-url URL    Override model.base_url\n\
          \t--model NAME      Override model.name\n\
          \t--api-key KEY     Override model.api_key\n\
-         \t--serve ADDR      Run OpenAI-compatible HTTP API on ADDR (e.g. 127.0.0.1:8088)\n\
+         \t--serve ADDR      Run OpenAI-compatible HTTP API on ADDR (supports stream:true SSE)\n\
          \t--serve-key KEY   Optional Bearer token required by --serve\n\
          \t--desktop         Enable desktopd tools (requires READY health check)\n\
          \t--no-vision       Disable image parts on the wire\n\
@@ -99,6 +102,7 @@ fn parse_args() -> (CliOverrides, Command) {
             "tui" if cmd.is_none() => cmd = Some(Command::Tui),
             "status" if cmd.is_none() => cmd = Some(Command::Status),
             "tools" if cmd.is_none() => cmd = Some(Command::Tools),
+            "learn" if cmd.is_none() => cmd = Some(Command::Learn),
             "desktop-health" if cmd.is_none() => cmd = Some(Command::DesktopHealth),
             "ask" | "-p" if cmd.is_none() => {
                 let rest: Vec<String> = args.collect();
@@ -189,15 +193,50 @@ fn print_status(home: &AriadneHome, cfg: &Config) {
         "desktop_proto:  v{PROTOCOL_VERSION} (meta cap {} B, bin cap {} B)",
         MAX_METADATA_BYTES, MAX_BINARY_BYTES
     );
+    let learn_recs = Ledger::load_readonly(&home.learn())
+        .map(|s| s.records)
+        .unwrap_or(0);
     println!(
-        "learn:          enabled={} shared={}",
+        "learn:          enabled={} shared={} ({learn_recs} records)",
         cfg.learn.enabled, cfg.learn.shared
     );
+}
+
+fn print_learn(home: &AriadneHome) -> i32 {
+    let dir = home.learn();
+    match Ledger::load_readonly(&dir) {
+        Ok(st) => {
+            let pct = st
+                .tool_success_pct()
+                .map(|p| format!("{p}%"))
+                .unwrap_or_else(|| "n/a".to_owned());
+            println!("learn dir:   {}", dir.display());
+            println!("records:     {} (torn {} B)", st.records, st.torn_bytes);
+            println!("turns:       {}/{} ok", st.turns_ok, st.turns);
+            println!("tool calls:  {}/{} ok ({pct})", st.tool_ok, st.tool_calls);
+            println!("pins:        {}", st.pins);
+            if !st.by_tool.is_empty() {
+                println!("by tool:");
+                for (name, ts) in &st.by_tool {
+                    let avg = if ts.calls > 0 { ts.total_ms / ts.calls } else { 0 };
+                    println!("  {:<22} {}/{} ok (avg {avg}ms)", name, ts.ok, ts.calls);
+                }
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("ariadne learn: {e}");
+            1
+        }
+    }
 }
 
 fn print_tools() {
     let mut reg = ToolRegistry::new();
     for entry in fs_tool_entries() {
+        reg.register(entry);
+    }
+    for entry in patch_tool_entries() {
         reg.register(entry);
     }
     for entry in shell_tool_entries() {
@@ -266,6 +305,7 @@ fn main() {
             print_tools();
             0
         }
+        Command::Learn => print_learn(&home),
         Command::DesktopHealth => {
             let cfg = load_config(&home, &ov);
             desktop_health(&cfg)
@@ -281,7 +321,7 @@ fn main() {
         }
         Command::Tui => {
             let cfg = load_config(&home, &ov);
-            tui::run_tui(&cfg)
+            tui::run_tui(&home, &cfg)
         }
         Command::Default => {
             let cfg = load_config(&home, &ov);
@@ -297,7 +337,7 @@ fn main() {
                     headless::run_headless(&cfg, prompt.trim())
                 }
             } else {
-                tui::run_tui(&cfg)
+                tui::run_tui(&home, &cfg)
             }
         }
     };

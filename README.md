@@ -17,7 +17,8 @@ See [PLAN.md](PLAN.md) for the roadmap and [CHANGELOG.md](CHANGELOG.md) for hist
 | `ariadne-core` | Wire message model (`Message`, `ToolCall`, `ImageRef`), invariant helpers, YAML config + env overrides, home paths |
 | `ariadne-desktop` | `desktopd` v1 binary framing, JSON envelopes, error codes, action verification states, Unix & TCP clients |
 | `ariadne-agent` | `TapeWindow` + refusal parser, SSE accumulator, `OpenAiClient`, and shared `Agent` loop |
-| `ariadne-tools` | `ToolRegistry` (`execute`, `openai_tools`), `fs`/`shell` tools, and executable `desktop_*` handlers |
+| `ariadne-learn` | Cross-platform multi-instance safe shared learning ledger (`fs2` file locks + CRC32C journal) |
+| `ariadne-tools` | `ToolRegistry` (`execute`, `openai_tools`), `fs`/`apply_patch`/`shell`/`vision`/`web`/`maze` tools, and executable `desktop_*` handlers |
 | `ariadne-tui` | Binary crate producing the **`ariadne`** executable (interactive TUI + headless CLI) |
 
 ## Build & Test
