@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use ariadne_agent::{Agent, AgentEvent, AgentOptions, OpenAiClient, RunOutcome, default_system_prompt};
 use ariadne_core::{AriadneHome, Config};
+use ariadne_cron::JobStore;
 use ariadne_desktop::{DesktopClient, TcpProxyClient};
 use ariadne_know::Catalogue;
 use ariadne_tools::{
@@ -23,6 +24,7 @@ pub struct RuntimeInfo {
     pub maze_client: Option<Arc<MazeClient>>,
     pub catalogue: Arc<Catalogue>,
     pub mcp_tools: usize,
+    pub cron_jobs: usize,
 }
 
 /// Construct a `DesktopClient` from config, returning `None` if no transport is configured
@@ -182,6 +184,106 @@ fn make_delegate_tool(
     }
 }
 
+fn cron_tool_entries(store: Arc<JobStore>) -> Vec<ToolEntry> {
+    let s_list = Arc::clone(&store);
+    let s_create = Arc::clone(&store);
+    let s_pause = Arc::clone(&store);
+    let s_resume = Arc::clone(&store);
+    let s_remove = store;
+    vec![
+        ToolEntry {
+            name: "cron_list".to_owned(),
+            toolset: "cron".to_owned(),
+            description: "List scheduled cron jobs".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "include_disabled": {"type": "boolean", "description": "Include paused jobs (default true)"}
+                }
+            }),
+            handler: Some(Arc::new(move |args: &Value| {
+                let inc = args.get("include_disabled").and_then(Value::as_bool).unwrap_or(true);
+                let jobs = s_list.list(inc).map_err(|e| e.to_string())?;
+                Ok(json!({ "count": jobs.len(), "jobs": jobs }).to_string())
+            })),
+        },
+        ToolEntry {
+            name: "cron_create".to_owned(),
+            toolset: "cron".to_owned(),
+            description: "Create a scheduled cron job (hourly, every:<secs>, daily:HH:MM, once:<unix>)".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "schedule": {"type": "string", "description": "hourly | every:<secs> | daily:HH:MM | once:<unix>"},
+                    "prompt": {"type": "string"}
+                },
+                "required": ["name", "schedule", "prompt"]
+            }),
+            handler: Some(Arc::new(move |args: &Value| {
+                let name = args.get("name").and_then(Value::as_str).ok_or("missing 'name'")?;
+                let schedule = args.get("schedule").and_then(Value::as_str).ok_or("missing 'schedule'")?;
+                let prompt = args.get("prompt").and_then(Value::as_str).ok_or("missing 'prompt'")?;
+                let job = s_create.create(name, schedule, prompt).map_err(|e| e.to_string())?;
+                Ok(serde_json::to_string(&job).unwrap_or_default())
+            })),
+        },
+        ToolEntry {
+            name: "cron_pause".to_owned(),
+            toolset: "cron".to_owned(),
+            description: "Pause a cron job by id".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "reason": {"type": "string"}
+                },
+                "required": ["id"]
+            }),
+            handler: Some(Arc::new(move |args: &Value| {
+                let id = args.get("id").and_then(Value::as_str).ok_or("missing 'id'")?;
+                let reason = args.get("reason").and_then(Value::as_str).map(str::to_owned);
+                match s_pause.pause(id, reason).map_err(|e| e.to_string())? {
+                    Some(j) => Ok(serde_json::to_string(&j).unwrap_or_default()),
+                    None => Err(format!("cron job '{id}' not found")),
+                }
+            })),
+        },
+        ToolEntry {
+            name: "cron_resume".to_owned(),
+            toolset: "cron".to_owned(),
+            description: "Resume a paused cron job by id".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "id": {"type": "string"} },
+                "required": ["id"]
+            }),
+            handler: Some(Arc::new(move |args: &Value| {
+                let id = args.get("id").and_then(Value::as_str).ok_or("missing 'id'")?;
+                match s_resume.resume(id).map_err(|e| e.to_string())? {
+                    Some(j) => Ok(serde_json::to_string(&j).unwrap_or_default()),
+                    None => Err(format!("cron job '{id}' not found")),
+                }
+            })),
+        },
+        ToolEntry {
+            name: "cron_remove".to_owned(),
+            toolset: "cron".to_owned(),
+            description: "Delete a cron job by id".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "id": {"type": "string"} },
+                "required": ["id"]
+            }),
+            handler: Some(Arc::new(move |args: &Value| {
+                let id = args.get("id").and_then(Value::as_str).ok_or("missing 'id'")?;
+                let removed = s_remove.remove(id).map_err(|e| e.to_string())?;
+                Ok(json!({ "id": id, "removed": removed }).to_string())
+            })),
+        },
+    ]
+}
+
 /// Build the shared `ToolRegistry`. Optional pod toolsets (`desktop_*`, `mazemaker_*`,
 /// and `mcp.servers.*`) are registered only when enabled/configured and reachable.
 pub fn build_registry(home: &AriadneHome, cfg: &Config) -> (Arc<ToolRegistry>, RuntimeInfo) {
@@ -204,6 +306,12 @@ pub fn build_registry(home: &AriadneHome, cfg: &Config) -> (Arc<ToolRegistry>, R
 
     let catalogue = Arc::new(Catalogue::load_dir(&home.skills()));
     for entry in skills_tool_entries(Arc::clone(&catalogue)) {
+        reg.register(entry);
+    }
+
+    let cron_store = Arc::new(JobStore::new(home.cron()));
+    let cron_jobs = cron_store.list(true).map(|v| v.len()).unwrap_or(0);
+    for entry in cron_tool_entries(cron_store) {
         reg.register(entry);
     }
 
@@ -257,6 +365,7 @@ pub fn build_registry(home: &AriadneHome, cfg: &Config) -> (Arc<ToolRegistry>, R
         maze_client,
         catalogue,
         mcp_tools,
+        cron_jobs,
     };
     (Arc::new(reg), info)
 }

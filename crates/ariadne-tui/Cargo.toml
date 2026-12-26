@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 ariadne-agent.workspace = true
 ariadne-core.workspace = true
+ariadne-cron.workspace = true
 ariadne-desktop.workspace = true
 ariadne-know.workspace = true
 ariadne-learn.workspace = true

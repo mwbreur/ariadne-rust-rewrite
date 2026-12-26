@@ -17,6 +17,7 @@ See [PLAN.md](PLAN.md) for the roadmap and [CHANGELOG.md](CHANGELOG.md) for hist
 | `ariadne-core` | Wire message model (`Message`, `ToolCall`, `ImageRef`), invariant helpers, YAML config + env overrides, session storage, home paths |
 | `ariadne-desktop` | `desktopd` v1 binary framing, JSON envelopes, error codes, action verification states, Unix & TCP clients |
 | `ariadne-agent` | `TapeWindow` + refusal parser, SSE accumulator, `OpenAiClient`, and shared `Agent` loop |
+| `ariadne-cron` | Cross-platform `fs2`-locked cron job store, schedule parser, and `cron_*` tools |
 | `ariadne-know` | Local `SKILL.md` catalogue with BM25F search and strict path-contained `view()` |
 | `ariadne-learn` | Cross-platform multi-instance safe shared learning ledger (`fs2` file locks + CRC32C journal) |
 | `ariadne-tools` | `ToolRegistry` (`execute`, `openai_tools`), `fs`/`apply_patch`/`shell`/`vision`/`web`/`maze` tools, and executable `desktop_*` handlers |

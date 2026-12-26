@@ -30,6 +30,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ariadne-cron"
+version = "0.1.0-dev"
+dependencies = [
+ "fs2",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "ariadne-desktop"
 version = "0.1.0-dev"
 dependencies = [
@@ -74,6 +84,7 @@ version = "0.1.0-dev"
 dependencies = [
  "ariadne-agent",
  "ariadne-core",
+ "ariadne-cron",
  "ariadne-desktop",
  "ariadne-know",
  "ariadne-learn",

@@ -7,6 +7,7 @@ members = [
     "crates/ariadne-tools",
     "crates/ariadne-learn",
     "crates/ariadne-know",
+    "crates/ariadne-cron",
     "crates/ariadne-tui",
 ]
 
@@ -36,6 +37,7 @@ ariadne-agent = { path = "crates/ariadne-agent" }
 ariadne-tools = { path = "crates/ariadne-tools" }
 ariadne-learn = { path = "crates/ariadne-learn" }
 ariadne-know = { path = "crates/ariadne-know" }
+ariadne-cron = { path = "crates/ariadne-cron" }
 
 [profile.release]
 lto = "thin"

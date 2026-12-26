@@ -60,6 +60,10 @@ impl AriadneHome {
     pub fn sessions(&self) -> PathBuf {
         self.state().join("sessions")
     }
+
+    pub fn cron(&self) -> PathBuf {
+        self.root.join("cron")
+    }
 }
 
 #[cfg(test)]

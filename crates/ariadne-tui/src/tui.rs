@@ -37,6 +37,52 @@ use crate::markdown::{Skin, Theme, render_markdown};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SIDEBAR_AUTO_MIN_WIDTH: u16 = 115;
+const MAX_HISTORY_ENTRIES: usize = 200;
+const SLASH_COMMANDS: &[&str] = &[
+    "/clear",
+    "/copy",
+    "/exit",
+    "/help",
+    "/learn",
+    "/maze",
+    "/new",
+    "/pin",
+    "/quit",
+    "/reasoning",
+    "/resume",
+    "/save",
+    "/sessions",
+    "/sidebar",
+    "/skills",
+    "/skin",
+    "/status",
+    "/tools",
+];
+
+fn load_history(path: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut items: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if items.len() > MAX_HISTORY_ENTRIES {
+        items.drain(..items.len() - MAX_HISTORY_ENTRIES);
+    }
+    items
+}
+
+fn save_history(path: &Path, items: &[String]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let start = items.len().saturating_sub(MAX_HISTORY_ENTRIES);
+    let body = items[start..].join("\n");
+    let _ = write_file_atomic(path, &body);
+}
 
 enum UiCmd {
     Send(String),
@@ -183,6 +229,25 @@ impl InputState {
     fn display_cursor_col(&self) -> usize {
         UnicodeWidthStr::width(&self.text[..self.cursor])
     }
+
+    fn tab_complete_slash(&mut self) {
+        if !self.text.starts_with('/') || self.text.contains(char::is_whitespace) {
+            return;
+        }
+        let matches: Vec<&str> = SLASH_COMMANDS
+            .iter()
+            .copied()
+            .filter(|cmd| cmd.starts_with(self.text.as_str()))
+            .collect();
+        if let Some(&first) = matches.first() {
+            if self.text == first && matches.len() > 1 {
+                // Already exact match with more options; stay put.
+                return;
+            }
+            self.text = first.to_owned();
+            self.cursor = self.text.len();
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -286,6 +351,7 @@ struct TuiState {
     session_id: String,
     session_created: u64,
     sessions_dir: std::path::PathBuf,
+    history_path: std::path::PathBuf,
 }
 
 impl TuiState {
@@ -296,6 +362,7 @@ impl TuiState {
         tool_list: Vec<String>,
         ledger: Option<Ledger>,
         sessions_dir: std::path::PathBuf,
+        history_path: std::path::PathBuf,
         resumed: Option<&Session>,
     ) -> Self {
         let cwd = std::env::current_dir()
@@ -328,9 +395,11 @@ impl TuiState {
             None => (new_session_id(), now_unix(), vec![Entry::Welcome]),
         };
         let _ = &mut entries;
+        let mut input = InputState::default();
+        input.history = load_history(&history_path);
         Self {
             entries,
-            input: InputState::default(),
+            input,
             theme: Skin::Neural.theme(),
             busy: false,
             busy_since: None,
@@ -361,6 +430,7 @@ impl TuiState {
             session_id,
             session_created,
             sessions_dir,
+            history_path,
         }
     }
 
@@ -1102,6 +1172,7 @@ pub fn run_tui(home: &AriadneHome, cfg: &Config, resume_session: Option<Session>
         tool_list,
         ledger,
         home.sessions(),
+        home.state().join("history.txt"),
         resume_session.as_ref(),
     );
     let mut should_quit = false;
@@ -1212,12 +1283,14 @@ fn handle_key(
         KeyCode::Down => state.input.history_next(),
         KeyCode::Left => state.input.move_left(),
         KeyCode::Right => state.input.move_right(),
+        KeyCode::Tab => state.input.tab_complete_slash(),
         KeyCode::Home => state.input.move_home(),
         KeyCode::End => state.input.move_end(),
         KeyCode::Backspace => state.input.backspace(),
         KeyCode::Delete => state.input.delete(),
         KeyCode::Enter => {
             let text = state.input.take();
+            save_history(&state.history_path, &state.input.history);
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 return;
@@ -1534,6 +1607,28 @@ mod tests {
     }
 
     #[test]
+    fn tab_completes_slash_commands_and_history_persists() {
+        let mut input = InputState::default();
+        for c in "/re".chars() {
+            input.insert_char(c);
+        }
+        input.tab_complete_slash();
+        assert_eq!(input.text, "/reasoning");
+
+        input.clear();
+        for c in "/se".chars() {
+            input.insert_char(c);
+        }
+        input.tab_complete_slash();
+        assert_eq!(input.text, "/sessions");
+
+        let hist_file = std::env::temp_dir().join(format!("ariadne-hist-test-{}.txt", std::process::id()));
+        save_history(&hist_file, &["one".to_owned(), "two".to_owned()]);
+        assert_eq!(load_history(&hist_file), vec!["one", "two"]);
+        let _ = std::fs::remove_file(&hist_file);
+    }
+
+    #[test]
     fn export_markdown_includes_user_and_assistant() {
         let info = RuntimeInfo {
             desktop_ready: false,
@@ -1541,6 +1636,7 @@ mod tests {
             maze_client: None,
             catalogue: Arc::new(Catalogue::empty()),
             mcp_tools: 0,
+            cron_jobs: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -1549,6 +1645,7 @@ mod tests {
             vec![],
             None,
             std::env::temp_dir().join("ariadne-tui-unit-sessions"),
+            std::env::temp_dir().join("ariadne-tui-unit-history.txt"),
             None,
         );
         st.entries.push(Entry::User("hi".to_owned()));
