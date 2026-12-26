@@ -12,6 +12,5 @@ path = "src/main.rs"
 [dependencies]
 ariadne-core.workspace = true
 ariadne-desktop.workspace = true
-ariadne-agent.workspace = true
 ariadne-tools.workspace = true
 serde_json.workspace = true

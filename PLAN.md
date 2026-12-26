@@ -90,15 +90,17 @@ Planned future crates (added when their milestone begins):
 - [x] Minimal runnable `ariadne` CLI (`--version`, `--help`, `status`, `desktop-ping`)
 
 ### Phase 1 — Core MVP (Target: 3–5 weeks)
-- [ ] YAML config loader (`examples/config.yaml` compatible) + `--home` / `DD_HOME` resolution
+- [x] YAML config loader (`examples/config.yaml` compatible) + `--home` / `DD_HOME` resolution
 - [ ] OpenAI-compatible `/v1` streaming client (`reqwest` with `rustls`) + retry classification
 - [ ] Single `Agent::run` loop shared by TUI and headless mode
 - [ ] Core tools with Windows + Linux parity:
-  - `fs_read`, `fs_write`, `patch_apply` (bounded reads, symlink-safe handling on both OSes)
-  - `shell` (Linux process groups / Windows Job Objects, secret env filtering)
-  - `vision` (`[[IMAGE ...]]` marker extraction & MIME sniff)
+  - [x] `read_file`, `write_file` (bounded reads, binary probe, atomic temp+rename)
+  - [ ] `patch_apply` (symlink-safe handling on both OSes)
+  - [x] `run_terminal` basic (secret env filtering, `sh`/`cmd`)
+  - [ ] `run_terminal` job control (Linux process groups / Windows Job Objects)
+  - [ ] `vision` (`[[IMAGE ...]]` marker extraction & MIME sniff)
 - [ ] `ratatui` + `crossterm` TUI (streaming output, markdown via `pulldown-cmark`, tool cards, interrupt)
-- [ ] Live `UnixStream` transport in `ariadne-desktop` (Linux) + TCP/SSH-forward transport option (Windows & remote hosts)
+- [x] Live `UnixSocketClient` (Linux) + `TcpProxyClient` (Windows & remote hosts) in `ariadne-desktop`
 
 ### Phase 2 — Parity with C++ Ariadne (Target: 2.5–4 months)
 - [ ] `ariadne-context`: prefix-stable epochs, KV watermarks, MazeMaker pod integration

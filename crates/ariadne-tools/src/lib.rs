@@ -1,9 +1,15 @@
-//! Shared tool registry and `desktop_*` tool schema definitions.
+//! Shared tool registry and core/desktop tool factories.
+
+pub mod fs_tools;
+pub mod shell;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::Value;
+
+pub use fs_tools::{DEFAULT_READ_CAP_BYTES, fs_tool_entries, read_file_bounded, validate_path_text, write_file_atomic};
+pub use shell::{is_secret_env_name, run_shell, shell_tool_entries};
 
 pub type ToolHandler = Arc<dyn Fn(&Value) -> Result<String, String> + Send + Sync>;
 

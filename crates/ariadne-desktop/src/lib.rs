@@ -8,11 +8,17 @@
 //! - `metadata` bytes (UTF-8 JSON envelope)
 //! - `binary` bytes (optional; used only for PNG screenshots on `desktop_snapshot`)
 
+pub mod transport;
+
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
+
+pub use transport::{TcpProxyClient, exchange_stream};
+#[cfg(unix)]
+pub use transport::UnixSocketClient;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const HEADER_BYTES: usize = 8;
