@@ -983,6 +983,10 @@ fn summarize_tool_args(name: &str, raw: &str) -> String {
             let t = v.get("title").and_then(Value::as_str).unwrap_or("");
             clip_chars(t, 100)
         }
+        "delegate_task" => {
+            let g = v.get("goal").and_then(Value::as_str).unwrap_or("");
+            clip_chars(g, 100)
+        }
         _ => clip_chars(raw, 120),
     }
 }
@@ -1018,6 +1022,11 @@ fn summarize_tool_result(name: &str, ok: bool, raw: &str) -> String {
             let code = v.get("exit_code").and_then(Value::as_i64).unwrap_or(-1);
             let ms = v.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
             format!("exit {code} ({ms}ms)")
+        }
+        "delegate_task" => {
+            let status = v.get("status").and_then(Value::as_str).unwrap_or("done");
+            let iters = v.get("iterations").and_then(Value::as_u64).unwrap_or(0);
+            format!("{status} ({iters} turns)")
         }
         _ => clip_chars(raw, 160),
     }
@@ -1531,6 +1540,7 @@ mod tests {
             maze_ready: true,
             maze_client: None,
             catalogue: Arc::new(Catalogue::empty()),
+            mcp_tools: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),

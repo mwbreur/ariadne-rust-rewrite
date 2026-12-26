@@ -30,3 +30,12 @@ memory:
 learn:
   enabled: true
   shared: true
+
+# Optional external Streamable HTTP MCP servers (auto-discovered via tools/list):
+# mcp:
+#   servers:
+#     docs:
+#       url: "http://127.0.0.1:9100/mcp"
+#       timeout_ms: 30000
+#       headers:
+#         Authorization: "Bearer ${DOCS_TOKEN}"

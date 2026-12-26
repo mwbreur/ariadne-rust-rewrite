@@ -183,9 +183,10 @@ fn print_status(home: &AriadneHome, cfg: &Config) {
         cfg.model.name, cfg.model.base_url, cfg.model.vision
     );
     println!(
-        "tools:          {} active (skills={}, maze_ready={}, desktop_ready={})",
-        reg.len(),
+        "tools:          {} active (skills={}, mcp={}, maze_ready={}, desktop_ready={})",
+        reg.len() + 1, // +1 for delegate_task attached on parent Agent
         info.catalogue.len(),
+        info.mcp_tools,
         info.maze_ready,
         info.desktop_ready
     );
@@ -337,6 +338,7 @@ fn print_tools() {
     }
     println!("{:<22} [{}] Search local skills catalogue with BM25F", "skills_search", "skills");
     println!("{:<22} [{}] Read a skill SKILL.md or nested file safely", "skills_view", "skills");
+    println!("{:<22} [{}] Run a bounded subagent on a focused subtask", "delegate_task", "delegation");
     println!("{:<22} [{}] Recall relevant facts from MazeMaker (when maze:ok)", "mazemaker_recall", "maze");
     println!("{:<22} [{}] Store a discrete fact in MazeMaker (when maze:ok)", "mazemaker_remember", "maze");
 }

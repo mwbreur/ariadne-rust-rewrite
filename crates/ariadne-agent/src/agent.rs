@@ -108,6 +108,12 @@ impl Agent {
         self.recall_hook = Some(hook);
     }
 
+    /// Share an external interrupt flag (e.g. parent agent's `Esc` / `Ctrl+C` flag).
+    pub fn with_interrupt(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.interrupt = flag;
+        self
+    }
+
     /// Replace the conversation transcript (used when resuming a saved session).
     /// Keeps the current system prompt if `messages` does not begin with one.
     pub fn restore_transcript(&mut self, messages: Vec<Message>) {
@@ -151,9 +157,18 @@ impl Agent {
         self.interrupt.load(Ordering::SeqCst)
     }
 
-    /// Run one user turn to completion. Every observable step goes to `sink`.
+    /// Run one user turn to completion, resetting the interrupt flag first.
     pub fn run(&mut self, prompt: &str, sink: &mut dyn FnMut(AgentEvent)) -> RunOutcome {
         self.interrupt.store(false, Ordering::SeqCst);
+        self.run_inner(prompt, sink)
+    }
+
+    /// Run a delegated child turn without clearing a shared parent interrupt flag.
+    pub fn run_subagent(&mut self, prompt: &str, sink: &mut dyn FnMut(AgentEvent)) -> RunOutcome {
+        self.run_inner(prompt, sink)
+    }
+
+    fn run_inner(&mut self, prompt: &str, sink: &mut dyn FnMut(AgentEvent)) -> RunOutcome {
         let user_content = if let Some(hook) = &self.recall_hook
             && let Some(ctx) = hook(prompt)
             && !ctx.trim().is_empty()
@@ -464,5 +479,15 @@ mod tests {
         assert!(agent.transcript()[1].content.contains("<memory-context>"));
         assert!(agent.transcript()[1].content.contains("fact: port 8080"));
         assert!(agent.transcript()[1].content.ends_with("which port?"));
+    }
+
+    #[test]
+    fn shared_interrupt_stops_subagent_without_clearing_flag() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let llm = FakeLlm::boxed(vec![]);
+        let mut child = Agent::new(llm, echo_registry(), "sys", AgentOptions::default())
+            .with_interrupt(Arc::clone(&flag));
+        assert_eq!(child.run_subagent("task", &mut |_| {}), RunOutcome::Interrupted);
+        assert!(flag.load(Ordering::SeqCst));
     }
 }

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,33 @@ pub struct Config {
     pub desktop: DesktopConfig,
     pub memory: MemoryConfig,
     pub learn: LearnConfig,
+    pub mcp: McpConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    pub servers: BTreeMap<String, McpServerConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServerConfig {
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub timeout_ms: u64,
+    pub enabled: bool,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            headers: BTreeMap::new(),
+            timeout_ms: 30_000,
+            enabled: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,5 +301,25 @@ desktop:
         assert!(expanded.ends_with(".local/share/ariadne-desktop/run/desktop.sock"));
         let expanded_win = expand_tilde("~\\ariadne\\config.yaml");
         assert!(expanded_win.ends_with("ariadne/config.yaml") || expanded_win.ends_with("ariadne\\config.yaml"));
+    }
+
+    #[test]
+    fn parses_mcp_servers_with_defaults() {
+        let cfg = Config::from_yaml_str(
+            r#"
+mcp:
+  servers:
+    docs:
+      url: "http://127.0.0.1:9100/mcp"
+      headers:
+        Authorization: "Bearer ${DOCS_TOKEN}"
+"#,
+        )
+        .unwrap();
+        let docs = &cfg.mcp.servers["docs"];
+        assert_eq!(docs.url, "http://127.0.0.1:9100/mcp");
+        assert!(docs.enabled);
+        assert_eq!(docs.timeout_ms, 30_000);
+        assert_eq!(docs.headers["Authorization"], "Bearer ${DOCS_TOKEN}");
     }
 }

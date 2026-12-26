@@ -99,6 +99,8 @@ Planned future crates (added when their milestone begins):
   - [x] `run_terminal` (secret env filtering, `sh`/`cmd`, timeouts, output caps, destructive-command guard, process-tree cleanup via `process_group`/`kill` and `taskkill /T /F`)
   - [x] Session persistence (`<home>/state/sessions/*.json`, `/sessions`, `/resume`, `--resume`, `ariadne sessions`)
   - [x] Automatic turn-start MazeMaker recall hook (`memory.auto_recall`)
+  - [x] Generic config-driven Streamable HTTP MCP client (`mcp.servers` with `${VAR}` expansion, CTL header validation, `tools/list` auto-discovery)
+  - [x] Subagent delegation (`delegate_task` bounded child `Agent`, shares parent interrupt flag, non-nesting)
   - [x] `view_image` (`[[IMAGE ...]]` marker extraction, MIME sniff, 8 MiB cap, marker spoofing sanitization)
   - [x] `web_fetch` (SSRF-guarded with `IpAddr::to_canonical()`, no redirects, HTML-to-text)
   - [x] MazeMaker MCP client (`mazemaker_recall`, `mazemaker_remember`) with `/health` probe and CTL-safe `Mcp-Session-Id`

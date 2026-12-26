@@ -1,16 +1,17 @@
 //! Shared runtime wiring for interactive TUI, headless mode, and `--serve`.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use ariadne_agent::{Agent, AgentOptions, OpenAiClient, default_system_prompt};
+use ariadne_agent::{Agent, AgentEvent, AgentOptions, OpenAiClient, RunOutcome, default_system_prompt};
 use ariadne_core::{AriadneHome, Config};
 use ariadne_desktop::{DesktopClient, TcpProxyClient};
 use ariadne_know::Catalogue;
 use ariadne_tools::{
-    MazeClient, ToolEntry, ToolRegistry, desktop_tool_entries_with_client, fs_tool_entries,
-    maze_tool_entries, patch_tool_entries, shell_tool_entries, vision_tool_entries,
-    web_tool_entries,
+    MazeClient, McpClient, ToolEntry, ToolRegistry, desktop_tool_entries_with_client,
+    fs_tool_entries, maze_tool_entries, mcp_tool_entries, patch_tool_entries, shell_tool_entries,
+    vision_tool_entries, web_tool_entries,
 };
 use serde_json::{Value, json};
 
@@ -21,6 +22,7 @@ pub struct RuntimeInfo {
     pub maze_ready: bool,
     pub maze_client: Option<Arc<MazeClient>>,
     pub catalogue: Arc<Catalogue>,
+    pub mcp_tools: usize,
 }
 
 /// Construct a `DesktopClient` from config, returning `None` if no transport is configured
@@ -103,8 +105,85 @@ fn skills_tool_entries(cat: Arc<Catalogue>) -> Vec<ToolEntry> {
     ]
 }
 
-/// Build the shared `ToolRegistry`. Optional pod toolsets (`desktop_*`, `mazemaker_*`)
-/// are registered only when enabled/configured AND their health probe succeeds.
+fn make_delegate_tool(
+    cfg: Config,
+    child_registry: Arc<ToolRegistry>,
+    parent_interrupt: Arc<AtomicBool>,
+) -> ToolEntry {
+    ToolEntry {
+        name: "delegate_task".to_owned(),
+        toolset: "delegation".to_owned(),
+        description: "Run a bounded subagent on a focused subtask (shares interrupt flag, cannot nest further)".to_owned(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string", "description": "Concrete task for the subagent"},
+                "context": {"type": "string", "description": "Optional extra context or constraints"},
+                "max_iterations": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Max turns for child (default 12)"}
+            },
+            "required": ["goal"]
+        }),
+        handler: Some(Arc::new(move |args: &Value| {
+            let goal = args
+                .get("goal")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing string 'goal'".to_owned())?;
+            let extra = args.get("context").and_then(Value::as_str).unwrap_or("");
+            let max_iterations = args
+                .get("max_iterations")
+                .and_then(Value::as_u64)
+                .unwrap_or(12)
+                .clamp(1, 32) as usize;
+
+            let llm = OpenAiClient::new(
+                &cfg.model.base_url,
+                &cfg.model.name,
+                &cfg.model.api_key,
+                cfg.agent.retry.clone(),
+            )
+            .map_err(|e| e.to_string())?;
+            let sys = "You are a focused Ariadne subagent. Complete the assigned goal using tools and return a concise, verified summary. You cannot spawn further subagents.";
+            let opts = AgentOptions {
+                max_iterations,
+                vision: cfg.model.vision,
+            };
+            let mut child = Agent::new(Box::new(llm), Arc::clone(&child_registry), sys, opts)
+                .with_interrupt(Arc::clone(&parent_interrupt));
+            let prompt = if extra.trim().is_empty() {
+                goal.to_owned()
+            } else {
+                format!("{goal}\n\nContext:\n{extra}")
+            };
+
+            let mut summary = String::new();
+            let mut iterations = 0usize;
+            let mut last_err = None;
+            let outcome = child.run_subagent(&prompt, &mut |ev| match ev {
+                AgentEvent::TurnStarted { iteration } => iterations = iteration,
+                AgentEvent::Content(chunk) => summary.push_str(&chunk),
+                AgentEvent::Error(e) => last_err = Some(e),
+                _ => {}
+            });
+            let status = match outcome {
+                RunOutcome::Finished => "completed",
+                RunOutcome::Interrupted => "interrupted",
+                RunOutcome::MaxIterations => "max_iterations",
+                RunOutcome::Failed => "failed",
+            };
+            Ok(json!({
+                "ok": outcome == RunOutcome::Finished,
+                "status": status,
+                "iterations": iterations,
+                "summary": summary.trim(),
+                "error": last_err,
+            })
+            .to_string())
+        })),
+    }
+}
+
+/// Build the shared `ToolRegistry`. Optional pod toolsets (`desktop_*`, `mazemaker_*`,
+/// and `mcp.servers.*`) are registered only when enabled/configured and reachable.
 pub fn build_registry(home: &AriadneHome, cfg: &Config) -> (Arc<ToolRegistry>, RuntimeInfo) {
     let mut reg = ToolRegistry::new();
     for entry in fs_tool_entries() {
@@ -156,18 +235,48 @@ pub fn build_registry(home: &AriadneHome, cfg: &Config) -> (Arc<ToolRegistry>, R
         }
     }
 
+    let mut mcp_tools = 0usize;
+    for (name, sc) in &cfg.mcp.servers {
+        if !sc.enabled || sc.url.trim().is_empty() {
+            continue;
+        }
+        let timeout = Duration::from_millis(sc.timeout_ms.max(1000));
+        if let Ok(client) = McpClient::new(&sc.url, &sc.headers, timeout)
+            && let Ok(entries) = mcp_tool_entries(name, Arc::new(client))
+        {
+            mcp_tools += entries.len();
+            for entry in entries {
+                reg.register(entry);
+            }
+        }
+    }
+
     let info = RuntimeInfo {
         desktop_ready,
         maze_ready,
         maze_client,
         catalogue,
+        mcp_tools,
     };
     (Arc::new(reg), info)
 }
 
 /// Construct a ready-to-run `Agent` from `AriadneHome` and `Config`.
 pub fn build_agent(home: &AriadneHome, cfg: &Config) -> Result<(Agent, RuntimeInfo), String> {
-    let (registry, info) = build_registry(home, cfg);
+    let (child_registry, info) = build_registry(home, cfg);
+    let interrupt = Arc::new(AtomicBool::new(false));
+
+    // Parent gets delegate_task; children get child_registry (no nesting).
+    let mut parent_reg = ToolRegistry::new();
+    for entry in child_registry.all() {
+        parent_reg.register(entry.clone());
+    }
+    parent_reg.register(make_delegate_tool(
+        cfg.clone(),
+        child_registry,
+        Arc::clone(&interrupt),
+    ));
+
     let llm = OpenAiClient::new(
         &cfg.model.base_url,
         &cfg.model.name,
@@ -184,7 +293,8 @@ pub fn build_agent(home: &AriadneHome, cfg: &Config) -> Result<(Agent, RuntimeIn
         max_iterations: cfg.agent.max_iterations,
         vision: cfg.model.vision,
     };
-    let mut agent = Agent::new(Box::new(llm), registry, sys, opts);
+    let mut agent =
+        Agent::new(Box::new(llm), Arc::new(parent_reg), sys, opts).with_interrupt(interrupt);
     if cfg.memory.auto_recall
         && let Some(ref client) = info.maze_client
     {

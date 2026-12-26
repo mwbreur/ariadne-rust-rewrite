@@ -6,8 +6,8 @@ pub mod message;
 pub mod session;
 
 pub use config::{
-    AgentConfig, Config, ConfigError, DesktopConfig, LearnConfig, MemoryConfig, ModelConfig,
-    RetryConfig, expand_tilde,
+    AgentConfig, Config, ConfigError, DesktopConfig, LearnConfig, McpConfig, McpServerConfig,
+    MemoryConfig, ModelConfig, RetryConfig, expand_tilde,
 };
 pub use home::AriadneHome;
 pub use message::{
