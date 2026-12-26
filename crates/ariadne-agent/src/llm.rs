@@ -1,0 +1,499 @@
+//! OpenAI-compatible `/v1/chat/completions` streaming client.
+//!
+//! Retry rule (from upstream Ariadne): re-send only while nothing has been
+//! handed to the caller yet — refused/failed connects, 408/429/5xx, or a stream
+//! that died before its first token. `Retry-After` is honoured up to a cap, and
+//! the whole ladder is bounded by a wall-clock budget.
+
+use std::io::{BufRead, BufReader};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ariadne_core::{Message, RetryConfig, ToolCall};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER};
+use serde_json::{Value, json};
+use thiserror::Error;
+
+use crate::sse::{StreamAccumulator, StreamDelta, error_text};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LlmEvent {
+    Content(String),
+    Reasoning(String),
+    ToolCallStarted { index: usize, name: String },
+    Retry { attempt: usize, wait_ms: u64, reason: String },
+}
+
+#[derive(Debug, Error)]
+pub enum LlmError {
+    #[error("transport error: {0}")]
+    Transport(String),
+    #[error("HTTP {status}: {body}")]
+    Http { status: u16, body: String },
+    #[error("stream error: {0}")]
+    Stream(String),
+    #[error("interrupted")]
+    Interrupted { partial: Message },
+    #[error("invalid configuration: {0}")]
+    Config(String),
+}
+
+/// One chat-completions backend. `Send` so the agent can live on a worker thread.
+pub trait LlmClient: Send {
+    fn chat(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        interrupt: &AtomicBool,
+        on_event: &mut dyn FnMut(LlmEvent),
+    ) -> Result<Message, LlmError>;
+
+    fn model(&self) -> &str;
+}
+
+pub fn build_request_body(model: &str, messages: &[Message], tools: &[Value]) -> Value {
+    let msgs: Vec<Value> = messages.iter().map(Message::to_wire_json).collect();
+    let mut body = json!({ "model": model, "messages": msgs, "stream": true });
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools.to_vec());
+    }
+    body
+}
+
+/// 408, 429 and 5xx (except 501 Not Implemented) are worth one more send.
+pub fn is_retryable_status(status: u16) -> bool {
+    status == 408 || status == 429 || ((500..600).contains(&status) && status != 501)
+}
+
+/// `Retry-After` in seconds (integer or decimal) → milliseconds.
+pub fn parse_retry_after(raw: Option<&str>) -> Option<u64> {
+    let v = raw?.trim();
+    if let Ok(secs) = v.parse::<u64>() {
+        return Some(secs.saturating_mul(1000));
+    }
+    v.parse::<f64>()
+        .ok()
+        .filter(|f| f.is_finite() && *f >= 0.0)
+        .map(|f| (f * 1000.0) as u64)
+}
+
+/// Parse a non-streaming completion (servers that ignore `stream: true`).
+pub fn parse_completion(text: &str) -> Result<Message, LlmError> {
+    let v: Value = serde_json::from_str(text)
+        .map_err(|e| LlmError::Stream(format!("invalid JSON completion: {e}")))?;
+    if let Some(err) = v.get("error")
+        && !err.is_null()
+    {
+        return Err(LlmError::Stream(error_text(err)));
+    }
+    let msg = v
+        .pointer("/choices/0/message")
+        .ok_or_else(|| LlmError::Stream("completion has no choices[0].message".to_owned()))?;
+    let mut m = Message::assistant(msg.get("content").and_then(Value::as_str).unwrap_or(""));
+    if let Some(r) = msg
+        .get("reasoning_content")
+        .or_else(|| msg.get("reasoning"))
+        .and_then(Value::as_str)
+        && !r.is_empty()
+    {
+        m.reasoning = Some(r.to_owned());
+    }
+    m.finish_reason = v
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
+        for (i, tc) in calls.iter().enumerate() {
+            let name = tc.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            let arguments = match tc.pointer("/function/arguments") {
+                Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+                Some(Value::String(_)) | Some(Value::Null) | None => "{}".to_owned(),
+                Some(other) => other.to_string(),
+            };
+            let id = tc
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| format!("call_{i}"), str::to_owned);
+            m.tool_calls.push(ToolCall { id, name: name.to_owned(), arguments });
+        }
+    }
+    Ok(m)
+}
+
+fn clip(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_owned();
+    }
+    let mut cut = max;
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}…", &s[..cut])
+}
+
+fn interrupted_empty() -> LlmError {
+    LlmError::Interrupted { partial: Message::assistant("") }
+}
+
+fn map_delta(d: StreamDelta) -> LlmEvent {
+    match d {
+        StreamDelta::Content(s) => LlmEvent::Content(s),
+        StreamDelta::Reasoning(s) => LlmEvent::Reasoning(s),
+        StreamDelta::ToolCallStarted { index, name } => LlmEvent::ToolCallStarted { index, name },
+    }
+}
+
+pub struct OpenAiClient {
+    http: reqwest::blocking::Client,
+    base_url: String,
+    model: String,
+    api_key: String,
+    retry: RetryConfig,
+}
+
+impl OpenAiClient {
+    pub fn new(base_url: &str, model: &str, api_key: &str, retry: RetryConfig) -> Result<Self, LlmError> {
+        if base_url.trim().is_empty() {
+            return Err(LlmError::Config("model.base_url is empty".to_owned()));
+        }
+        if api_key.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(LlmError::Config("api_key contains control characters".to_owned()));
+        }
+        let http = reqwest::blocking::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(None::<Duration>) // streams may legitimately run for minutes
+            .user_agent(concat!("ariadne-rs/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| LlmError::Config(format!("HTTP client: {e}")))?;
+        Ok(Self {
+            http,
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            model: model.to_owned(),
+            api_key: api_key.to_owned(),
+            retry,
+        })
+    }
+
+    pub fn endpoint(&self) -> String {
+        format!("{}/chat/completions", self.base_url)
+    }
+
+    fn backoff(&self, attempt: usize) -> Duration {
+        let exp = (attempt.saturating_sub(1)).min(6) as u32;
+        let ms = 500u64.saturating_mul(1u64 << exp);
+        Duration::from_millis(ms.min(self.retry.retry_after_cap_ms.max(1)))
+    }
+
+    fn may_retry(&self, attempt: usize, attempts: usize, started: Instant, wait: Duration) -> bool {
+        attempt < attempts && started.elapsed() + wait <= Duration::from_millis(self.retry.budget_ms)
+    }
+
+    fn pause(
+        &self,
+        attempt: usize,
+        wait: Duration,
+        reason: String,
+        interrupt: &AtomicBool,
+        on_event: &mut dyn FnMut(LlmEvent),
+    ) -> Result<(), LlmError> {
+        on_event(LlmEvent::Retry { attempt, wait_ms: wait.as_millis() as u64, reason });
+        let deadline = Instant::now() + wait;
+        loop {
+            if interrupt.load(Ordering::Relaxed) {
+                return Err(interrupted_empty());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            thread::sleep(left.min(Duration::from_millis(50)));
+        }
+    }
+}
+
+impl LlmClient for OpenAiClient {
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn chat(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        interrupt: &AtomicBool,
+        on_event: &mut dyn FnMut(LlmEvent),
+    ) -> Result<Message, LlmError> {
+        let body = serde_json::to_vec(&build_request_body(&self.model, messages, tools))
+            .map_err(|e| LlmError::Config(e.to_string()))?;
+        let attempts = self.retry.attempts.max(1);
+        let started = Instant::now();
+        let mut attempt = 0usize;
+
+        loop {
+            attempt += 1;
+            if interrupt.load(Ordering::Relaxed) {
+                return Err(interrupted_empty());
+            }
+
+            let mut req = self
+                .http
+                .post(self.endpoint())
+                .header(CONTENT_TYPE, "application/json")
+                .header(ACCEPT, "text/event-stream, application/json")
+                .body(body.clone());
+            if !self.api_key.is_empty() {
+                req = req.bearer_auth(&self.api_key);
+            }
+
+            let resp = match req.send() {
+                Ok(r) => r,
+                Err(e) => {
+                    let wait = self.backoff(attempt);
+                    let reason = if e.is_connect() {
+                        "connection failed"
+                    } else if e.is_timeout() {
+                        "timed out"
+                    } else {
+                        "transport error"
+                    };
+                    if (e.is_connect() || e.is_timeout()) && self.may_retry(attempt, attempts, started, wait) {
+                        self.pause(attempt, wait, format!("{reason}: {e}"), interrupt, on_event)?;
+                        continue;
+                    }
+                    return Err(LlmError::Transport(format!("{reason} ({}): {e}", self.endpoint())));
+                }
+            };
+
+            let status = resp.status().as_u16();
+            if !(200..300).contains(&status) {
+                let retry_after = parse_retry_after(resp.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()));
+                let text = resp.text().unwrap_or_default();
+                let wait = retry_after.map_or_else(
+                    || self.backoff(attempt),
+                    |ms| Duration::from_millis(ms.min(self.retry.retry_after_cap_ms)),
+                );
+                if is_retryable_status(status) && self.may_retry(attempt, attempts, started, wait) {
+                    self.pause(attempt, wait, format!("HTTP {status}"), interrupt, on_event)?;
+                    continue;
+                }
+                return Err(LlmError::Http { status, body: clip(&text, 4000) });
+            }
+
+            let is_json = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.contains("application/json"));
+            if is_json {
+                let text = resp.text().map_err(|e| LlmError::Transport(e.to_string()))?;
+                let m = parse_completion(&text)?;
+                if let Some(r) = &m.reasoning {
+                    on_event(LlmEvent::Reasoning(r.clone()));
+                }
+                if !m.content.is_empty() {
+                    on_event(LlmEvent::Content(m.content.clone()));
+                }
+                return Ok(m);
+            }
+
+            let mut acc = StreamAccumulator::new();
+            let mut reader = BufReader::new(resp);
+            let mut line = String::new();
+            let mut cut: Option<String> = None;
+            loop {
+                if interrupt.load(Ordering::Relaxed) {
+                    return Err(LlmError::Interrupted { partial: acc.into_message() });
+                }
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        for d in acc.feed_line(&line) {
+                            on_event(map_delta(d));
+                        }
+                        if acc.is_done() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        cut = Some(e.to_string());
+                        break;
+                    }
+                }
+            }
+
+            if let Some(err) = acc.error().map(str::to_owned) {
+                let wait = self.backoff(attempt);
+                if !acc.emitted() && self.may_retry(attempt, attempts, started, wait) {
+                    self.pause(attempt, wait, format!("provider error before first token: {err}"), interrupt, on_event)?;
+                    continue;
+                }
+                return Err(LlmError::Stream(err));
+            }
+            if !acc.is_complete() && !acc.emitted() {
+                let why = cut.unwrap_or_else(|| "stream ended before any token".to_owned());
+                let wait = self.backoff(attempt);
+                if self.may_retry(attempt, attempts, started, wait) {
+                    self.pause(attempt, wait, why, interrupt, on_event)?;
+                    continue;
+                }
+                return Err(LlmError::Stream(why));
+            }
+            // A stream cut after words were handed out keeps those words.
+            return Ok(acc.into_message());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread::JoinHandle;
+
+    use super::*;
+
+    fn read_http_request(s: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = s.read(&mut tmp).unwrap_or(0);
+            if n == 0 {
+                return String::new();
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < pos + 4 + len {
+                    let n = s.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                return String::from_utf8_lossy(&buf[pos + 4..]).into_owned();
+            }
+        }
+    }
+
+    /// Serves one canned HTTP response per connection; returns the request bodies.
+    fn fake_server(responses: Vec<String>) -> (String, JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for resp in responses {
+                let (mut s, _) = listener.accept().unwrap();
+                bodies.push(read_http_request(&mut s));
+                s.write_all(resp.as_bytes()).unwrap();
+                let _ = s.flush();
+            }
+            bodies
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    fn sse(chunks: &[&str]) -> String {
+        let mut body = String::new();
+        for c in chunks {
+            body.push_str("data: ");
+            body.push_str(c);
+            body.push_str("\n\n");
+        }
+        body.push_str("data: [DONE]\n\n");
+        format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}")
+    }
+
+    fn retry_fast() -> RetryConfig {
+        RetryConfig { attempts: 3, budget_ms: 10_000, retry_after_cap_ms: 1_000 }
+    }
+
+    #[test]
+    fn helpers_classify_statuses_and_retry_after() {
+        assert!(is_retryable_status(429) && is_retryable_status(503) && is_retryable_status(408));
+        assert!(!is_retryable_status(400) && !is_retryable_status(501) && !is_retryable_status(401));
+        assert_eq!(parse_retry_after(Some("2")), Some(2000));
+        assert_eq!(parse_retry_after(Some("0.5")), Some(500));
+        assert_eq!(parse_retry_after(Some("Wed, 21 Oct 2026")), None);
+
+        let body = build_request_body("m", &[Message::user("hi")], &[json!({"type":"function"})]);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert!(body["tools"].is_array());
+    }
+
+    #[test]
+    fn parses_non_streaming_completion_with_tool_calls() {
+        let m = parse_completion(
+            r#"{"choices":[{"message":{"content":"","tool_calls":[{"id":"c1","function":{"name":"read_file","arguments":{"path":"a"}}}]},"finish_reason":"tool_calls"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(m.tool_calls[0].name, "read_file");
+        assert_eq!(m.tool_calls[0].arguments, r#"{"path":"a"}"#);
+        assert!(parse_completion(r#"{"error":{"message":"nope"}}"#).is_err());
+    }
+
+    #[test]
+    fn retries_429_then_streams_over_real_http() {
+        let busy = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".to_owned();
+        let ok = sse(&[
+            r#"{"choices":[{"delta":{"content":"Hello "}}]}"#,
+            r#"{"choices":[{"delta":{"content":"world"},"finish_reason":"stop"}]}"#,
+        ]);
+        let (base, server) = fake_server(vec![busy, ok]);
+
+        let client = OpenAiClient::new(&base, "test-model", "sk-test", retry_fast()).unwrap();
+        let interrupt = AtomicBool::new(false);
+        let mut events = Vec::new();
+        let m = client
+            .chat(&[Message::user("hi")], &[], &interrupt, &mut |e| events.push(e))
+            .unwrap();
+
+        assert_eq!(m.content, "Hello world");
+        assert!(matches!(events[0], LlmEvent::Retry { attempt: 1, wait_ms: 0, .. }));
+        assert!(events.contains(&LlmEvent::Content("world".to_owned())));
+
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies.len(), 2);
+        let sent: Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert_eq!(sent["model"], "test-model");
+        assert_eq!(sent["stream"], true);
+    }
+
+    #[test]
+    fn window_refusal_is_returned_without_retry() {
+        let body = r#"{"error":"the prompt has 9000 tokens, the context holds 8192"}"#;
+        let refusal = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (base, server) = fake_server(vec![refusal]);
+        let client = OpenAiClient::new(&base, "m", "", retry_fast()).unwrap();
+        let err = client
+            .chat(&[Message::user("hi")], &[], &AtomicBool::new(false), &mut |_| {})
+            .unwrap_err();
+        match err {
+            LlmError::Http { status, body } => {
+                assert_eq!(status, 400);
+                assert!(body.contains("context holds 8192"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rejects_control_characters_in_api_key() {
+        assert!(OpenAiClient::new("http://x/v1", "m", "bad\nkey", retry_fast()).is_err());
+    }
+}

@@ -1,0 +1,390 @@
+//! The one agent loop: ask the model, run the tools it calls, append results,
+//! repeat until a final answer, an interrupt, or the iteration limit.
+//! The TUI, headless mode, and future delegate children all run this.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use ariadne_core::{Message, collapse_system_messages, drop_image_parts, extract_tool_images};
+use ariadne_tools::ToolRegistry;
+
+use crate::llm::{LlmClient, LlmError, LlmEvent};
+use crate::tape::TapeWindow;
+
+/// Tool output text kept in the transcript per call (images are lifted out first).
+pub const TOOL_OUTPUT_CAP_BYTES: usize = 48 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentEvent {
+    TurnStarted { iteration: usize },
+    Content(String),
+    Reasoning(String),
+    ToolCallStarted { name: String },
+    ToolCall { id: String, name: String, arguments: String },
+    ToolResult { id: String, name: String, ok: bool, output: String },
+    Retry { attempt: usize, wait_ms: u64, reason: String },
+    WindowAdjusted { window: i64 },
+    Finished { iterations: usize },
+    Interrupted,
+    Error(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    Finished,
+    Interrupted,
+    MaxIterations,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentOptions {
+    pub max_iterations: usize,
+    /// When false, image parts are stripped from the payload (digests stay in text).
+    pub vision: bool,
+}
+
+impl Default for AgentOptions {
+    fn default() -> Self {
+        Self { max_iterations: 64, vision: true }
+    }
+}
+
+pub struct Agent {
+    llm: Box<dyn LlmClient>,
+    tools: Arc<ToolRegistry>,
+    tape: TapeWindow,
+    opts: AgentOptions,
+    interrupt: Arc<AtomicBool>,
+}
+
+fn cap_text(s: &mut String, cap: usize) {
+    if s.len() <= cap {
+        return;
+    }
+    let total = s.len();
+    let mut cut = cap;
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s.truncate(cut);
+    s.push_str(&format!("\n[output truncated: {total} bytes, showing the first {cut}]"));
+}
+
+fn map_llm(ev: LlmEvent) -> AgentEvent {
+    match ev {
+        LlmEvent::Content(s) => AgentEvent::Content(s),
+        LlmEvent::Reasoning(s) => AgentEvent::Reasoning(s),
+        LlmEvent::ToolCallStarted { name, .. } => AgentEvent::ToolCallStarted { name },
+        LlmEvent::Retry { attempt, wait_ms, reason } => AgentEvent::Retry { attempt, wait_ms, reason },
+    }
+}
+
+impl Agent {
+    pub fn new(
+        llm: Box<dyn LlmClient>,
+        tools: Arc<ToolRegistry>,
+        system_prompt: impl Into<String>,
+        opts: AgentOptions,
+    ) -> Self {
+        let mut tape = TapeWindow::new();
+        tape.push(Message::system(system_prompt));
+        Self { llm, tools, tape, opts, interrupt: Arc::new(AtomicBool::new(false)) }
+    }
+
+    /// Shared flag: set it from any thread (Esc, Ctrl+C) to stop the current run.
+    pub fn interrupt_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.interrupt)
+    }
+
+    pub fn tools(&self) -> &ToolRegistry {
+        &self.tools
+    }
+
+    pub fn transcript(&self) -> &[Message] {
+        self.tape.payload()
+    }
+
+    pub fn model(&self) -> &str {
+        self.llm.model()
+    }
+
+    /// Start a new conversation, keeping the system prompt.
+    pub fn reset(&mut self) {
+        self.tape.reset_to_head();
+    }
+
+    fn interrupted(&self) -> bool {
+        self.interrupt.load(Ordering::SeqCst)
+    }
+
+    /// Run one user turn to completion. Every observable step goes to `sink`.
+    pub fn run(&mut self, prompt: &str, sink: &mut dyn FnMut(AgentEvent)) -> RunOutcome {
+        self.interrupt.store(false, Ordering::SeqCst);
+        self.tape.push(Message::user(prompt));
+        let tools = self.tools.openai_tools();
+        let max = self.opts.max_iterations.max(1);
+
+        for iteration in 1..=max {
+            if self.interrupted() {
+                sink(AgentEvent::Interrupted);
+                return RunOutcome::Interrupted;
+            }
+            if self.tape.keep_within() {
+                sink(AgentEvent::WindowAdjusted { window: self.tape.window() });
+            }
+            sink(AgentEvent::TurnStarted { iteration });
+
+            let reply = loop {
+                let mut payload = self.tape.payload().to_vec();
+                collapse_system_messages(&mut payload);
+                if !self.opts.vision {
+                    drop_image_parts(&mut payload);
+                }
+                let res = {
+                    let mut on_event = |ev: LlmEvent| sink(map_llm(ev));
+                    self.llm.chat(&payload, &tools, &self.interrupt, &mut on_event)
+                };
+                match res {
+                    Ok(m) => break m,
+                    Err(LlmError::Http { status, body }) => {
+                        if self.tape.on_refusal(&body) {
+                            if self.tape.adjust() {
+                                sink(AgentEvent::WindowAdjusted { window: self.tape.window() });
+                                continue;
+                            }
+                            sink(AgentEvent::Error(format!(
+                                "the prompt ({} tokens) does not fit the server window ({}) and nothing is left to collapse",
+                                self.tape.prompt_seen(),
+                                self.tape.window()
+                            )));
+                        } else {
+                            sink(AgentEvent::Error(format!("HTTP {status}: {body}")));
+                        }
+                        return RunOutcome::Failed;
+                    }
+                    Err(LlmError::Interrupted { partial }) => {
+                        if !partial.content.is_empty() {
+                            // Unexecuted tool calls would break call/result pairing.
+                            let mut p = partial;
+                            p.tool_calls.clear();
+                            p.finish_reason = Some("interrupted".to_owned());
+                            self.tape.push(p);
+                        }
+                        sink(AgentEvent::Interrupted);
+                        return RunOutcome::Interrupted;
+                    }
+                    Err(e) => {
+                        sink(AgentEvent::Error(e.to_string()));
+                        return RunOutcome::Failed;
+                    }
+                }
+            };
+
+            let calls = reply.tool_calls.clone();
+            self.tape.push(reply);
+            if calls.is_empty() {
+                sink(AgentEvent::Finished { iterations: iteration });
+                return RunOutcome::Finished;
+            }
+
+            for tc in calls {
+                if self.interrupted() {
+                    // Every call must still be answered for the next request to be valid.
+                    self.tape.push(Message::tool(tc.id, r#"{"error":"interrupted before execution"}"#));
+                    continue;
+                }
+                sink(AgentEvent::ToolCall {
+                    id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    arguments: tc.arguments.clone(),
+                });
+                let outcome = self.tools.execute(&tc.name, &tc.arguments);
+                let mut msg = Message::tool(tc.id.clone(), outcome.output);
+                extract_tool_images(&mut msg);
+                cap_text(&mut msg.content, TOOL_OUTPUT_CAP_BYTES);
+                sink(AgentEvent::ToolResult {
+                    id: tc.id,
+                    name: tc.name,
+                    ok: outcome.ok,
+                    output: msg.content.clone(),
+                });
+                self.tape.push(msg);
+            }
+        }
+
+        sink(AgentEvent::Error(format!("stopped after {max} iterations without a final answer")));
+        RunOutcome::MaxIterations
+    }
+}
+
+/// Built-in system prompt used when `agent.system_prompt` is empty.
+pub fn default_system_prompt(desktop_enabled: bool) -> String {
+    let os = std::env::consts::OS;
+    let shell = if cfg!(windows) { "cmd.exe" } else { "POSIX sh" };
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "unknown".to_owned());
+    let mut s = format!(
+        "You are Ariadne, a precise engineering agent running on {os}. \
+         Working directory: {cwd}. Shell for run_terminal: {shell}.\n\
+         - Measure live state with tools instead of guessing; read files before editing them.\n\
+         - Prefer small, verifiable steps and say what you changed.\n\
+         - Keep answers concise; use Markdown code blocks for code and commands."
+    );
+    if desktop_enabled {
+        s.push_str(
+            "\n- You control an isolated Linux desktop through desktop_* tools. Call desktop_snapshot \
+             before any click or scroll and pass its capture_id and revision; a stale_session error \
+             means take a new snapshot. DISPATCHED means injected but not verified.",
+        );
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use ariadne_core::ToolCall;
+    use ariadne_tools::ToolEntry;
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    struct FakeLlm {
+        script: Mutex<VecDeque<Result<Message, LlmError>>>,
+    }
+
+    impl FakeLlm {
+        fn boxed(script: Vec<Result<Message, LlmError>>) -> Box<Self> {
+            Box::new(Self { script: Mutex::new(script.into()) })
+        }
+    }
+
+    impl LlmClient for FakeLlm {
+        fn chat(
+            &self,
+            _messages: &[Message],
+            _tools: &[Value],
+            _interrupt: &AtomicBool,
+            on_event: &mut dyn FnMut(LlmEvent),
+        ) -> Result<Message, LlmError> {
+            let next = self.script.lock().unwrap().pop_front().expect("script exhausted");
+            if let Ok(m) = &next
+                && !m.content.is_empty()
+            {
+                on_event(LlmEvent::Content(m.content.clone()));
+            }
+            next
+        }
+
+        fn model(&self) -> &str {
+            "fake"
+        }
+    }
+
+    fn echo_registry() -> Arc<ToolRegistry> {
+        let mut reg = ToolRegistry::new();
+        reg.register(ToolEntry {
+            name: "echo".to_owned(),
+            toolset: "test".to_owned(),
+            description: "echo text".to_owned(),
+            parameters: json!({"type": "object"}),
+            handler: Some(Arc::new(|args: &Value| {
+                Ok(args.get("text").and_then(Value::as_str).unwrap_or("").to_owned())
+            })),
+        });
+        Arc::new(reg)
+    }
+
+    fn call(name: &str, args: &str) -> Message {
+        let mut m = Message::assistant("");
+        m.tool_calls.push(ToolCall { id: "c1".to_owned(), name: name.to_owned(), arguments: args.to_owned() });
+        m
+    }
+
+    #[test]
+    fn runs_tool_round_trip_to_final_answer() {
+        let llm = FakeLlm::boxed(vec![Ok(call("echo", r#"{"text":"hi there"}"#)), Ok(Message::assistant("done"))]);
+        let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
+        let mut events = Vec::new();
+        let outcome = agent.run("go", &mut |e| events.push(e));
+
+        assert_eq!(outcome, RunOutcome::Finished);
+        let roles: Vec<&str> = agent.transcript().iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool", "assistant"]);
+        assert_eq!(agent.transcript()[3].content, "hi there");
+        assert_eq!(agent.transcript()[3].tool_call_id.as_deref(), Some("c1"));
+        assert!(events.contains(&AgentEvent::ToolResult {
+            id: "c1".to_owned(),
+            name: "echo".to_owned(),
+            ok: true,
+            output: "hi there".to_owned()
+        }));
+        assert_eq!(events.last(), Some(&AgentEvent::Finished { iterations: 2 }));
+
+        agent.reset();
+        assert_eq!(agent.transcript().len(), 1);
+    }
+
+    #[test]
+    fn unknown_tool_is_reported_and_loop_continues() {
+        let llm = FakeLlm::boxed(vec![Ok(call("nope", "{}")), Ok(Message::assistant("ok"))]);
+        let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
+        let mut failed = false;
+        let outcome = agent.run("go", &mut |e| {
+            if let AgentEvent::ToolResult { ok: false, .. } = e {
+                failed = true;
+            }
+        });
+        assert_eq!(outcome, RunOutcome::Finished);
+        assert!(failed);
+    }
+
+    #[test]
+    fn window_refusal_with_nothing_to_collapse_fails_cleanly() {
+        let llm = FakeLlm::boxed(vec![Err(LlmError::Http {
+            status: 400,
+            body: "the prompt has 9000 tokens, the context holds 8192".to_owned(),
+        })]);
+        let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
+        let mut errors = Vec::new();
+        let outcome = agent.run("go", &mut |e| {
+            if let AgentEvent::Error(s) = e {
+                errors.push(s);
+            }
+        });
+        assert_eq!(outcome, RunOutcome::Failed);
+        assert!(errors[0].contains("8192"));
+    }
+
+    #[test]
+    fn stops_at_max_iterations() {
+        let llm = FakeLlm::boxed(vec![Ok(call("echo", "{}")), Ok(call("echo", "{}"))]);
+        let opts = AgentOptions { max_iterations: 2, vision: true };
+        let mut agent = Agent::new(llm, echo_registry(), "sys", opts);
+        assert_eq!(agent.run("loop", &mut |_| {}), RunOutcome::MaxIterations);
+    }
+
+    #[test]
+    fn interrupted_partial_keeps_words_but_drops_calls() {
+        let mut partial = call("echo", "{}");
+        partial.content = "half an ans".to_owned();
+        let llm = FakeLlm::boxed(vec![Err(LlmError::Interrupted { partial })]);
+        let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
+        assert_eq!(agent.run("go", &mut |_| {}), RunOutcome::Interrupted);
+        let last = agent.transcript().last().unwrap();
+        assert_eq!(last.content, "half an ans");
+        assert!(last.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn caps_long_tool_output_on_char_boundary() {
+        let mut s = "é".repeat(10);
+        cap_text(&mut s, 5);
+        assert!(s.starts_with("éé"));
+        assert!(s.contains("output truncated: 20 bytes"));
+    }
+}

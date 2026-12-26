@@ -16,7 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `extract_tool_images()` for lifting `[[IMAGE <sha256> <mime> <base64>]]` markers out of tool text.
   - `drop_image_parts()` for non-vision endpoints with omission markers.
   - `AriadneHome` directory layout helper (`--home` / `DD_HOME`).
-  - YAML `Config` loader (`serde_yaml_ng`) aligned with `examples/config.yaml` (`load`, `load_or_default`, `from_yaml_str`).
+  - YAML `Config` loader (`serde_yaml_ng`) aligned with `examples/config.yaml` (`load`, `load_or_default`, `from_yaml_str`), including `model.vision`, `agent.system_prompt`, `desktop.tcp_addr`, `Config::apply_env_overrides()`, and `expand_tilde()`.
 - `ariadne-desktop`:
   - `desktopd` protocol v1 constants (`PROTOCOL_VERSION = 1`, 1 MiB metadata cap, 8 MiB binary cap).
   - Bounded little-endian frame encoder and incremental `FrameReader` (validates lengths before allocation).
@@ -25,11 +25,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - One-request-per-connection transports: `UnixSocketClient` (`#[cfg(unix)]`) and cross-platform `TcpProxyClient` (for SSH-forwarded/remote `desktopd`).
   - Default socket path helper (`~/.local/share/ariadne-desktop/run/desktop.sock` on Linux).
 - `ariadne-agent`:
-  - `TapeWindow` and `parse_window_refusal()` ported from upstream `ITERFORM/Ariadne` (`tape_window.hpp`/`tape_window.cpp`), with collapse-note merging and `estimate()`.
+  - `TapeWindow` (with `reset_to_head()`) and `parse_window_refusal()` ported from upstream `ITERFORM/Ariadne` (`tape_window.hpp`/`tape_window.cpp`), with collapse-note merging and `estimate()`.
+  - `StreamAccumulator` (`sse.rs`) folding OpenAI SSE chunks into assistant messages, reasoning traces, and fragmented tool calls.
+  - `OpenAiClient` (`llm.rs`) using `reqwest` (`rustls-tls`) with pre-first-token retry ladder, `Retry-After` support, non-streaming JSON fallback, and interrupt handling.
+  - `Agent` (`agent.rs`) loop shared by TUI and headless mode, with `extract_tool_images()`, `drop_image_parts()`, window-refusal collapse recovery, and panic/output bounds.
 - `ariadne-tools`:
-  - `ToolEntry`, `ToolRegistry`, and shared `desktop_*` tool metadata definitions matching `desktopd` v1.
-  - Cross-platform `fs_tools` (`read_file` with bounded size + binary probe, atomic `write_file` via PID-unique temp + rename) and `shell` (`run_terminal` with expanded secret env filtering).
+  - `ToolEntry`, `ToolRegistry` (`openai_tools()`, panic-contained `execute()`), and JSON schemas for all tools.
+  - Executable `desktop_*` tool handlers (`desktop_tools.rs`) forwarding to `desktopd` with null-stripping and PNG binary → `[[IMAGE ...]]` conversion.
+  - Cross-platform `fs_tools` (`read_file` with bounded size + binary probe, atomic `write_file` via PID-unique temp + rename) and `shell` (`run_terminal` with expanded secret env filtering, timeouts, output caps, and destructive-command guard).
 - `ariadne-tui`:
-  - Initial `ariadne` CLI binary (`--home`, `--version`, `--help`, `status`, `tools`, `desktop-health`).
-- `examples/config.yaml`: starter configuration template.
-- Unit tests across `ariadne-core`, `ariadne-desktop`, `ariadne-agent`, and `ariadne-tools`.
+  - Full `ariadne` executable: interactive `ratatui` TUI (streaming output, tool cards, reasoning toggle, scrollback, UTF-8 safe input, slash commands, interrupt), headless mode (`ask` / `-p` / piped stdin), CLI overrides (`--home`, `--base-url`, `--model`, `--api-key`, `--desktop`, `--no-vision`), `status`, `tools`, and `desktop-health`.
+- `examples/config.yaml`: starter configuration template (updated with `model.vision` and `desktop.tcp_addr`).
+- Unit tests across all workspace crates.

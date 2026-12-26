@@ -1,15 +1,24 @@
 //! Shared tool registry and core/desktop tool factories.
+//!
+//! Both the interactive TUI and headless mode build their toolsets from these
+//! factories, so tool schemas and handlers are never duplicated.
 
+pub mod desktop_tools;
 pub mod fs_tools;
 pub mod shell;
 
 use std::collections::BTreeMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-pub use fs_tools::{DEFAULT_READ_CAP_BYTES, fs_tool_entries, read_file_bounded, validate_path_text, write_file_atomic};
-pub use shell::{is_secret_env_name, run_shell, shell_tool_entries};
+pub use desktop_tools::{call_desktop, desktop_tool_entries, desktop_tool_entries_with_client};
+pub use fs_tools::{
+    DEFAULT_READ_CAP_BYTES, fs_tool_entries, read_file_bounded, validate_path_text,
+    write_file_atomic,
+};
+pub use shell::{is_secret_env_name, run_shell, shell_danger, shell_tool_entries};
 
 pub type ToolHandler = Arc<dyn Fn(&Value) -> Result<String, String> + Send + Sync>;
 
@@ -18,7 +27,17 @@ pub struct ToolEntry {
     pub name: String,
     pub toolset: String,
     pub description: String,
+    /// JSON Schema for the tool's arguments object (OpenAI `function.parameters`).
+    pub parameters: Value,
+    /// `None` means the tool is known but not executable in this session.
     pub handler: Option<ToolHandler>,
+}
+
+/// Result of executing one tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutcome {
+    pub ok: bool,
+    pub output: String,
 }
 
 #[derive(Default)]
@@ -46,32 +65,66 @@ impl ToolRegistry {
     pub fn all(&self) -> impl Iterator<Item = &ToolEntry> {
         self.entries.values()
     }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// OpenAI `tools` array for every executable entry.
+    pub fn openai_tools(&self) -> Vec<Value> {
+        self.entries
+            .values()
+            .filter(|e| e.handler.is_some())
+            .map(|e| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": e.name,
+                        "description": e.description,
+                        "parameters": e.parameters,
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// Validate and run one tool call. Never panics: errors and handler panics
+    /// come back as `{"error": ...}` outcomes so the agent loop keeps going.
+    pub fn execute(&self, name: &str, raw_args: &str) -> ToolOutcome {
+        let Some(entry) = self.entries.get(name) else {
+            return failure(format!("unknown tool '{name}'"));
+        };
+        let Some(handler) = &entry.handler else {
+            return failure(format!("tool '{name}' is not available in this session"));
+        };
+        let args: Value = if raw_args.trim().is_empty() {
+            json!({})
+        } else {
+            match serde_json::from_str(raw_args) {
+                Ok(v) => v,
+                Err(e) => return failure(format!("invalid JSON arguments for '{name}': {e}")),
+            }
+        };
+        if !args.is_object() {
+            return failure(format!("arguments for '{name}' must be a JSON object"));
+        }
+        match std::panic::catch_unwind(AssertUnwindSafe(|| handler(&args))) {
+            Ok(Ok(output)) => ToolOutcome { ok: true, output },
+            Ok(Err(msg)) => failure(msg),
+            Err(_) => failure(format!("tool '{name}' panicked")),
+        }
+    }
 }
 
-/// Shared `desktop` toolset entries matching `ariadne-desktop` `PROTOCOL.md §5`.
-pub fn desktop_tool_entries() -> Vec<ToolEntry> {
-    const SPECS: &[(&str, &str)] = &[
-        ("desktop_status", "Read desktop revision, window count, and backend status"),
-        ("desktop_snapshot", "Capture full window tree and PNG screenshot (binary channel)"),
-        ("desktop_launch", "Launch an application from the desktopd catalog by app_id"),
-        ("desktop_focus", "Focus a window by window_id or unique title substring"),
-        ("desktop_click", "Grounded mouse click (requires capture_id and revision)"),
-        ("desktop_type", "Type arbitrary Unicode text into the focused window"),
-        ("desktop_key", "Send a sequence of key chords"),
-        ("desktop_scroll", "Grounded scroll event (requires capture_id and revision)"),
-        ("desktop_wait", "Wait for a window title to appear or disappear"),
-        ("desktop_close", "Close a window by window_id or unique title substring"),
-        ("desktop_clipboard_set", "Replace the desktop clipboard text"),
-    ];
-    SPECS
-        .iter()
-        .map(|(name, desc)| ToolEntry {
-            name: (*name).to_owned(),
-            toolset: "desktop".to_owned(),
-            description: (*desc).to_owned(),
-            handler: None,
-        })
-        .collect()
+fn failure(msg: String) -> ToolOutcome {
+    ToolOutcome {
+        ok: false,
+        output: json!({ "error": msg }).to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -87,5 +140,47 @@ mod tests {
         assert_eq!(reg.names().len(), 11);
         assert!(reg.get("desktop_snapshot").is_some());
         assert!(reg.get("desktop_clipboard_set").is_some());
+        // Handler-less entries are listed but never offered to the model.
+        assert!(reg.openai_tools().is_empty());
+    }
+
+    #[test]
+    fn execute_reports_unknown_tools_and_bad_arguments() {
+        let mut reg = ToolRegistry::new();
+        reg.register(ToolEntry {
+            name: "echo".to_owned(),
+            toolset: "test".to_owned(),
+            description: "echo".to_owned(),
+            parameters: json!({"type": "object"}),
+            handler: Some(Arc::new(|args: &Value| Ok(args.to_string()))),
+        });
+
+        let ok = reg.execute("echo", r#"{"x":1}"#);
+        assert!(ok.ok);
+        assert_eq!(ok.output, r#"{"x":1}"#);
+
+        assert!(!reg.execute("nope", "{}").ok);
+        assert!(!reg.execute("echo", "{not json").ok);
+        assert!(!reg.execute("echo", "[1,2]").ok);
+        assert!(reg.execute("echo", "").ok);
+
+        let tools = reg.openai_tools();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["function"]["name"], "echo");
+    }
+
+    #[test]
+    fn execute_contains_handler_panics() {
+        let mut reg = ToolRegistry::new();
+        reg.register(ToolEntry {
+            name: "boom".to_owned(),
+            toolset: "test".to_owned(),
+            description: "panics".to_owned(),
+            parameters: json!({"type": "object"}),
+            handler: Some(Arc::new(|_: &Value| panic!("kaboom"))),
+        });
+        let out = reg.execute("boom", "{}");
+        assert!(!out.ok);
+        assert!(out.output.contains("panicked"));
     }
 }

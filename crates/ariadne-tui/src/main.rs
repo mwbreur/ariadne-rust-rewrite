@@ -1,68 +1,135 @@
+mod app;
+mod headless;
+mod tui;
+
+use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
-use std::time::Duration;
 
 use ariadne_core::{AriadneHome, Config};
-use ariadne_desktop::{
-    DesktopClient, MAX_BINARY_BYTES, MAX_METADATA_BYTES, PROTOCOL_VERSION, TcpProxyClient,
-    default_socket_path,
-};
+use ariadne_desktop::{MAX_BINARY_BYTES, MAX_METADATA_BYTES, PROTOCOL_VERSION, default_socket_path};
 use ariadne_tools::{ToolRegistry, desktop_tool_entries, fs_tool_entries, shell_tool_entries};
 use serde_json::json;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Default)]
+struct CliOverrides {
+    home: Option<PathBuf>,
+    base_url: Option<String>,
+    model: Option<String>,
+    api_key: Option<String>,
+    desktop: bool,
+    no_vision: bool,
+}
+
+enum Command {
+    Help,
+    Version,
+    Default,
+    Tui,
+    Ask(String),
+    Status,
+    Tools,
+    DesktopHealth,
+}
 
 fn print_help() {
     println!(
         "ariadne {VERSION} — Rust rewrite (Windows & Linux, TUI-first)\n\
          \n\
          USAGE:\n\
-         \tariadne [--home PATH] [COMMAND]\n\
+         \tariadne [FLAGS] [COMMAND]\n\
          \n\
          COMMANDS:\n\
+         \ttui             Start the interactive TUI (default when stdin is a TTY)\n\
+         \task <PROMPT>    Run one turn headlessly (streams to stdout)\n\
+         \t-p <PROMPT>     Alias for `ask`\n\
          \tstatus          Show resolved runtime home, config, and pod defaults\n\
          \ttools           List registered tool schemas (fs, shell, desktop v{PROTOCOL_VERSION})\n\
          \tdesktop-health  Ping the configured desktopd pod (Unix socket or tcp_addr)\n\
          \thelp            Show this help message\n\
          \n\
          FLAGS:\n\
-         \t--home PATH     Override Ariadne home directory (default: DD_HOME or ~/ariadne)\n\
-         \t-h, --help      Show help\n\
-         \t-V, --version   Show version"
+         \t--home PATH       Override Ariadne home directory (default: DD_HOME or ~/ariadne)\n\
+         \t--base-url URL    Override model.base_url\n\
+         \t--model NAME      Override model.name\n\
+         \t--api-key KEY     Override model.api_key\n\
+         \t--desktop         Enable desktopd tools (requires READY health check)\n\
+         \t--no-vision       Disable image parts on the wire\n\
+         \t-h, --help        Show help\n\
+         \t-V, --version     Show version"
     );
 }
 
-fn parse_args() -> (AriadneHome, Option<String>) {
+fn need_value(flag: &str, args: &mut impl Iterator<Item = String>) -> String {
+    args.next().unwrap_or_else(|| {
+        eprintln!("ariadne: {flag} requires a value");
+        std::process::exit(2);
+    })
+}
+
+fn parse_args() -> (CliOverrides, Command) {
     let mut args = std::env::args().skip(1);
-    let mut home_path: Option<PathBuf> = None;
-    let mut cmd: Option<String> = None;
+    let mut ov = CliOverrides::default();
+    let mut cmd: Option<Command> = None;
 
     while let Some(arg) = args.next() {
-        if arg == "--home" {
-            let val = args.next().unwrap_or_else(|| {
-                eprintln!("ariadne: --home requires a path");
+        match arg.as_str() {
+            "--home" => ov.home = Some(PathBuf::from(need_value("--home", &mut args))),
+            "--base-url" => ov.base_url = Some(need_value("--base-url", &mut args)),
+            "--model" => ov.model = Some(need_value("--model", &mut args)),
+            "--api-key" => ov.api_key = Some(need_value("--api-key", &mut args)),
+            "--desktop" => ov.desktop = true,
+            "--no-vision" => ov.no_vision = true,
+            "-h" | "--help" | "help" => return (ov, Command::Help),
+            "-V" | "--version" | "version" => return (ov, Command::Version),
+            "tui" if cmd.is_none() => cmd = Some(Command::Tui),
+            "status" if cmd.is_none() => cmd = Some(Command::Status),
+            "tools" if cmd.is_none() => cmd = Some(Command::Tools),
+            "desktop-health" if cmd.is_none() => cmd = Some(Command::DesktopHealth),
+            "ask" | "-p" if cmd.is_none() => {
+                let rest: Vec<String> = args.collect();
+                if rest.is_empty() {
+                    eprintln!("ariadne: '{arg}' requires a prompt");
+                    std::process::exit(2);
+                }
+                return (ov, Command::Ask(rest.join(" ")));
+            }
+            other => {
+                eprintln!("ariadne: unexpected argument '{other}' (run with --help)");
                 std::process::exit(2);
-            });
-            home_path = Some(PathBuf::from(val));
-        } else if cmd.is_none() {
-            cmd = Some(arg);
-        } else {
-            eprintln!("ariadne: unexpected argument '{arg}' (run with --help)");
-            std::process::exit(2);
+            }
         }
     }
 
-    let root = home_path.unwrap_or_else(AriadneHome::default_home);
-    (AriadneHome::new(root), cmd)
+    (ov, cmd.unwrap_or(Command::Default))
 }
 
-fn load_config(home: &AriadneHome) -> Config {
-    match Config::load_or_default(&home.config_file()) {
-        Ok(cfg) => cfg,
+fn load_config(home: &AriadneHome, ov: &CliOverrides) -> Config {
+    let mut cfg = match Config::load_or_default(&home.config_file()) {
+        Ok(c) => c,
         Err(e) => {
             eprintln!("ariadne: {e}");
             std::process::exit(1);
         }
+    };
+    cfg.apply_env_overrides();
+    if let Some(v) = &ov.base_url {
+        cfg.model.base_url = v.clone();
     }
+    if let Some(v) = &ov.model {
+        cfg.model.name = v.clone();
+    }
+    if let Some(v) = &ov.api_key {
+        cfg.model.api_key = v.clone();
+    }
+    if ov.desktop {
+        cfg.desktop.enabled = true;
+    }
+    if ov.no_vision {
+        cfg.model.vision = false;
+    }
+    cfg
 }
 
 fn print_status(home: &AriadneHome, cfg: &Config) {
@@ -74,6 +141,7 @@ fn print_status(home: &AriadneHome, cfg: &Config) {
     } else {
         cfg.desktop.socket_path.clone()
     };
+    let (reg, desktop_ready) = app::build_registry(cfg);
     println!("ariadne {VERSION} ({os}/{arch})");
     println!("home:           {}", home.root().display());
     println!(
@@ -81,7 +149,14 @@ fn print_status(home: &AriadneHome, cfg: &Config) {
         home.config_file().display(),
         if cfg_exists { "loaded" } else { "defaults" }
     );
-    println!("model:          {} @ {}", cfg.model.name, cfg.model.base_url);
+    println!(
+        "model:          {} @ {} (vision={})",
+        cfg.model.name, cfg.model.base_url, cfg.model.vision
+    );
+    println!(
+        "tools:          {} active (desktop_ready={desktop_ready})",
+        reg.len()
+    );
     println!("desktop:        enabled={} sock={sock}", cfg.desktop.enabled);
     if !cfg.desktop.tcp_addr.is_empty() {
         println!("desktop_tcp:    {}", cfg.desktop.tcp_addr);
@@ -113,29 +188,14 @@ fn print_tools() {
 }
 
 fn desktop_health(cfg: &Config) -> i32 {
-    let timeout = Duration::from_millis(cfg.desktop.timeout_ms.max(500));
-    let res = if !cfg.desktop.tcp_addr.is_empty() {
-        TcpProxyClient::new(cfg.desktop.tcp_addr.clone(), timeout).call("health", json!({}))
-    } else {
-        #[cfg(unix)]
-        {
-            let path = if cfg.desktop.socket_path.is_empty() {
-                default_socket_path()
-            } else {
-                PathBuf::from(&cfg.desktop.socket_path)
-            };
-            ariadne_desktop::UnixSocketClient::new(path, timeout).call("health", json!({}))
-        }
-        #[cfg(not(unix))]
-        {
-            eprintln!(
-                "ariadne: desktopd uses AF_UNIX on Linux. On Windows, set desktop.tcp_addr in config.yaml to an SSH-forwarded proxy."
-            );
-            return 1;
-        }
+    let Some(client) = app::make_desktop_client(cfg) else {
+        eprintln!(
+            "ariadne: desktopd uses AF_UNIX on Linux. On Windows, set desktop.tcp_addr in config.yaml to an SSH-forwarded proxy."
+        );
+        return 1;
     };
 
-    match res {
+    match client.call("health", json!({})) {
         Ok((resp, _)) if resp.ok => {
             println!("{}", serde_json::to_string_pretty(&resp.data).unwrap_or_default());
             0
@@ -152,24 +212,60 @@ fn desktop_health(cfg: &Config) -> i32 {
 }
 
 fn main() {
-    let (home, cmd) = parse_args();
-    match cmd.as_deref() {
-        None | Some("-h") | Some("--help") | Some("help") => print_help(),
-        Some("-V") | Some("--version") | Some("version") => {
+    let (ov, cmd) = parse_args();
+    let home_root = ov.home.clone().unwrap_or_else(AriadneHome::default_home);
+    let home = AriadneHome::new(home_root);
+
+    let code = match cmd {
+        Command::Help => {
+            print_help();
+            0
+        }
+        Command::Version => {
             println!("ariadne {VERSION}");
+            0
         }
-        Some("status") => {
-            let cfg = load_config(&home);
+        Command::Status => {
+            let cfg = load_config(&home, &ov);
             print_status(&home, &cfg);
+            0
         }
-        Some("tools") => print_tools(),
-        Some("desktop-health") => {
-            let cfg = load_config(&home);
-            std::process::exit(desktop_health(&cfg));
+        Command::Tools => {
+            print_tools();
+            0
         }
-        Some(other) => {
-            eprintln!("ariadne: unknown command '{other}' (run with --help)");
-            std::process::exit(2);
+        Command::DesktopHealth => {
+            let cfg = load_config(&home, &ov);
+            desktop_health(&cfg)
         }
+        Command::Ask(prompt) => {
+            let cfg = load_config(&home, &ov);
+            headless::run_headless(&cfg, &prompt)
+        }
+        Command::Tui => {
+            let cfg = load_config(&home, &ov);
+            tui::run_tui(&cfg)
+        }
+        Command::Default => {
+            let cfg = load_config(&home, &ov);
+            if !io::stdin().is_terminal() {
+                let mut prompt = String::new();
+                if let Err(e) = io::stdin().read_to_string(&mut prompt) {
+                    eprintln!("ariadne: failed reading stdin: {e}");
+                    1
+                } else if prompt.trim().is_empty() {
+                    print_help();
+                    0
+                } else {
+                    headless::run_headless(&cfg, prompt.trim())
+                }
+            } else {
+                tui::run_tui(&cfg)
+            }
+        }
+    };
+
+    if code != 0 {
+        std::process::exit(code);
     }
 }

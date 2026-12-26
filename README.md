@@ -6,7 +6,7 @@ This rewrite intentionally **reuses the existing pods and daemons** (`desktopd` 
 
 ## Status
 
-Early foundation (`0.1.0-dev`): Cargo workspace, core wire types, `desktopd` protocol v1 framing/types, `TapeWindow` + window-refusal parser, `ToolRegistry` seam, and runnable `ariadne` CLI stub.
+Working Phase 1 MVP (`0.1.0-dev`): interactive `ratatui` TUI, headless runner (`ask` / `-p` / piped stdin), OpenAI-compatible `/v1` SSE streaming client (`reqwest` + `rustls`), `Agent::run` loop with `TapeWindow` collapse recovery, bounded `fs`/`shell` tools, and live `desktopd` v1 protocol client + tool handlers.
 
 See [PLAN.md](PLAN.md) for the roadmap and [CHANGELOG.md](CHANGELOG.md) for history.
 
@@ -14,11 +14,11 @@ See [PLAN.md](PLAN.md) for the roadmap and [CHANGELOG.md](CHANGELOG.md) for hist
 
 | Crate | Purpose |
 |---|---|
-| `ariadne-core` | Wire message model (`Message`, `ToolCall`, `ImageRef`), invariant helpers, config/home paths |
-| `ariadne-desktop` | `desktopd` v1 binary framing, JSON envelopes, error codes, action verification states, client seam |
-| `ariadne-agent` | `TapeWindow` + refusal parser, retry/loop seams |
-| `ariadne-tools` | `ToolRegistry`, `ToolEntry`, and `desktop_*` tool schema factory |
-| `ariadne-tui` | Binary crate producing the **`ariadne`** executable |
+| `ariadne-core` | Wire message model (`Message`, `ToolCall`, `ImageRef`), invariant helpers, YAML config + env overrides, home paths |
+| `ariadne-desktop` | `desktopd` v1 binary framing, JSON envelopes, error codes, action verification states, Unix & TCP clients |
+| `ariadne-agent` | `TapeWindow` + refusal parser, SSE accumulator, `OpenAiClient`, and shared `Agent` loop |
+| `ariadne-tools` | `ToolRegistry` (`execute`, `openai_tools`), `fs`/`shell` tools, and executable `desktop_*` handlers |
+| `ariadne-tui` | Binary crate producing the **`ariadne`** executable (interactive TUI + headless CLI) |
 
 ## Build & Test
 
@@ -30,6 +30,9 @@ cargo test
 cargo run --bin ariadne -- --version
 cargo run --bin ariadne -- --help
 cargo run --bin ariadne -- status
+cargo run --bin ariadne -- tools
+cargo run --bin ariadne -- ask "Summarize this repository"
+cargo run --bin ariadne           # starts the interactive TUI
 ```
 
 Release binary:

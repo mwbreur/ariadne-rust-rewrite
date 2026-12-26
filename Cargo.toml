@@ -15,12 +15,22 @@ license = "AGPL-3.0-or-later"
 authors = ["ITERFORM"]
 
 [workspace.dependencies]
+base64 = "0.22"
+ratatui = "0.29"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
+sha2 = "0.10"
 thiserror = "2"
+unicode-width = "0.2"
 
 ariadne-core = { path = "crates/ariadne-core" }
 ariadne-desktop = { path = "crates/ariadne-desktop" }
 ariadne-agent = { path = "crates/ariadne-agent" }
 ariadne-tools = { path = "crates/ariadne-tools" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

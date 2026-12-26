@@ -113,7 +113,14 @@ pub fn fs_tool_entries() -> Vec<ToolEntry> {
         ToolEntry {
             name: "read_file".to_owned(),
             toolset: "fs".to_owned(),
-            description: "Read a UTF-8 text file with bounded size and binary probe".to_owned(),
+            description: "Read a UTF-8 text file (size-capped, binary files refused)".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path (absolute or relative to the working directory)"}
+                },
+                "required": ["path"]
+            }),
             handler: Some(Arc::new(|args: &Value| {
                 let raw = args
                     .get("path")
@@ -127,7 +134,15 @@ pub fn fs_tool_entries() -> Vec<ToolEntry> {
         ToolEntry {
             name: "write_file".to_owned(),
             toolset: "fs".to_owned(),
-            description: "Atomically write UTF-8 content to a file via temp file + rename".to_owned(),
+            description: "Create or replace a UTF-8 text file atomically (temp file + rename)".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path; the parent directory must exist"},
+                    "content": {"type": "string", "description": "Full new file content"}
+                },
+                "required": ["path", "content"]
+            }),
             handler: Some(Arc::new(|args: &Value| {
                 let raw = args
                     .get("path")

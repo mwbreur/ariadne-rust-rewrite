@@ -5,6 +5,7 @@ model:
   base_url: "http://127.0.0.1:8088/v1"
   name: "ariadne"
   api_key: ""
+  vision: true
 
 agent:
   max_iterations: 64
@@ -18,6 +19,7 @@ desktop:
   # Linux default (Podman bind-mount):
   socket_path: "~/.local/share/ariadne-desktop/run/desktop.sock"
   # Windows / remote: forward the Linux AF_UNIX socket via SSH or a TCP proxy.
+  tcp_addr: ""
   timeout_ms: 10000
 
 memory:

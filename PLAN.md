@@ -90,17 +90,19 @@ Planned future crates (added when their milestone begins):
 - [x] Minimal runnable `ariadne` CLI (`--version`, `--help`, `status`, `desktop-ping`)
 
 ### Phase 1 — Core MVP (Target: 3–5 weeks)
-- [x] YAML config loader (`examples/config.yaml` compatible) + `--home` / `DD_HOME` resolution
-- [ ] OpenAI-compatible `/v1` streaming client (`reqwest` with `rustls`) + retry classification
-- [ ] Single `Agent::run` loop shared by TUI and headless mode
-- [ ] Core tools with Windows + Linux parity:
+- [x] YAML config loader (`examples/config.yaml` compatible) + `--home` / `DD_HOME` resolution + env overrides (`DD_*`, `DESKTOPD_*`) + `~` expansion
+- [x] OpenAI-compatible `/v1` streaming client (`reqwest` with `rustls`) + SSE accumulator + retry classification
+- [x] Single `Agent::run` loop shared by TUI and headless mode
+- [x] Core tools with Windows + Linux parity:
   - [x] `read_file`, `write_file` (bounded reads, binary probe, atomic temp+rename)
   - [ ] `patch_apply` (symlink-safe handling on both OSes)
-  - [x] `run_terminal` basic (secret env filtering, `sh`/`cmd`)
+  - [x] `run_terminal` (secret env filtering, `sh`/`cmd`, timeouts, output caps, destructive-command guard)
   - [ ] `run_terminal` job control (Linux process groups / Windows Job Objects)
   - [ ] `vision` (`[[IMAGE ...]]` marker extraction & MIME sniff)
-- [ ] `ratatui` + `crossterm` TUI (streaming output, markdown via `pulldown-cmark`, tool cards, interrupt)
+- [x] Interactive `ratatui` + `crossterm` TUI (streaming output, tool cards, reasoning toggle, scrolling, interrupt, slash commands)
+  - [ ] Markdown rendering via `pulldown-cmark`
 - [x] Live `UnixSocketClient` (Linux) + `TcpProxyClient` (Windows & remote hosts) in `ariadne-desktop`
+- [x] Executable `desktop_*` tool handlers (`ToolRegistry::execute`, JSON schemas, PNG binary channel → `[[IMAGE ...]]` marker)
 
 ### Phase 2 — Parity with C++ Ariadne (Target: 2.5–4 months)
 - [ ] `ariadne-context`: prefix-stable epochs, KV watermarks, MazeMaker pod integration

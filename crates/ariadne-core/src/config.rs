@@ -30,6 +30,7 @@ pub struct ModelConfig {
     pub base_url: String,
     pub name: String,
     pub api_key: String,
+    pub vision: bool,
 }
 
 impl Default for ModelConfig {
@@ -38,6 +39,7 @@ impl Default for ModelConfig {
             base_url: "http://127.0.0.1:8088/v1".to_owned(),
             name: "ariadne".to_owned(),
             api_key: String::new(),
+            vision: true,
         }
     }
 }
@@ -46,6 +48,7 @@ impl Default for ModelConfig {
 #[serde(default)]
 pub struct AgentConfig {
     pub max_iterations: usize,
+    pub system_prompt: String,
     pub retry: RetryConfig,
 }
 
@@ -53,6 +56,7 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             max_iterations: 64,
+            system_prompt: String::new(),
             retry: RetryConfig::default(),
         }
     }
@@ -144,6 +148,65 @@ impl Config {
             }),
         }
     }
+
+    /// Apply environment overrides (env takes precedence over `config.yaml`,
+    /// matching `ITERFORM/Ariadne@23b7bf6`).
+    pub fn apply_env_overrides(&mut self) {
+        if let Ok(v) = std::env::var("DD_BASE_URL")
+            && !v.is_empty()
+        {
+            self.model.base_url = v;
+        }
+        if let Ok(v) = std::env::var("DD_MODEL")
+            && !v.is_empty()
+        {
+            self.model.name = v;
+        }
+        if let Ok(v) = std::env::var("DD_API_KEY")
+            && !v.is_empty()
+        {
+            self.model.api_key = v;
+        }
+        if let Ok(v) = std::env::var("DD_WIRE_ATTEMPTS")
+            && let Ok(n) = v.parse::<usize>()
+        {
+            self.agent.retry.attempts = n.max(1);
+        }
+        if let Ok(v) = std::env::var("DD_WIRE_BUDGET_MS")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            self.agent.retry.budget_ms = n;
+        }
+        if let Ok(v) = std::env::var("DD_WIRE_CAP_MS")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            self.agent.retry.retry_after_cap_ms = n;
+        }
+        if let Ok(v) = std::env::var("DESKTOPD_SOCKET")
+            && !v.is_empty()
+        {
+            self.desktop.socket_path = v;
+        }
+        if let Ok(v) = std::env::var("DESKTOPD_TCP_ADDR")
+            && !v.is_empty()
+        {
+            self.desktop.tcp_addr = v;
+        }
+    }
+}
+
+/// Expand a leading `~/` (or `~\` on Windows) using `USERPROFILE` / `HOME`.
+pub fn expand_tilde(raw: &str) -> std::path::PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        #[cfg(windows)]
+        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+        #[cfg(not(windows))]
+        let home = std::env::var_os("HOME");
+        if let Some(h) = home {
+            return std::path::PathBuf::from(h).join(rest);
+        }
+    }
+    std::path::PathBuf::from(raw)
 }
 
 #[cfg(test)]
@@ -164,7 +227,9 @@ desktop:
         .unwrap();
         assert_eq!(cfg.model.base_url, "http://127.0.0.1:9000/v1");
         assert_eq!(cfg.model.name, "ariadne");
+        assert!(cfg.model.vision);
         assert_eq!(cfg.agent.max_iterations, 64);
+        assert!(cfg.agent.system_prompt.is_empty());
         assert!(cfg.desktop.enabled);
         assert_eq!(cfg.desktop.tcp_addr, "127.0.0.1:19443");
         assert!(cfg.learn.enabled && cfg.learn.shared);
@@ -175,6 +240,24 @@ desktop:
         let text = include_str!("../../../examples/config.yaml");
         let cfg = Config::from_yaml_str(text).unwrap();
         assert_eq!(cfg.model.base_url, "http://127.0.0.1:8088/v1");
+        assert!(cfg.model.vision);
         assert_eq!(cfg.desktop.timeout_ms, 10_000);
+        assert!(cfg.desktop.tcp_addr.is_empty());
+    }
+
+    #[test]
+    fn expand_tilde_leaves_non_tilde_paths_unchanged() {
+        assert_eq!(
+            expand_tilde("/run/ariadne/desktop.sock"),
+            std::path::PathBuf::from("/run/ariadne/desktop.sock")
+        );
+        assert_eq!(
+            expand_tilde("relative/config.yaml"),
+            std::path::PathBuf::from("relative/config.yaml")
+        );
+        let expanded = expand_tilde("~/.local/share/ariadne-desktop/run/desktop.sock");
+        assert!(expanded.ends_with(".local/share/ariadne-desktop/run/desktop.sock"));
+        let expanded_win = expand_tilde("~\\ariadne\\config.yaml");
+        assert!(expanded_win.ends_with("ariadne/config.yaml") || expanded_win.ends_with("ariadne\\config.yaml"));
     }
 }
