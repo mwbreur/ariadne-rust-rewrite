@@ -36,8 +36,8 @@ pub struct ModelConfig {
 impl Default for ModelConfig {
     fn default() -> Self {
         Self {
-            base_url: "http://127.0.0.1:8088/v1".to_owned(),
-            name: "ariadne".to_owned(),
+            base_url: "http://127.0.0.1:8080/v1".to_owned(),
+            name: "qwen4-35b-a3b-gsq-rco-iq2_s".to_owned(),
             api_key: String::new(),
             vision: true,
         }
@@ -101,10 +101,18 @@ impl Default for DesktopConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MemoryConfig {
     pub mazemaker_url: String,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            mazemaker_url: "http://127.0.0.1:8765".to_owned(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,12 +234,13 @@ desktop:
         )
         .unwrap();
         assert_eq!(cfg.model.base_url, "http://127.0.0.1:9000/v1");
-        assert_eq!(cfg.model.name, "ariadne");
+        assert_eq!(cfg.model.name, "qwen4-35b-a3b-gsq-rco-iq2_s");
         assert!(cfg.model.vision);
         assert_eq!(cfg.agent.max_iterations, 64);
         assert!(cfg.agent.system_prompt.is_empty());
         assert!(cfg.desktop.enabled);
         assert_eq!(cfg.desktop.tcp_addr, "127.0.0.1:19443");
+        assert_eq!(cfg.memory.mazemaker_url, "http://127.0.0.1:8765");
         assert!(cfg.learn.enabled && cfg.learn.shared);
     }
 
@@ -239,10 +248,12 @@ desktop:
     fn parses_starter_example_config() {
         let text = include_str!("../../../examples/config.yaml");
         let cfg = Config::from_yaml_str(text).unwrap();
-        assert_eq!(cfg.model.base_url, "http://127.0.0.1:8088/v1");
+        assert_eq!(cfg.model.base_url, "http://127.0.0.1:8080/v1");
+        assert_eq!(cfg.model.name, "qwen4-35b-a3b-gsq-rco-iq2_s");
         assert!(cfg.model.vision);
         assert_eq!(cfg.desktop.timeout_ms, 10_000);
         assert!(cfg.desktop.tcp_addr.is_empty());
+        assert_eq!(cfg.memory.mazemaker_url, "http://127.0.0.1:8765");
     }
 
     #[test]

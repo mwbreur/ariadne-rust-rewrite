@@ -20,7 +20,7 @@
 
 ## 2. Inference Server (`strata` / `limbo` / OpenAI `/v1`)
 
-- `ariadne` talks to any OpenAI-compatible `/v1/chat/completions` SSE endpoint (e.g. local `strata`, `ariadne-serve` on `127.0.0.1:8088`, llama.cpp, OpenRouter, etc.).
+- `ariadne` talks to any OpenAI-compatible `/v1/chat/completions` SSE endpoint. The default (`http://127.0.0.1:8080/v1`, model `qwen4-35b-a3b-gsq-rco-iq2_s`) targets `strata`/`limbo` on `192.168.1.15` over the local SSH tunnel (other examples: `ariadne-serve` on `127.0.0.1:8088`, llama.cpp, OpenRouter).
 - Respect prefix stability within a context epoch so server-side KV caches stay hot.
 - End streaming turns on the SSE `[DONE]` terminator, not EOF.
 - Only retry when **no output tokens have been emitted yet** (408/429/5xx or connection refused), honoring `Retry-After` up to the configured budget.
@@ -28,7 +28,7 @@
 
 ## 3. MazeMaker (Long-Term Memory)
 
-- Keep MazeMaker external; `ariadne` queries/records via its configured endpoint and degrades cleanly when unreachable.
+- Keep MazeMaker external; the default endpoint (`http://127.0.0.1:8765`) targets MazeMaker on `192.168.1.15` over the local SSH tunnel. `ariadne` queries/records via its configured endpoint and degrades cleanly when unreachable.
 - Do not block TUI startup on MazeMaker availability.
 
 ## 4. MCP Servers

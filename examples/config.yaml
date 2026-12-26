@@ -1,9 +1,10 @@
 # Starter configuration for ariadne-rust-rewrite (aligned with ITERFORM/Ariadne).
 # Target platforms: Windows and Linux (no macOS).
 
+# Defaults match the active SSH-forwarded ports for 192.168.1.15 (strata/limbo + MazeMaker).
 model:
-  base_url: "http://127.0.0.1:8088/v1"
-  name: "ariadne"
+  base_url: "http://127.0.0.1:8080/v1"
+  name: "qwen4-35b-a3b-gsq-rco-iq2_s"
   api_key: ""
   vision: true
 
@@ -23,7 +24,7 @@ desktop:
   timeout_ms: 10000
 
 memory:
-  mazemaker_url: ""
+  mazemaker_url: "http://127.0.0.1:8765"
 
 learn:
   enabled: true
