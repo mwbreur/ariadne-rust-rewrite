@@ -11,7 +11,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ariadne_agent::{AgentEvent, RunOutcome};
-use ariadne_core::{AriadneHome, Config};
+use ariadne_core::{
+    AriadneHome, Config, Message, Session, derive_title, list_sessions, load_session,
+    new_session_id, now_unix, save_session,
+};
 use ariadne_know::Catalogue;
 use ariadne_learn::{Ledger, RecordKind};
 use ariadne_tools::{MazeClient, write_file_atomic};
@@ -37,13 +40,14 @@ const SIDEBAR_AUTO_MIN_WIDTH: u16 = 115;
 
 enum UiCmd {
     Send(String),
+    Restore(Vec<Message>),
     Reset,
     Quit,
 }
 
 enum WorkerMsg {
     Event(AgentEvent),
-    Done(RunOutcome),
+    Done(RunOutcome, Vec<Message>),
 }
 
 enum Entry {
@@ -191,6 +195,8 @@ enum SlashCmd {
     Learn,
     Pin(String),
     Skills(Option<String>),
+    Sessions,
+    Resume(String),
     Copy,
     Save(String),
     ToggleReasoning,
@@ -216,6 +222,8 @@ fn parse_slash(raw: &str) -> Option<SlashCmd> {
         "/learn" => Some(SlashCmd::Learn),
         "/pin" => arg.map(|n| SlashCmd::Pin(n.to_owned())),
         "/skills" => Some(SlashCmd::Skills(arg.map(str::to_owned))),
+        "/sessions" => Some(SlashCmd::Sessions),
+        "/resume" => arg.map(|id| SlashCmd::Resume(id.to_owned())),
         "/copy" => Some(SlashCmd::Copy),
         "/save" => arg.map(|p| SlashCmd::Save(p.to_owned())),
         "/reasoning" => Some(SlashCmd::ToggleReasoning),
@@ -275,6 +283,9 @@ struct TuiState {
     maze_client: Option<Arc<MazeClient>>,
     catalogue: Arc<Catalogue>,
     ledger: Option<Ledger>,
+    session_id: String,
+    session_created: u64,
+    sessions_dir: std::path::PathBuf,
 }
 
 impl TuiState {
@@ -284,12 +295,41 @@ impl TuiState {
         info: RuntimeInfo,
         tool_list: Vec<String>,
         ledger: Option<Ledger>,
+        sessions_dir: std::path::PathBuf,
+        resumed: Option<&Session>,
     ) -> Self {
         let cwd = std::env::current_dir()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "unknown".to_owned());
+        let (session_id, session_created, mut entries) = match resumed {
+            Some(s) => {
+                let mut e = vec![
+                    Entry::Welcome,
+                    Entry::Notice(format!("resumed session {} ({} messages)", s.id, s.messages.len())),
+                ];
+                for m in &s.messages {
+                    match m.role.as_str() {
+                        "user" => {
+                            let body = if let Some(after) = m.content.find("</memory-context>") {
+                                m.content[after + "</memory-context>".len()..].trim()
+                            } else {
+                                m.content.as_str()
+                            };
+                            e.push(Entry::User(body.to_owned()));
+                        }
+                        "assistant" if !m.content.is_empty() => {
+                            e.push(Entry::Assistant(m.content.clone()));
+                        }
+                        _ => {}
+                    }
+                }
+                (s.id.clone(), s.created_unix, e)
+            }
+            None => (new_session_id(), now_unix(), vec![Entry::Welcome]),
+        };
+        let _ = &mut entries;
         Self {
-            entries: vec![Entry::Welcome],
+            entries,
             input: InputState::default(),
             theme: Skin::Neural.theme(),
             busy: false,
@@ -318,7 +358,22 @@ impl TuiState {
             maze_client: info.maze_client,
             catalogue: info.catalogue,
             ledger,
+            session_id,
+            session_created,
+            sessions_dir,
         }
+    }
+
+    fn persist_transcript(&self, messages: Vec<Message>) {
+        let session = Session {
+            id: self.session_id.clone(),
+            created_unix: self.session_created,
+            updated_unix: now_unix(),
+            model: self.model.clone(),
+            title: derive_title(&messages),
+            messages,
+        };
+        let _ = save_session(&self.sessions_dir, &session);
     }
 
     fn sidebar_visible(&self, width: u16) -> bool {
@@ -423,6 +478,11 @@ impl TuiState {
             AgentEvent::Retry { attempt, wait_ms, reason } => {
                 self.entries.push(Entry::Notice(format!(
                     "retry #{attempt} in {wait_ms}ms: {reason}"
+                )));
+            }
+            AgentEvent::MemoryRecalled { chars } => {
+                self.entries.push(Entry::Notice(format!(
+                    "recalled {chars} chars from MazeMaker"
                 )));
             }
             AgentEvent::WindowAdjusted { window } => {
@@ -975,7 +1035,7 @@ fn clip_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
-pub fn run_tui(home: &AriadneHome, cfg: &Config) -> i32 {
+pub fn run_tui(home: &AriadneHome, cfg: &Config, resume_session: Option<Session>) -> i32 {
     let (mut agent, info) = match build_agent(home, cfg) {
         Ok(v) => v,
         Err(e) => {
@@ -983,6 +1043,9 @@ pub fn run_tui(home: &AriadneHome, cfg: &Config) -> i32 {
             return 1;
         }
     };
+    if let Some(ref s) = resume_session {
+        agent.restore_transcript(s.messages.clone());
+    }
     let ledger = if cfg.learn.enabled {
         Ledger::open_shared(home.learn()).ok()
     } else {
@@ -1008,7 +1071,11 @@ pub fn run_tui(home: &AriadneHome, cfg: &Config) -> i32 {
                     let outcome = agent.run(&prompt, &mut |ev| {
                         let _ = ev_tx.send(WorkerMsg::Event(ev));
                     });
-                    let _ = ev_tx.send(WorkerMsg::Done(outcome));
+                    let snapshot = agent.transcript().to_vec();
+                    let _ = ev_tx.send(WorkerMsg::Done(outcome, snapshot));
+                }
+                UiCmd::Restore(messages) => {
+                    agent.restore_transcript(messages);
                 }
                 UiCmd::Reset => {
                     agent.reset();
@@ -1019,19 +1086,28 @@ pub fn run_tui(home: &AriadneHome, cfg: &Config) -> i32 {
     });
 
     let mut term = TerminalGuard::enter();
-    let mut state = TuiState::new(model, cfg.model.base_url.clone(), info, tool_list, ledger);
+    let mut state = TuiState::new(
+        model,
+        cfg.model.base_url.clone(),
+        info,
+        tool_list,
+        ledger,
+        home.sessions(),
+        resume_session.as_ref(),
+    );
     let mut should_quit = false;
 
     while !should_quit {
         while let Ok(msg) = ev_rx.try_recv() {
             match msg {
                 WorkerMsg::Event(ev) => state.apply_agent_event(ev),
-                WorkerMsg::Done(outcome) => {
+                WorkerMsg::Done(outcome, snapshot) => {
                     state.busy = false;
                     state.busy_since = None;
                     if outcome == RunOutcome::MaxIterations {
                         state.status_note = "max iterations".to_owned();
                     }
+                    state.persist_transcript(snapshot);
                 }
             }
         }
@@ -1140,9 +1216,60 @@ fn handle_key(
             if let Some(sc) = parse_slash(trimmed) {
                 match sc {
                     SlashCmd::Help => state.entries.push(Entry::Notice(
-                        "Commands: /help, /status, /tools, /skills [query], /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|ember|matrix|mono] (Ctrl+L), /maze <query>, /copy, /save <path>, /reasoning (Ctrl+R), /clear (/new), /quit"
+                        "Commands: /help, /status, /tools, /skills [q], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|ember|matrix|mono] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /clear (/new), /quit"
                             .to_owned(),
                     )),
+                    SlashCmd::Sessions => {
+                        let list = list_sessions(&state.sessions_dir);
+                        if list.is_empty() {
+                            state.entries.push(Entry::Notice("no saved sessions yet".to_owned()));
+                        } else {
+                            let lines: Vec<String> = list
+                                .iter()
+                                .take(10)
+                                .map(|s| format!("{} ({} msgs) — {}", s.id, s.message_count, s.title))
+                                .collect();
+                            state.entries.push(Entry::Notice(lines.join("\n")));
+                        }
+                    }
+                    SlashCmd::Resume(id) => {
+                        if state.busy {
+                            interrupt.store(true, Ordering::SeqCst);
+                        }
+                        match load_session(&state.sessions_dir, &id) {
+                            Ok(s) => {
+                                state.session_id = s.id.clone();
+                                state.session_created = s.created_unix;
+                                state.entries.clear();
+                                state.entries.push(Entry::Welcome);
+                                state.entries.push(Entry::Notice(format!(
+                                    "resumed session {} ({} messages)",
+                                    s.id,
+                                    s.messages.len()
+                                )));
+                                for m in &s.messages {
+                                    match m.role.as_str() {
+                                        "user" => {
+                                            let body = if let Some(after) = m.content.find("</memory-context>") {
+                                                m.content[after + "</memory-context>".len()..].trim()
+                                            } else {
+                                                m.content.as_str()
+                                            };
+                                            state.entries.push(Entry::User(body.to_owned()));
+                                        }
+                                        "assistant" if !m.content.is_empty() => {
+                                            state.entries.push(Entry::Assistant(m.content.clone()));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                state.auto_scroll = true;
+                                state.status_note = "resumed".to_owned();
+                                let _ = cmd_tx.send(UiCmd::Restore(s.messages));
+                            }
+                            Err(e) => state.entries.push(Entry::Error(e)),
+                        }
+                    }
                     SlashCmd::Skills(query) => {
                         match query.as_deref() {
                             None => {
@@ -1234,6 +1361,8 @@ fn handle_key(
                         }
                         state.entries.clear();
                         state.entries.push(Entry::Welcome);
+                        state.session_id = new_session_id();
+                        state.session_created = now_unix();
                         state.auto_scroll = true;
                         state.scroll = 0;
                         state.turns_completed = 0;
@@ -1375,6 +1504,9 @@ mod tests {
         assert_eq!(parse_slash("/pin"), None);
         assert_eq!(parse_slash("/skills"), Some(SlashCmd::Skills(None)));
         assert_eq!(parse_slash("/skills rust"), Some(SlashCmd::Skills(Some("rust".to_owned()))));
+        assert_eq!(parse_slash("/sessions"), Some(SlashCmd::Sessions));
+        assert_eq!(parse_slash("/resume s-1"), Some(SlashCmd::Resume("s-1".to_owned())));
+        assert_eq!(parse_slash("/resume"), None);
         assert_eq!(parse_slash("/copy"), Some(SlashCmd::Copy));
         assert_eq!(parse_slash("/save out.md"), Some(SlashCmd::Save("out.md".to_owned())));
         assert_eq!(parse_slash("/save"), None);
@@ -1400,7 +1532,15 @@ mod tests {
             maze_client: None,
             catalogue: Arc::new(Catalogue::empty()),
         };
-        let mut st = TuiState::new("m".to_owned(), "http://x/v1".to_owned(), info, vec![], None);
+        let mut st = TuiState::new(
+            "m".to_owned(),
+            "http://x/v1".to_owned(),
+            info,
+            vec![],
+            None,
+            std::env::temp_dir().join("ariadne-tui-unit-sessions"),
+            None,
+        );
         st.entries.push(Entry::User("hi".to_owned()));
         st.entries.push(Entry::Assistant("hello!".to_owned()));
         let md = st.export_markdown();

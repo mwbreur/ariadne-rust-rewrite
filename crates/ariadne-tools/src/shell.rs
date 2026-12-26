@@ -113,9 +113,33 @@ fn build_command(cmd: &str) -> Command {
 
 #[cfg(not(windows))]
 fn build_command(cmd: &str) -> Command {
+    use std::os::unix::process::CommandExt;
     let mut c = Command::new("sh");
     c.arg("-c").arg(cmd);
+    // Put the shell in its own process group so timeouts can kill the whole tree.
+    c.process_group(0);
     c
+}
+
+fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 type Captured = Arc<Mutex<(Vec<u8>, bool)>>;
@@ -185,6 +209,7 @@ pub fn run_shell(cmd: &str, timeout: Duration) -> Result<Value, String> {
             Ok(None) => {
                 if started.elapsed() >= timeout {
                     timed_out = true;
+                    kill_process_tree(child.id());
                     let _ = child.kill();
                     break child.wait().ok();
                 }

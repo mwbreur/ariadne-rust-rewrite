@@ -96,8 +96,9 @@ Planned future crates (added when their milestone begins):
 - [x] Core tools with Windows + Linux parity:
   - [x] `read_file`, `write_file`, `edit_file`, `list_dir`, `grep_files` (bounded, atomic temp+rename, unique-match edits)
   - [x] `apply_patch` (multi-file V4A patch format, all-or-nothing in-memory planning)
-  - [x] `run_terminal` (secret env filtering, `sh`/`cmd`, timeouts, output caps, destructive-command guard)
-  - [ ] `run_terminal` job control (Linux process groups / Windows Job Objects)
+  - [x] `run_terminal` (secret env filtering, `sh`/`cmd`, timeouts, output caps, destructive-command guard, process-tree cleanup via `process_group`/`kill` and `taskkill /T /F`)
+  - [x] Session persistence (`<home>/state/sessions/*.json`, `/sessions`, `/resume`, `--resume`, `ariadne sessions`)
+  - [x] Automatic turn-start MazeMaker recall hook (`memory.auto_recall`)
   - [x] `view_image` (`[[IMAGE ...]]` marker extraction, MIME sniff, 8 MiB cap, marker spoofing sanitization)
   - [x] `web_fetch` (SSRF-guarded with `IpAddr::to_canonical()`, no redirects, HTML-to-text)
   - [x] MazeMaker MCP client (`mazemaker_recall`, `mazemaker_remember`) with `/health` probe and CTL-safe `Mcp-Session-Id`

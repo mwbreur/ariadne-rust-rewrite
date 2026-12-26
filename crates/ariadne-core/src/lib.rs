@@ -3,6 +3,7 @@
 pub mod config;
 pub mod home;
 pub mod message;
+pub mod session;
 
 pub use config::{
     AgentConfig, Config, ConfigError, DesktopConfig, LearnConfig, MemoryConfig, ModelConfig,
@@ -11,4 +12,8 @@ pub use config::{
 pub use home::AriadneHome;
 pub use message::{
     ImageRef, Message, ToolCall, collapse_system_messages, drop_image_parts, extract_tool_images,
+};
+pub use session::{
+    Session, SessionSummary, derive_title, list_sessions, load_session, new_session_id, now_unix,
+    save_session, validate_session_id,
 };

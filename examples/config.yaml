@@ -25,6 +25,7 @@ desktop:
 
 memory:
   mazemaker_url: "http://127.0.0.1:8765"
+  auto_recall: true
 
 learn:
   enabled: true

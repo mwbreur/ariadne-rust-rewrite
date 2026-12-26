@@ -105,12 +105,14 @@ impl Default for DesktopConfig {
 #[serde(default)]
 pub struct MemoryConfig {
     pub mazemaker_url: String,
+    pub auto_recall: bool,
 }
 
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
             mazemaker_url: "http://127.0.0.1:8765".to_owned(),
+            auto_recall: true,
         }
     }
 }
@@ -241,6 +243,7 @@ desktop:
         assert!(cfg.desktop.enabled);
         assert_eq!(cfg.desktop.tcp_addr, "127.0.0.1:19443");
         assert_eq!(cfg.memory.mazemaker_url, "http://127.0.0.1:8765");
+        assert!(cfg.memory.auto_recall);
         assert!(cfg.learn.enabled && cfg.learn.shared);
     }
 

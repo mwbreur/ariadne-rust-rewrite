@@ -14,7 +14,7 @@ See [PLAN.md](PLAN.md) for the roadmap and [CHANGELOG.md](CHANGELOG.md) for hist
 
 | Crate | Purpose |
 |---|---|
-| `ariadne-core` | Wire message model (`Message`, `ToolCall`, `ImageRef`), invariant helpers, YAML config + env overrides, home paths |
+| `ariadne-core` | Wire message model (`Message`, `ToolCall`, `ImageRef`), invariant helpers, YAML config + env overrides, session storage, home paths |
 | `ariadne-desktop` | `desktopd` v1 binary framing, JSON envelopes, error codes, action verification states, Unix & TCP clients |
 | `ariadne-agent` | `TapeWindow` + refusal parser, SSE accumulator, `OpenAiClient`, and shared `Agent` loop |
 | `ariadne-know` | Local `SKILL.md` catalogue with BM25F search and strict path-contained `view()` |

@@ -96,6 +96,12 @@ impl TapeWindow {
         self.prompt_seen = 0;
     }
 
+    /// Replace the full transcript (used when resuming a saved session).
+    pub fn replace(&mut self, items: Vec<Message>) {
+        self.items = items;
+        self.prompt_seen = 0;
+    }
+
     pub fn payload(&self) -> &[Message] {
         &self.items
     }

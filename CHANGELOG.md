@@ -16,7 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `extract_tool_images()` for lifting `[[IMAGE <sha256> <mime> <base64>]]` markers out of tool text.
   - `drop_image_parts()` for non-vision endpoints with omission markers.
   - `AriadneHome` directory layout helper (`--home` / `DD_HOME`).
-  - YAML `Config` loader (`serde_yaml_ng`) aligned with `examples/config.yaml` (`load`, `load_or_default`, `from_yaml_str`), including `model.vision`, `agent.system_prompt`, `desktop.tcp_addr`, `Config::apply_env_overrides()`, and `expand_tilde()`.
+  - YAML `Config` loader (`serde_yaml_ng`) aligned with `examples/config.yaml` (`load`, `load_or_default`, `from_yaml_str`), including `model.vision`, `agent.system_prompt`, `desktop.tcp_addr`, `memory.auto_recall`, `Config::apply_env_overrides()`, and `expand_tilde()`.
+  - Atomic JSON session persistence (`session.rs`): `save_session`, `load_session`, `list_sessions`, `validate_session_id`, `derive_title`, and `AriadneHome::sessions()`.
 - `ariadne-desktop`:
   - `desktopd` protocol v1 constants (`PROTOCOL_VERSION = 1`, 1 MiB metadata cap, 8 MiB binary cap).
   - Bounded little-endian frame encoder and incremental `FrameReader` (validates lengths before allocation).
@@ -28,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `TapeWindow` (with `reset_to_head()`) and `parse_window_refusal()` ported from upstream `ITERFORM/Ariadne` (`tape_window.hpp`/`tape_window.cpp`), with collapse-note merging and `estimate()`.
   - `StreamAccumulator` (`sse.rs`) folding OpenAI SSE chunks into assistant messages, reasoning traces, and fragmented tool calls.
   - `OpenAiClient` (`llm.rs`) using `reqwest` (`rustls-tls`) with pre-first-token retry ladder, `Retry-After` support, non-streaming JSON fallback, and interrupt handling.
-  - `Agent` (`agent.rs`) loop shared by TUI and headless mode, with `extract_tool_images()`, `drop_image_parts()`, window-refusal collapse recovery, and panic/output bounds.
+  - `Agent` (`agent.rs`) loop shared by TUI and headless mode, with `extract_tool_images()`, `drop_image_parts()`, `restore_transcript()`, turn-start `recall_hook` (`MemoryRecalled`), window-refusal collapse recovery, and panic/output bounds.
 - `ariadne-know`:
   - Local `SKILL.md` catalogue with BOM-safe YAML frontmatter parser, BM25F ranking (`name`/`tags`/`description`/`body` weights), and strictly path-contained `view()`.
 - `ariadne-learn`:
@@ -36,11 +37,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ariadne-tools`:
   - `ToolEntry`, `ToolRegistry` (`openai_tools()`, panic-contained `execute()`), and JSON schemas for all tools.
   - Executable `desktop_*` tool handlers (`desktop_tools.rs`) forwarding to `desktopd` with null-stripping and PNG binary → `[[IMAGE ...]]` conversion.
-  - Cross-platform `fs_tools` (`read_file`, atomic `write_file`, exact-match `edit_file`, sorted `list_dir`, bounded recursive `grep_files`), `patch_apply` (all-or-nothing multi-file V4A patch tool `apply_patch`), `vision` (`view_image` with MIME sniffing and marker-spoof sanitization), `web` (SSRF-hardened `web_fetch` using `IpAddr::to_canonical()`, no redirects, HTML-to-text), `maze` (`MazeClient` HTTP/MCP client for `mazemaker_recall`/`mazemaker_remember` with `/health` probe and CTL-safe `Mcp-Session-Id`), and `shell` (`run_terminal` with expanded secret env filtering, timeouts, output caps, and destructive-command guard).
+  - Cross-platform `fs_tools` (`read_file`, atomic `write_file`, exact-match `edit_file`, sorted `list_dir`, bounded recursive `grep_files`), `patch_apply` (all-or-nothing multi-file V4A patch tool `apply_patch`), `vision` (`view_image` with MIME sniffing and marker-spoof sanitization), `web` (SSRF-hardened `web_fetch` using `IpAddr::to_canonical()`, no redirects, HTML-to-text), `maze` (`MazeClient` HTTP/MCP client for `mazemaker_recall`/`mazemaker_remember` with `/health` probe and CTL-safe `Mcp-Session-Id`), and `shell` (`run_terminal` with expanded secret env filtering, timeouts, process-tree cleanup, output caps, and destructive-command guard).
 - `ariadne-tui`:
   - Full `ariadne` executable: interactive `ratatui` TUI with syntax-highlighted Markdown (`markdown.rs`: Rust/C++/JS/TS/Python/Shell/YAML/TOML/JSON), 4 switchable skins (`neural`, `ember`, `matrix`, `mono`, cycle with `Ctrl+L`), live `Inspector` sidebar (Telemetry, `learn` stats, Pods, Recent Tools, Keys; toggle with `Ctrl+B` / `/sidebar`), welcome card with live pod status, animated spinner + elapsed timer, compact tool summary cards, input history (`↑`/`↓`), scrollback, UTF-8 safe input, reasoning toggle (`Ctrl+R`), interrupt (`Esc`/`Ctrl+C`), clipboard `/copy`, transcript export `/save <path>`, `/learn`, `/pin <note>`, `/help`, `/status`, `/tools`, `/skin`, `/maze`, `/reasoning`, `/clear`, and `/quit`.
   - Built-in OpenAI-compatible `--serve <ADDR>` HTTP server (`serve.rs`) with `/health`, `/v1/models`, `/v1/chat/completions` (supporting `stream: true` SSE), connection cap, and constant-time Bearer auth (`--serve-key`).
-  - Headless mode (`ask` / `-p` / piped stdin), CLI overrides (`--home`, `--base-url`, `--model`, `--api-key`, `--desktop`, `--no-vision`), `status`, `tools`, `learn`, `skills`, and `desktop-health`.
+  - Headless mode (`ask` / `-p` / piped stdin), CLI overrides (`--home`, `--base-url`, `--model`, `--api-key`, `--resume`, `--desktop`, `--no-vision`), `status`, `tools`, `learn`, `skills`, `sessions`, and `desktop-health`.
 - `.github/workflows/ci.yml`: Windows + Linux CI matrix (`cargo test --workspace` + release `ariadne` build).
 - `examples/config.yaml`: starter configuration template (updated with `model.vision` and `desktop.tcp_addr`).
 - Unit tests across all workspace crates.

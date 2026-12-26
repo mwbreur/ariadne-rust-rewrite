@@ -23,6 +23,7 @@ pub enum AgentEvent {
     ToolCall { id: String, name: String, arguments: String },
     ToolResult { id: String, name: String, ok: bool, output: String },
     Retry { attempt: usize, wait_ms: u64, reason: String },
+    MemoryRecalled { chars: usize },
     WindowAdjusted { window: i64 },
     Finished { iterations: usize },
     Interrupted,
@@ -50,12 +51,15 @@ impl Default for AgentOptions {
     }
 }
 
+pub type RecallHook = Box<dyn Fn(&str) -> Option<String> + Send>;
+
 pub struct Agent {
     llm: Box<dyn LlmClient>,
     tools: Arc<ToolRegistry>,
     tape: TapeWindow,
     opts: AgentOptions,
     interrupt: Arc<AtomicBool>,
+    recall_hook: Option<RecallHook>,
 }
 
 fn cap_text(s: &mut String, cap: usize) {
@@ -89,7 +93,36 @@ impl Agent {
     ) -> Self {
         let mut tape = TapeWindow::new();
         tape.push(Message::system(system_prompt));
-        Self { llm, tools, tape, opts, interrupt: Arc::new(AtomicBool::new(false)) }
+        Self {
+            llm,
+            tools,
+            tape,
+            opts,
+            interrupt: Arc::new(AtomicBool::new(false)),
+            recall_hook: None,
+        }
+    }
+
+    /// Attach an optional turn-start memory recall hook (e.g. MazeMaker).
+    pub fn set_recall_hook(&mut self, hook: RecallHook) {
+        self.recall_hook = Some(hook);
+    }
+
+    /// Replace the conversation transcript (used when resuming a saved session).
+    /// Keeps the current system prompt if `messages` does not begin with one.
+    pub fn restore_transcript(&mut self, messages: Vec<Message>) {
+        if messages.first().is_some_and(|m| m.role == "system") {
+            self.tape.replace(messages);
+        } else {
+            let mut next = Vec::with_capacity(messages.len() + 1);
+            if let Some(head) = self.tape.payload().first()
+                && head.role == "system"
+            {
+                next.push(head.clone());
+            }
+            next.extend(messages);
+            self.tape.replace(next);
+        }
     }
 
     /// Shared flag: set it from any thread (Esc, Ctrl+C) to stop the current run.
@@ -121,7 +154,16 @@ impl Agent {
     /// Run one user turn to completion. Every observable step goes to `sink`.
     pub fn run(&mut self, prompt: &str, sink: &mut dyn FnMut(AgentEvent)) -> RunOutcome {
         self.interrupt.store(false, Ordering::SeqCst);
-        self.tape.push(Message::user(prompt));
+        let user_content = if let Some(hook) = &self.recall_hook
+            && let Some(ctx) = hook(prompt)
+            && !ctx.trim().is_empty()
+        {
+            sink(AgentEvent::MemoryRecalled { chars: ctx.len() });
+            format!("<memory-context>\n{ctx}\n</memory-context>\n\n{prompt}")
+        } else {
+            prompt.to_owned()
+        };
+        self.tape.push(Message::user(user_content));
         let tools = self.tools.openai_tools();
         let max = self.opts.max_iterations.max(1);
 
@@ -394,5 +436,33 @@ mod tests {
         cap_text(&mut s, 5);
         assert!(s.starts_with("éé"));
         assert!(s.contains("output truncated: 20 bytes"));
+    }
+
+    #[test]
+    fn restore_transcript_preserves_system_head() {
+        let llm = FakeLlm::boxed(vec![]);
+        let mut agent = Agent::new(llm, echo_registry(), "sys-head", AgentOptions::default());
+        agent.restore_transcript(vec![Message::user("prev"), Message::assistant("ans")]);
+        assert_eq!(agent.transcript().len(), 3);
+        assert_eq!(agent.transcript()[0].content, "sys-head");
+        assert_eq!(agent.transcript()[1].content, "prev");
+    }
+
+    #[test]
+    fn recall_hook_prepends_memory_context_and_emits_event() {
+        let llm = FakeLlm::boxed(vec![Ok(Message::assistant("ok"))]);
+        let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
+        agent.set_recall_hook(Box::new(|_| Some("fact: port 8080".to_owned())));
+        let mut recalled = None;
+        let outcome = agent.run("which port?", &mut |ev| {
+            if let AgentEvent::MemoryRecalled { chars } = ev {
+                recalled = Some(chars);
+            }
+        });
+        assert_eq!(outcome, RunOutcome::Finished);
+        assert_eq!(recalled, Some("fact: port 8080".len()));
+        assert!(agent.transcript()[1].content.contains("<memory-context>"));
+        assert!(agent.transcript()[1].content.contains("fact: port 8080"));
+        assert!(agent.transcript()[1].content.ends_with("which port?"));
     }
 }

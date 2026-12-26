@@ -7,7 +7,7 @@ mod tui;
 use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 
-use ariadne_core::{AriadneHome, Config};
+use ariadne_core::{AriadneHome, Config, list_sessions, load_session};
 use ariadne_desktop::{MAX_BINARY_BYTES, MAX_METADATA_BYTES, PROTOCOL_VERSION, default_socket_path};
 use ariadne_know::Catalogue;
 use ariadne_learn::Ledger;
@@ -26,6 +26,7 @@ struct CliOverrides {
     model: Option<String>,
     api_key: Option<String>,
     serve_key: Option<String>,
+    resume: Option<String>,
     desktop: bool,
     no_vision: bool,
 }
@@ -41,6 +42,7 @@ enum Command {
     Tools,
     Learn,
     Skills(Vec<String>),
+    Sessions,
     DesktopHealth,
 }
 
@@ -59,6 +61,7 @@ fn print_help() {
          \ttools           List registered tool schemas (fs, shell, vision, web, skills, maze, desktop v{PROTOCOL_VERSION})\n\
          \tlearn           Show shared learning ledger stats (read-only)\n\
          \tskills [...]    list | search <query> | view <name> [file]\n\
+         \tsessions        List saved sessions (newest first)\n\
          \tdesktop-health  Ping the configured desktopd pod (Unix socket or tcp_addr)\n\
          \thelp            Show this help message\n\
          \n\
@@ -67,6 +70,7 @@ fn print_help() {
          \t--base-url URL    Override model.base_url\n\
          \t--model NAME      Override model.name\n\
          \t--api-key KEY     Override model.api_key\n\
+         \t--resume ID       Resume a saved session in the TUI\n\
          \t--serve ADDR      Run OpenAI-compatible HTTP API on ADDR (supports stream:true SSE)\n\
          \t--serve-key KEY   Optional Bearer token required by --serve\n\
          \t--desktop         Enable desktopd tools (requires READY health check)\n\
@@ -94,6 +98,7 @@ fn parse_args() -> (CliOverrides, Command) {
             "--base-url" => ov.base_url = Some(need_value("--base-url", &mut args)),
             "--model" => ov.model = Some(need_value("--model", &mut args)),
             "--api-key" => ov.api_key = Some(need_value("--api-key", &mut args)),
+            "--resume" => ov.resume = Some(need_value("--resume", &mut args)),
             "--serve-key" => ov.serve_key = Some(need_value("--serve-key", &mut args)),
             "--serve" if cmd.is_none() => {
                 cmd = Some(Command::Serve(need_value("--serve", &mut args)));
@@ -109,6 +114,7 @@ fn parse_args() -> (CliOverrides, Command) {
             "skills" if cmd.is_none() => {
                 return (ov, Command::Skills(args.collect()));
             }
+            "sessions" if cmd.is_none() => cmd = Some(Command::Sessions),
             "desktop-health" if cmd.is_none() => cmd = Some(Command::DesktopHealth),
             "ask" | "-p" if cmd.is_none() => {
                 let rest: Vec<String> = args.collect();
@@ -293,6 +299,19 @@ fn print_skills(home: &AriadneHome, subargs: &[String]) -> i32 {
     }
 }
 
+fn print_sessions(home: &AriadneHome) -> i32 {
+    let dir = home.sessions();
+    let list = list_sessions(&dir);
+    if list.is_empty() {
+        println!("no saved sessions in {}", dir.display());
+        return 0;
+    }
+    for s in list {
+        println!("{:<24} {:>3} msgs  [{}] {}", s.id, s.message_count, s.model, s.title);
+    }
+    0
+}
+
 fn print_tools() {
     let mut reg = ToolRegistry::new();
     for entry in fs_tool_entries() {
@@ -371,6 +390,7 @@ fn main() {
         }
         Command::Learn => print_learn(&home),
         Command::Skills(ref subargs) => print_skills(&home, subargs),
+        Command::Sessions => print_sessions(&home),
         Command::DesktopHealth => {
             let cfg = load_config(&home, &ov);
             desktop_health(&cfg)
@@ -386,11 +406,18 @@ fn main() {
         }
         Command::Tui => {
             let cfg = load_config(&home, &ov);
-            tui::run_tui(&home, &cfg)
+            let resumed = ov.resume.as_deref().map(|id| match load_session(&home.sessions(), id) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("ariadne: {e}");
+                    std::process::exit(1);
+                }
+            });
+            tui::run_tui(&home, &cfg, resumed)
         }
         Command::Default => {
             let cfg = load_config(&home, &ov);
-            if !io::stdin().is_terminal() {
+            if !io::stdin().is_terminal() && ov.resume.is_none() {
                 let mut prompt = String::new();
                 if let Err(e) = io::stdin().read_to_string(&mut prompt) {
                     eprintln!("ariadne: failed reading stdin: {e}");
@@ -402,7 +429,14 @@ fn main() {
                     headless::run_headless(&home, &cfg, prompt.trim())
                 }
             } else {
-                tui::run_tui(&home, &cfg)
+                let resumed = ov.resume.as_deref().map(|id| match load_session(&home.sessions(), id) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("ariadne: {e}");
+                        std::process::exit(1);
+                    }
+                });
+                tui::run_tui(&home, &cfg, resumed)
             }
         }
     };

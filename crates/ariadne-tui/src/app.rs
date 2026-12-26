@@ -184,5 +184,21 @@ pub fn build_agent(home: &AriadneHome, cfg: &Config) -> Result<(Agent, RuntimeIn
         max_iterations: cfg.agent.max_iterations,
         vision: cfg.model.vision,
     };
-    Ok((Agent::new(Box::new(llm), registry, sys, opts), info))
+    let mut agent = Agent::new(Box::new(llm), registry, sys, opts);
+    if cfg.memory.auto_recall
+        && let Some(ref client) = info.maze_client
+    {
+        let c = Arc::clone(client);
+        agent.set_recall_hook(Box::new(move |prompt: &str| {
+            let trimmed = prompt.trim();
+            if trimmed.chars().count() < 12 {
+                return None;
+            }
+            match c.call_tool("mazemaker_recall", json!({ "query": trimmed, "limit": 3 })) {
+                Ok(text) if !text.trim().is_empty() && !text.contains("\"count\":0") => Some(text),
+                _ => None,
+            }
+        }));
+    }
+    Ok((agent, info))
 }
