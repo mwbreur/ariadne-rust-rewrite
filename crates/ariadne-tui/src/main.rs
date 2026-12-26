@@ -41,7 +41,7 @@ enum Command {
     Serve(String),
     Status,
     Tools,
-    Learn,
+    Learn(Vec<String>),
     Skills(Vec<String>),
     Cron(Vec<String>),
     Sessions,
@@ -61,9 +61,9 @@ fn print_help() {
          \t-p <PROMPT>     Alias for `ask`\n\
          \tstatus          Show resolved runtime home, config, and pod defaults\n\
          \ttools           List registered tool schemas (fs, shell, vision, web, skills, cron, maze, desktop v{PROTOCOL_VERSION})\n\
-         \tlearn           Show shared learning ledger stats (read-only)\n\
+         \tlearn [...]     status | compact\n\
          \tskills [...]    list | search <query> | view <name> [file]\n\
-         \tcron [...]      list | add <name> <schedule> <prompt> | pause <id> | resume <id> | remove <id>\n\
+         \tcron [...]      list | add <name> <schedule> <prompt> | pause <id> | resume <id> | remove <id> | run\n\
          \tsessions        List saved sessions (newest first)\n\
          \tdesktop-health  Ping the configured desktopd pod (Unix socket or tcp_addr)\n\
          \thelp            Show this help message\n\
@@ -113,7 +113,9 @@ fn parse_args() -> (CliOverrides, Command) {
             "tui" if cmd.is_none() => cmd = Some(Command::Tui),
             "status" if cmd.is_none() => cmd = Some(Command::Status),
             "tools" if cmd.is_none() => cmd = Some(Command::Tools),
-            "learn" if cmd.is_none() => cmd = Some(Command::Learn),
+            "learn" if cmd.is_none() => {
+                return (ov, Command::Learn(args.collect()));
+            }
             "skills" if cmd.is_none() => {
                 return (ov, Command::Skills(args.collect()));
             }
@@ -223,31 +225,48 @@ fn print_status(home: &AriadneHome, cfg: &Config) {
     );
 }
 
-fn print_learn(home: &AriadneHome) -> i32 {
+fn print_learn(home: &AriadneHome, subargs: &[String]) -> i32 {
     let dir = home.learn();
-    match Ledger::load_readonly(&dir) {
-        Ok(st) => {
-            let pct = st
-                .tool_success_pct()
-                .map(|p| format!("{p}%"))
-                .unwrap_or_else(|| "n/a".to_owned());
-            println!("learn dir:   {}", dir.display());
-            println!("records:     {} (torn {} B)", st.records, st.torn_bytes);
-            println!("turns:       {}/{} ok", st.turns_ok, st.turns);
-            println!("tool calls:  {}/{} ok ({pct})", st.tool_ok, st.tool_calls);
-            println!("pins:        {}", st.pins);
-            if !st.by_tool.is_empty() {
-                println!("by tool:");
-                for (name, ts) in &st.by_tool {
-                    let avg = if ts.calls > 0 { ts.total_ms / ts.calls } else { 0 };
-                    println!("  {:<22} {}/{} ok (avg {avg}ms)", name, ts.ok, ts.calls);
-                }
+    let action = subargs.first().map(String::as_str).unwrap_or("status");
+    match action {
+        "compact" => match Ledger::open_shared(&dir).and_then(|l| l.compact_snapshot()) {
+            Ok(seq) => {
+                println!("compacted snapshot at seq={seq} in {}", dir.display());
+                0
             }
-            0
-        }
-        Err(e) => {
-            eprintln!("ariadne learn: {e}");
-            1
+            Err(e) => {
+                eprintln!("ariadne learn compact: {e}");
+                1
+            }
+        },
+        "status" => match Ledger::load_readonly(&dir) {
+            Ok(st) => {
+                let pct = st
+                    .tool_success_pct()
+                    .map(|p| format!("{p}%"))
+                    .unwrap_or_else(|| "n/a".to_owned());
+                println!("learn dir:   {}", dir.display());
+                println!("records:     {} (torn {} B)", st.records, st.torn_bytes);
+                println!("turns:       {}/{} ok", st.turns_ok, st.turns);
+                println!("tool calls:  {}/{} ok ({pct})", st.tool_ok, st.tool_calls);
+                println!("pins:        {}", st.pins);
+                if !st.by_tool.is_empty() {
+                    println!("by tool:");
+                    for (name, ts) in &st.by_tool {
+                        let avg = if ts.calls > 0 { ts.total_ms / ts.calls } else { 0 };
+                        println!("  {:<22} {}/{} ok (avg {avg}ms)", name, ts.ok, ts.calls);
+                    }
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("ariadne learn: {e}");
+                1
+            }
+        },
+        other => {
+            eprintln!("ariadne learn: unknown subcommand '{other}' (use: status | compact)");
+            2
         }
     }
 }
@@ -307,7 +326,7 @@ fn print_skills(home: &AriadneHome, subargs: &[String]) -> i32 {
     }
 }
 
-fn print_cron(home: &AriadneHome, subargs: &[String]) -> i32 {
+fn print_cron(home: &AriadneHome, cfg: &Config, subargs: &[String]) -> i32 {
     let store = JobStore::new(home.cron());
     let action = subargs.first().map(String::as_str).unwrap_or("list");
     match action {
@@ -410,8 +429,18 @@ fn print_cron(home: &AriadneHome, subargs: &[String]) -> i32 {
                 }
             }
         }
+        "run" => match app::run_due_cron_jobs(home, cfg) {
+            Ok(n) => {
+                println!("executed {n} due cron job(s)");
+                0
+            }
+            Err(e) => {
+                eprintln!("ariadne cron run: {e}");
+                1
+            }
+        },
         other => {
-            eprintln!("ariadne cron: unknown subcommand '{other}' (use: list | add | pause | resume | remove)");
+            eprintln!("ariadne cron: unknown subcommand '{other}' (use: list | add | pause | resume | remove | run)");
             2
         }
     }
@@ -512,9 +541,12 @@ fn main() {
             print_tools();
             0
         }
-        Command::Learn => print_learn(&home),
+        Command::Learn(ref subargs) => print_learn(&home, subargs),
         Command::Skills(ref subargs) => print_skills(&home, subargs),
-        Command::Cron(ref subargs) => print_cron(&home, subargs),
+        Command::Cron(ref subargs) => {
+            let cfg = load_config(&home, &ov);
+            print_cron(&home, &cfg, subargs)
+        }
         Command::Sessions => print_sessions(&home),
         Command::DesktopHealth => {
             let cfg = load_config(&home, &ov);

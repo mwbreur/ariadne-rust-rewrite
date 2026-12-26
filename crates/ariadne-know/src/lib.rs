@@ -286,6 +286,17 @@ impl Catalogue {
 
     /// Rank skills using BM25F over `name`, `tags`, `description`, and `body`.
     pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
+        self.search_with_priors(query, limit, &BTreeMap::new())
+    }
+
+    /// Rank skills using BM25F boosted by optional per-skill learned priors
+    /// (clamped to `[-0.5, 2.0]` so a prior scales scores by `0.5x..3.0x`).
+    pub fn search_with_priors(
+        &self,
+        query: &str,
+        limit: usize,
+        priors: &BTreeMap<String, f64>,
+    ) -> Vec<SearchHit> {
         let q_terms: BTreeSet<String> = tokenize(query).into_iter().collect();
         if q_terms.is_empty() || self.cards.is_empty() || limit == 0 {
             return Vec::new();
@@ -306,6 +317,9 @@ impl Catalogue {
             }
             if score > 0.0 {
                 let c = &self.cards[i];
+                if let Some(&prior) = priors.get(&c.name) {
+                    score *= 1.0 + prior.clamp(-0.5, 2.0);
+                }
                 hits.push(SearchHit {
                     name: c.name.clone(),
                     description: c.description.clone(),
@@ -405,6 +419,34 @@ mod tests {
         let hits = cat.search("docker", 5);
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].name, "docker-deploy");
+        assert!(hits[0].score > hits[1].score);
+    }
+
+    #[test]
+    fn priors_boost_bm25f_ranking() {
+        let cards = vec![
+            SkillCard {
+                name: "alpha".to_owned(),
+                description: "rust helper".to_owned(),
+                tags: vec![],
+                dir: PathBuf::from("."),
+                skill_md: PathBuf::from("SKILL.md"),
+                body: "rust tips".to_owned(),
+            },
+            SkillCard {
+                name: "beta".to_owned(),
+                description: "rust helper".to_owned(),
+                tags: vec![],
+                dir: PathBuf::from("."),
+                skill_md: PathBuf::from("SKILL.md"),
+                body: "rust tips".to_owned(),
+            },
+        ];
+        let cat = Catalogue::from_cards(cards);
+        let mut priors = BTreeMap::new();
+        priors.insert("beta".to_owned(), 1.0);
+        let hits = cat.search_with_priors("rust", 5, &priors);
+        assert_eq!(hits[0].name, "beta");
         assert!(hits[0].score > hits[1].score);
     }
 

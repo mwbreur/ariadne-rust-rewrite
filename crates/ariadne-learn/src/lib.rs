@@ -18,10 +18,55 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 const SEGMENT_FILE: &str = "seg-00000001.jnl";
+const SNAPSHOT_FILE: &str = "snapshot.json";
 const LOCK_FILE: &str = "LOCK";
 const PENDING_MERGE_FILE: &str = "PENDING_MERGE";
 const MAX_FRAME_BYTES: usize = 1 << 20; // 1 MiB
 const HEADER_BYTES: usize = 8; // len: u32 LE + crc32c: u32 LE
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Snapshot {
+    last_seq: u64,
+    stats: Stats,
+}
+
+fn load_snapshot(dir: &Path) -> Option<Snapshot> {
+    let path = dir.join(SNAPSHOT_FILE);
+    let text = fs::read_to_string(&path).ok()?;
+    serde_json::from_str::<Snapshot>(&text).ok()
+}
+
+fn write_snapshot_atomic(dir: &Path, snap: &Snapshot) -> Result<(), LearnError> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{SNAPSHOT_FILE}.tmp-{}-{seq}", std::process::id()));
+    let target = dir.join(SNAPSHOT_FILE);
+    let data = serde_json::to_vec_pretty(snap)?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(&data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(source) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(LearnError::Io {
+            path: tmp.display().to_string(),
+            source,
+        });
+    }
+    if let Err(source) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(LearnError::Io {
+            path: target.display().to_string(),
+            source,
+        });
+    }
+    Ok(())
+}
 
 #[derive(Debug, Error)]
 pub enum LearnError {
@@ -256,20 +301,15 @@ impl Ledger {
             source,
         })?;
         let _lk = FileLock::acquire(&dir.join(LOCK_FILE))?;
-        let replay = replay_dir(&dir, 0)?;
-        let mut stats = Stats {
-            torn_bytes: replay.torn_bytes,
-            ..Default::default()
-        };
-        for r in &replay.records {
-            stats.apply(r);
+        let mut st = InnerState::default();
+        if let Some(snap) = load_snapshot(&dir) {
+            st.last_seq = snap.last_seq;
+            st.stats = snap.stats;
         }
+        Self::catch_up_inner(&dir, &mut st)?;
         Ok(Self {
             dir,
-            state: Arc::new(RwLock::new(InnerState {
-                last_seq: replay.last_seq,
-                stats,
-            })),
+            state: Arc::new(RwLock::new(st)),
         })
     }
 
@@ -323,6 +363,13 @@ impl Ledger {
     }
 
     fn catch_up_inner(dir: &Path, st: &mut InnerState) -> Result<u64, LearnError> {
+        // Adopt a newer peer snapshot first (always updates published Stats even with 0 peer records).
+        if let Some(snap) = load_snapshot(dir)
+            && snap.last_seq > st.last_seq
+        {
+            st.last_seq = snap.last_seq;
+            st.stats = snap.stats;
+        }
         let replay = replay_dir(dir, st.last_seq)?;
         let added = replay.records.len() as u64;
         for r in &replay.records {
@@ -331,6 +378,19 @@ impl Ledger {
         st.last_seq = st.last_seq.max(replay.last_seq);
         st.stats.torn_bytes = replay.torn_bytes;
         Ok(added)
+    }
+
+    /// Atomically persist the current folded state to `snapshot.json` under `LOCK`.
+    pub fn compact_snapshot(&self) -> Result<u64, LearnError> {
+        let _lk = FileLock::acquire(&self.dir.join(LOCK_FILE))?;
+        let mut st = self.state.write().unwrap_or_else(|p| p.into_inner());
+        Self::catch_up_inner(&self.dir, &mut st)?;
+        let snap = Snapshot {
+            last_seq: st.last_seq,
+            stats: st.stats.clone(),
+        };
+        write_snapshot_atomic(&self.dir, &snap)?;
+        Ok(st.last_seq)
     }
 
     /// Return a snapshot of the currently published `Stats`.
@@ -344,15 +404,13 @@ impl Ledger {
 
     /// Read-only load of all valid records in `dir` without creating files or taking a write lock.
     pub fn load_readonly(dir: &Path) -> Result<Stats, LearnError> {
-        let replay = replay_dir(dir, 0)?;
-        let mut stats = Stats {
-            torn_bytes: replay.torn_bytes,
-            ..Default::default()
-        };
-        for r in &replay.records {
-            stats.apply(r);
+        let mut st = InnerState::default();
+        if let Some(snap) = load_snapshot(dir) {
+            st.last_seq = snap.last_seq;
+            st.stats = snap.stats;
         }
-        Ok(stats)
+        Self::catch_up_inner(dir, &mut st)?;
+        Ok(st.stats)
     }
 
     /// Replay all records from `self.dir` into `main_dir`.
@@ -518,5 +576,34 @@ mod tests {
 
         let _ = fs::remove_dir_all(&local_dir);
         let _ = fs::remove_dir_all(&main_dir);
+    }
+
+    #[test]
+    fn snapshot_compaction_and_peer_catch_up() {
+        let dir = temp_ledger_dir("snap");
+        let a = Ledger::open_shared(&dir).unwrap();
+        let b = Ledger::open_shared(&dir).unwrap();
+
+        a.record(RecordKind::ToolOutcome {
+            name: "read_file".to_owned(),
+            ok: true,
+            duration_ms: 10,
+        })
+        .unwrap();
+        a.record(RecordKind::Pin {
+            note: "snap me".to_owned(),
+        })
+        .unwrap();
+
+        let seq = a.compact_snapshot().unwrap();
+        assert_eq!(seq, 2);
+        assert!(dir.join(SNAPSHOT_FILE).exists());
+
+        // Instance B catches up directly via the newer snapshot even with 0 new records after it.
+        b.catch_up().unwrap();
+        assert_eq!(b.stats(), a.stats());
+        assert_eq!(Ledger::load_readonly(&dir).unwrap(), a.stats());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

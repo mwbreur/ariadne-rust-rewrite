@@ -31,11 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `OpenAiClient` (`llm.rs`) using `reqwest` (`rustls-tls`) with pre-first-token retry ladder, `Retry-After` support, non-streaming JSON fallback, and interrupt handling.
   - `Agent` (`agent.rs`) loop shared by TUI and headless mode, with `extract_tool_images()`, `drop_image_parts()`, `restore_transcript()`, turn-start `recall_hook` (`MemoryRecalled`), window-refusal collapse recovery, and panic/output bounds.
 - `ariadne-cron`:
-  - Cross-platform `fs2`-locked atomic job store (`jobs.json`, `LOCK`, `outputs/<id>/`), strict `job_id` validation, schedule parser (`hourly`, `every:<secs>`, `daily:HH:MM`, `once:<unix>`), `cron_*` tools, and `ariadne cron` CLI.
+  - Cross-platform `fs2`-locked atomic job store (`jobs.json`, `LOCK`, `outputs/<id>/`), strict `job_id` validation, schedule parser (`hourly`, `every:<secs>`, `daily:HH:MM`, `once:<unix>`), `cron_*` tools, live execution (`ariadne cron run` + 30s background ticker in `--serve`), and `ariadne cron` CLI.
 - `ariadne-know`:
-  - Local `SKILL.md` catalogue with BOM-safe YAML frontmatter parser, BM25F ranking (`name`/`tags`/`description`/`body` weights), and strictly path-contained `view()`.
+  - Local `SKILL.md` catalogue with BOM-safe YAML frontmatter parser, BM25F ranking (`name`/`tags`/`description`/`body` weights), prior-boosted `search_with_priors()`, and strictly path-contained `view()`.
 - `ariadne-learn`:
-  - Cross-platform multi-instance safe shared `Ledger` (`fs2` exclusive file lock on `LOCK`, CRC32C-framed append-only journal `seg-00000001.jnl`, torn-tail recovery, explicit error propagation in `merge_into_main()` before removing `PENDING_MERGE`, always-fresh stats after `catch_up()`).
+  - Cross-platform multi-instance safe shared `Ledger` (`fs2` exclusive file lock on `LOCK`, CRC32C-framed append-only journal `seg-00000001.jnl`, atomic `snapshot.json` compaction via `compact_snapshot()` / `ariadne learn compact`, torn-tail recovery, explicit error propagation in `merge_into_main()` before removing `PENDING_MERGE`, always-fresh stats after `catch_up()`).
 - `ariadne-tools`:
   - `ToolEntry`, `ToolRegistry` (`openai_tools()`, panic-contained `execute()`), and JSON schemas for all tools.
   - Executable `desktop_*` tool handlers (`desktop_tools.rs`) forwarding to `desktopd` with null-stripping and PNG binary → `[[IMAGE ...]]` conversion.

@@ -350,6 +350,22 @@ pub fn run_serve(home: &AriadneHome, cfg: &Config, bind_addr: &str, api_key: &st
     let key = Arc::new(api_key.to_owned());
     let live = Arc::new(AtomicUsize::new(0));
 
+    // Background cron ticker (checks due jobs every 30s).
+    let cron_home = Arc::clone(&home);
+    let cron_cfg = Arc::clone(&cfg);
+    let _cron_thread = thread::Builder::new().spawn(move || loop {
+        thread::sleep(Duration::from_secs(30));
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::app::run_due_cron_jobs(&cron_home, &cron_cfg)
+        }));
+        match res {
+            Ok(Ok(n)) if n > 0 => eprintln!("ariadne --serve: executed {n} due cron job(s)"),
+            Ok(Err(e)) => eprintln!("ariadne --serve: cron error: {e}"),
+            Err(_) => eprintln!("ariadne --serve: cron ticker caught panic"),
+            _ => {}
+        }
+    });
+
     for incoming in listener.incoming() {
         let Ok(stream) = incoming else {
             continue;

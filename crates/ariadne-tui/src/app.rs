@@ -421,3 +421,63 @@ pub fn build_agent(home: &AriadneHome, cfg: &Config) -> Result<(Agent, RuntimeIn
     }
     Ok((agent, info))
 }
+
+/// Execute all currently due cron jobs, persisting outputs and recording outcomes.
+pub fn run_due_cron_jobs(home: &AriadneHome, cfg: &Config) -> Result<usize, String> {
+    let store = JobStore::new(home.cron());
+    let now = ariadne_cron::now_unix();
+    let due = store.due_jobs(now).map_err(|e| e.to_string())?;
+    if due.is_empty() {
+        return Ok(0);
+    }
+    let ledger = if cfg.learn.enabled {
+        ariadne_learn::Ledger::open_shared(home.learn()).ok()
+    } else {
+        None
+    };
+
+    let mut ran = 0usize;
+    for job in due {
+        let started = std::time::Instant::now();
+        let mut output = String::new();
+        let mut err_msg: Option<String> = None;
+        let mut iterations = 0u32;
+
+        let ok = match build_agent(home, cfg) {
+            Ok((mut agent, _)) => {
+                let outcome = agent.run(&job.prompt, &mut |ev| match ev {
+                    AgentEvent::TurnStarted { iteration } => iterations = iteration as u32,
+                    AgentEvent::Content(chunk) => output.push_str(&chunk),
+                    AgentEvent::Error(e) => err_msg = Some(e),
+                    _ => {}
+                });
+                outcome == RunOutcome::Finished
+            }
+            Err(e) => {
+                err_msg = Some(e);
+                false
+            }
+        };
+
+        let saved_body = if let Some(ref e) = err_msg {
+            if output.is_empty() {
+                format!("ERROR: {e}\n")
+            } else {
+                format!("{output}\n\nERROR: {e}\n")
+            }
+        } else {
+            output
+        };
+        let _ = store.save_job_output(&job.id, &saved_body);
+        let _ = store.mark_run(&job.id, ok, err_msg, ariadne_cron::now_unix());
+        if let Some(ref l) = ledger {
+            let _ = l.record(ariadne_learn::RecordKind::TurnEnd {
+                iterations,
+                ok,
+                duration_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+        ran += 1;
+    }
+    Ok(ran)
+}
