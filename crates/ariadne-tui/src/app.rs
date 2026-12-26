@@ -1,24 +1,26 @@
-//! Shared runtime wiring for both interactive TUI and headless mode.
+//! Shared runtime wiring for interactive TUI, headless mode, and `--serve`.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use ariadne_agent::{Agent, AgentOptions, OpenAiClient, default_system_prompt};
-use ariadne_core::Config;
+use ariadne_core::{AriadneHome, Config};
 use ariadne_desktop::{DesktopClient, TcpProxyClient};
+use ariadne_know::Catalogue;
 use ariadne_tools::{
-    MazeClient, ToolRegistry, desktop_tool_entries_with_client, fs_tool_entries,
+    MazeClient, ToolEntry, ToolRegistry, desktop_tool_entries_with_client, fs_tool_entries,
     maze_tool_entries, patch_tool_entries, shell_tool_entries, vision_tool_entries,
     web_tool_entries,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
-/// Live status of optional external pods detected at startup.
+/// Live status of optional external pods and local knowledge detected at startup.
 #[derive(Clone)]
 pub struct RuntimeInfo {
     pub desktop_ready: bool,
     pub maze_ready: bool,
     pub maze_client: Option<Arc<MazeClient>>,
+    pub catalogue: Arc<Catalogue>,
 }
 
 /// Construct a `DesktopClient` from config, returning `None` if no transport is configured
@@ -47,9 +49,63 @@ pub fn make_desktop_client(cfg: &Config) -> Option<Arc<dyn DesktopClient>> {
     }
 }
 
+fn skills_tool_entries(cat: Arc<Catalogue>) -> Vec<ToolEntry> {
+    let s_cat = Arc::clone(&cat);
+    let v_cat = cat;
+    vec![
+        ToolEntry {
+            name: "skills_search".to_owned(),
+            toolset: "skills".to_owned(),
+            description: "Search the local skills catalogue with BM25F ranking".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Max results (default 5)"}
+                },
+                "required": ["query"]
+            }),
+            handler: Some(Arc::new(move |args: &Value| {
+                let query = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing string 'query'".to_owned())?;
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(5)
+                    .clamp(1, 20) as usize;
+                let hits = s_cat.search(query, limit);
+                Ok(json!({ "query": query, "count": hits.len(), "hits": hits }).to_string())
+            })),
+        },
+        ToolEntry {
+            name: "skills_view".to_owned(),
+            toolset: "skills".to_owned(),
+            description: "Read a skill's SKILL.md (or a relative file inside its directory)".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Skill name"},
+                    "file": {"type": "string", "description": "Optional relative file inside the skill directory"}
+                },
+                "required": ["name"]
+            }),
+            handler: Some(Arc::new(move |args: &Value| {
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing string 'name'".to_owned())?;
+                let file = args.get("file").and_then(Value::as_str);
+                v_cat.view(name, file)
+            })),
+        },
+    ]
+}
+
 /// Build the shared `ToolRegistry`. Optional pod toolsets (`desktop_*`, `mazemaker_*`)
 /// are registered only when enabled/configured AND their health probe succeeds.
-pub fn build_registry(cfg: &Config) -> (Arc<ToolRegistry>, RuntimeInfo) {
+pub fn build_registry(home: &AriadneHome, cfg: &Config) -> (Arc<ToolRegistry>, RuntimeInfo) {
     let mut reg = ToolRegistry::new();
     for entry in fs_tool_entries() {
         reg.register(entry);
@@ -64,6 +120,11 @@ pub fn build_registry(cfg: &Config) -> (Arc<ToolRegistry>, RuntimeInfo) {
         reg.register(entry);
     }
     for entry in web_tool_entries() {
+        reg.register(entry);
+    }
+
+    let catalogue = Arc::new(Catalogue::load_dir(&home.skills()));
+    for entry in skills_tool_entries(Arc::clone(&catalogue)) {
         reg.register(entry);
     }
 
@@ -99,13 +160,14 @@ pub fn build_registry(cfg: &Config) -> (Arc<ToolRegistry>, RuntimeInfo) {
         desktop_ready,
         maze_ready,
         maze_client,
+        catalogue,
     };
     (Arc::new(reg), info)
 }
 
-/// Construct a ready-to-run `Agent` from `Config`.
-pub fn build_agent(cfg: &Config) -> Result<(Agent, RuntimeInfo), String> {
-    let (registry, info) = build_registry(cfg);
+/// Construct a ready-to-run `Agent` from `AriadneHome` and `Config`.
+pub fn build_agent(home: &AriadneHome, cfg: &Config) -> Result<(Agent, RuntimeInfo), String> {
+    let (registry, info) = build_registry(home, cfg);
     let llm = OpenAiClient::new(
         &cfg.model.base_url,
         &cfg.model.name,

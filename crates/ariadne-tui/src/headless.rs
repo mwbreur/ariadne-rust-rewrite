@@ -3,12 +3,12 @@
 use std::io::{self, Write};
 
 use ariadne_agent::{AgentEvent, RunOutcome};
-use ariadne_core::Config;
+use ariadne_core::{AriadneHome, Config};
 
 use crate::app::build_agent;
 
-pub fn run_headless(cfg: &Config, prompt: &str) -> i32 {
-    let (mut agent, _desktop_ready) = match build_agent(cfg) {
+pub fn run_headless(home: &AriadneHome, cfg: &Config, prompt: &str) -> i32 {
+    let (mut agent, _info) = match build_agent(home, cfg) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("ariadne: {e}");

@@ -39,6 +39,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ariadne-know"
+version = "0.1.0-dev"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "ariadne-learn"
 version = "0.1.0-dev"
 dependencies = [
@@ -68,6 +75,7 @@ dependencies = [
  "ariadne-agent",
  "ariadne-core",
  "ariadne-desktop",
+ "ariadne-know",
  "ariadne-learn",
  "ariadne-tools",
  "pulldown-cmark",

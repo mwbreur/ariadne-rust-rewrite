@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `StreamAccumulator` (`sse.rs`) folding OpenAI SSE chunks into assistant messages, reasoning traces, and fragmented tool calls.
   - `OpenAiClient` (`llm.rs`) using `reqwest` (`rustls-tls`) with pre-first-token retry ladder, `Retry-After` support, non-streaming JSON fallback, and interrupt handling.
   - `Agent` (`agent.rs`) loop shared by TUI and headless mode, with `extract_tool_images()`, `drop_image_parts()`, window-refusal collapse recovery, and panic/output bounds.
+- `ariadne-know`:
+  - Local `SKILL.md` catalogue with BOM-safe YAML frontmatter parser, BM25F ranking (`name`/`tags`/`description`/`body` weights), and strictly path-contained `view()`.
 - `ariadne-learn`:
   - Cross-platform multi-instance safe shared `Ledger` (`fs2` exclusive file lock on `LOCK`, CRC32C-framed append-only journal `seg-00000001.jnl`, torn-tail recovery, explicit error propagation in `merge_into_main()` before removing `PENDING_MERGE`, always-fresh stats after `catch_up()`).
 - `ariadne-tools`:
@@ -38,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ariadne-tui`:
   - Full `ariadne` executable: interactive `ratatui` TUI with syntax-highlighted Markdown (`markdown.rs`: Rust/C++/JS/TS/Python/Shell/YAML/TOML/JSON), 4 switchable skins (`neural`, `ember`, `matrix`, `mono`, cycle with `Ctrl+L`), live `Inspector` sidebar (Telemetry, `learn` stats, Pods, Recent Tools, Keys; toggle with `Ctrl+B` / `/sidebar`), welcome card with live pod status, animated spinner + elapsed timer, compact tool summary cards, input history (`↑`/`↓`), scrollback, UTF-8 safe input, reasoning toggle (`Ctrl+R`), interrupt (`Esc`/`Ctrl+C`), clipboard `/copy`, transcript export `/save <path>`, `/learn`, `/pin <note>`, `/help`, `/status`, `/tools`, `/skin`, `/maze`, `/reasoning`, `/clear`, and `/quit`.
   - Built-in OpenAI-compatible `--serve <ADDR>` HTTP server (`serve.rs`) with `/health`, `/v1/models`, `/v1/chat/completions` (supporting `stream: true` SSE), connection cap, and constant-time Bearer auth (`--serve-key`).
-  - Headless mode (`ask` / `-p` / piped stdin), CLI overrides (`--home`, `--base-url`, `--model`, `--api-key`, `--desktop`, `--no-vision`), `status`, `tools`, `learn`, and `desktop-health`.
+  - Headless mode (`ask` / `-p` / piped stdin), CLI overrides (`--home`, `--base-url`, `--model`, `--api-key`, `--desktop`, `--no-vision`), `status`, `tools`, `learn`, `skills`, and `desktop-health`.
+- `.github/workflows/ci.yml`: Windows + Linux CI matrix (`cargo test --workspace` + release `ariadne` build).
 - `examples/config.yaml`: starter configuration template (updated with `model.vision` and `desktop.tcp_addr`).
 - Unit tests across all workspace crates.

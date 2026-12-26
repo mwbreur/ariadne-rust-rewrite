@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use ariadne_core::{AriadneHome, Config};
 use ariadne_desktop::{MAX_BINARY_BYTES, MAX_METADATA_BYTES, PROTOCOL_VERSION, default_socket_path};
+use ariadne_know::Catalogue;
 use ariadne_learn::Ledger;
 use ariadne_tools::{
     ToolRegistry, desktop_tool_entries, fs_tool_entries, patch_tool_entries, shell_tool_entries,
@@ -39,6 +40,7 @@ enum Command {
     Status,
     Tools,
     Learn,
+    Skills(Vec<String>),
     DesktopHealth,
 }
 
@@ -54,8 +56,9 @@ fn print_help() {
          \task <PROMPT>    Run one turn headlessly (streams to stdout)\n\
          \t-p <PROMPT>     Alias for `ask`\n\
          \tstatus          Show resolved runtime home, config, and pod defaults\n\
-         \ttools           List registered tool schemas (fs, shell, vision, web, maze, desktop v{PROTOCOL_VERSION})\n\
+         \ttools           List registered tool schemas (fs, shell, vision, web, skills, maze, desktop v{PROTOCOL_VERSION})\n\
          \tlearn           Show shared learning ledger stats (read-only)\n\
+         \tskills [...]    list | search <query> | view <name> [file]\n\
          \tdesktop-health  Ping the configured desktopd pod (Unix socket or tcp_addr)\n\
          \thelp            Show this help message\n\
          \n\
@@ -103,6 +106,9 @@ fn parse_args() -> (CliOverrides, Command) {
             "status" if cmd.is_none() => cmd = Some(Command::Status),
             "tools" if cmd.is_none() => cmd = Some(Command::Tools),
             "learn" if cmd.is_none() => cmd = Some(Command::Learn),
+            "skills" if cmd.is_none() => {
+                return (ov, Command::Skills(args.collect()));
+            }
             "desktop-health" if cmd.is_none() => cmd = Some(Command::DesktopHealth),
             "ask" | "-p" if cmd.is_none() => {
                 let rest: Vec<String> = args.collect();
@@ -158,7 +164,7 @@ fn print_status(home: &AriadneHome, cfg: &Config) {
     } else {
         cfg.desktop.socket_path.clone()
     };
-    let (reg, info) = app::build_registry(cfg);
+    let (reg, info) = app::build_registry(home, cfg);
     println!("ariadne {VERSION} ({os}/{arch})");
     println!("home:           {}", home.root().display());
     println!(
@@ -171,8 +177,9 @@ fn print_status(home: &AriadneHome, cfg: &Config) {
         cfg.model.name, cfg.model.base_url, cfg.model.vision
     );
     println!(
-        "tools:          {} active (maze_ready={}, desktop_ready={})",
+        "tools:          {} active (skills={}, maze_ready={}, desktop_ready={})",
         reg.len(),
+        info.catalogue.len(),
         info.maze_ready,
         info.desktop_ready
     );
@@ -231,6 +238,61 @@ fn print_learn(home: &AriadneHome) -> i32 {
     }
 }
 
+fn print_skills(home: &AriadneHome, subargs: &[String]) -> i32 {
+    let dir = home.skills();
+    let cat = Catalogue::load_dir(&dir);
+    let action = subargs.first().map(String::as_str).unwrap_or("list");
+    match action {
+        "list" => {
+            if cat.is_empty() {
+                println!("no skills found in {}", dir.display());
+                return 0;
+            }
+            for c in cat.cards() {
+                println!("{:<24} {}", c.name, c.description);
+            }
+            0
+        }
+        "search" => {
+            let query = subargs[1..].join(" ");
+            if query.trim().is_empty() {
+                eprintln!("usage: ariadne skills search <query>");
+                return 2;
+            }
+            let hits = cat.search(&query, 10);
+            if hits.is_empty() {
+                println!("no skills matched '{query}'");
+                return 0;
+            }
+            for h in hits {
+                println!("{:<24} ({:.2}) {}", h.name, h.score, h.description);
+            }
+            0
+        }
+        "view" => {
+            let Some(name) = subargs.get(1) else {
+                eprintln!("usage: ariadne skills view <name> [file]");
+                return 2;
+            };
+            let rel = subargs.get(2).map(String::as_str);
+            match cat.view(name, rel) {
+                Ok(text) => {
+                    print!("{text}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("ariadne skills view: {e}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("ariadne skills: unknown subcommand '{other}' (use: list | search | view)");
+            2
+        }
+    }
+}
+
 fn print_tools() {
     let mut reg = ToolRegistry::new();
     for entry in fs_tool_entries() {
@@ -254,6 +316,8 @@ fn print_tools() {
     for entry in reg.all() {
         println!("{:<22} [{}] {}", entry.name, entry.toolset, entry.description);
     }
+    println!("{:<22} [{}] Search local skills catalogue with BM25F", "skills_search", "skills");
+    println!("{:<22} [{}] Read a skill SKILL.md or nested file safely", "skills_view", "skills");
     println!("{:<22} [{}] Recall relevant facts from MazeMaker (when maze:ok)", "mazemaker_recall", "maze");
     println!("{:<22} [{}] Store a discrete fact in MazeMaker (when maze:ok)", "mazemaker_remember", "maze");
 }
@@ -306,18 +370,19 @@ fn main() {
             0
         }
         Command::Learn => print_learn(&home),
+        Command::Skills(ref subargs) => print_skills(&home, subargs),
         Command::DesktopHealth => {
             let cfg = load_config(&home, &ov);
             desktop_health(&cfg)
         }
         Command::Ask(prompt) => {
             let cfg = load_config(&home, &ov);
-            headless::run_headless(&cfg, &prompt)
+            headless::run_headless(&home, &cfg, &prompt)
         }
         Command::Serve(addr) => {
             let cfg = load_config(&home, &ov);
             let key = ov.serve_key.as_deref().unwrap_or("");
-            serve::run_serve(&cfg, &addr, key)
+            serve::run_serve(&home, &cfg, &addr, key)
         }
         Command::Tui => {
             let cfg = load_config(&home, &ov);
@@ -334,7 +399,7 @@ fn main() {
                     print_help();
                     0
                 } else {
-                    headless::run_headless(&cfg, prompt.trim())
+                    headless::run_headless(&home, &cfg, prompt.trim())
                 }
             } else {
                 tui::run_tui(&home, &cfg)

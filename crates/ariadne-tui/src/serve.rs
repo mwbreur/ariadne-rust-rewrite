@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ariadne_agent::{AgentEvent, RunOutcome};
-use ariadne_core::Config;
+use ariadne_core::{AriadneHome, Config};
 use serde_json::{Value, json};
 
 use crate::app::{build_agent, build_registry};
@@ -168,7 +168,12 @@ fn extract_prompt(body: &Value) -> Option<String> {
         })
 }
 
-fn handle_conn(mut stream: TcpStream, cfg: Arc<Config>, api_key: Arc<String>) {
+fn handle_conn(
+    mut stream: TcpStream,
+    home: Arc<AriadneHome>,
+    cfg: Arc<Config>,
+    api_key: Arc<String>,
+) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
 
@@ -181,7 +186,7 @@ fn handle_conn(mut stream: TcpStream, cfg: Arc<Config>, api_key: Arc<String>) {
     };
 
     if req.path == "/health" && req.method == "GET" {
-        let (reg, info) = build_registry(&cfg);
+        let (reg, info) = build_registry(&home, &cfg);
         write_json(
             &mut stream,
             "200 OK",
@@ -190,6 +195,7 @@ fn handle_conn(mut stream: TcpStream, cfg: Arc<Config>, api_key: Arc<String>) {
                 "version": VERSION,
                 "model": cfg.model.name,
                 "tools": reg.len(),
+                "skills": info.catalogue.len(),
                 "maze_ready": info.maze_ready,
                 "desktop_ready": info.desktop_ready,
             }),
@@ -238,7 +244,7 @@ fn handle_conn(mut stream: TcpStream, cfg: Arc<Config>, api_key: Arc<String>) {
                 );
                 return;
             };
-            let (mut agent, _) = match build_agent(&cfg) {
+            let (mut agent, _) = match build_agent(&home, &cfg) {
                 Ok(v) => v,
                 Err(e) => {
                     write_json(
@@ -319,7 +325,7 @@ fn handle_conn(mut stream: TcpStream, cfg: Arc<Config>, api_key: Arc<String>) {
 }
 
 /// Run the HTTP server until killed.
-pub fn run_serve(cfg: &Config, bind_addr: &str, api_key: &str) -> i32 {
+pub fn run_serve(home: &AriadneHome, cfg: &Config, bind_addr: &str, api_key: &str) -> i32 {
     let listener = match TcpListener::bind(bind_addr) {
         Ok(l) => l,
         Err(e) => {
@@ -339,6 +345,7 @@ pub fn run_serve(cfg: &Config, bind_addr: &str, api_key: &str) -> i32 {
         println!("  auth: Bearer token required");
     }
 
+    let home = Arc::new(home.clone());
     let cfg = Arc::new(cfg.clone());
     let key = Arc::new(api_key.to_owned());
     let live = Arc::new(AtomicUsize::new(0));
@@ -352,12 +359,13 @@ pub fn run_serve(cfg: &Config, bind_addr: &str, api_key: &str) -> i32 {
             continue;
         }
         live.fetch_add(1, Ordering::AcqRel);
+        let home_c = Arc::clone(&home);
         let cfg_c = Arc::clone(&cfg);
         let key_c = Arc::clone(&key);
         let live_c = Arc::clone(&live);
         let spawned = thread::Builder::new().spawn(move || {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                handle_conn(stream, cfg_c, key_c);
+                handle_conn(stream, home_c, cfg_c, key_c);
             }));
             live_c.fetch_sub(1, Ordering::AcqRel);
         });
@@ -385,6 +393,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.memory.mazemaker_url.clear();
         cfg.desktop.enabled = false;
+        let home = Arc::new(AriadneHome::new(std::env::temp_dir().join("ariadne-serve-test-home")));
         let cfg = Arc::new(cfg);
         let key = Arc::new("secret-token".to_owned());
 
@@ -394,7 +403,7 @@ mod tests {
         let server = thread::spawn(move || {
             for _ in 0..3 {
                 let (s, _) = listener.accept().unwrap();
-                handle_conn(s, Arc::clone(&cfg), Arc::clone(&key));
+                handle_conn(s, Arc::clone(&home), Arc::clone(&cfg), Arc::clone(&key));
             }
         });
 

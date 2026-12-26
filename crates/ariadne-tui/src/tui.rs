@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use ariadne_agent::{AgentEvent, RunOutcome};
 use ariadne_core::{AriadneHome, Config};
+use ariadne_know::Catalogue;
 use ariadne_learn::{Ledger, RecordKind};
 use ariadne_tools::{MazeClient, write_file_atomic};
 use ratatui::DefaultTerminal;
@@ -189,6 +190,7 @@ enum SlashCmd {
     Sidebar,
     Learn,
     Pin(String),
+    Skills(Option<String>),
     Copy,
     Save(String),
     ToggleReasoning,
@@ -213,6 +215,7 @@ fn parse_slash(raw: &str) -> Option<SlashCmd> {
         "/sidebar" => Some(SlashCmd::Sidebar),
         "/learn" => Some(SlashCmd::Learn),
         "/pin" => arg.map(|n| SlashCmd::Pin(n.to_owned())),
+        "/skills" => Some(SlashCmd::Skills(arg.map(str::to_owned))),
         "/copy" => Some(SlashCmd::Copy),
         "/save" => arg.map(|p| SlashCmd::Save(p.to_owned())),
         "/reasoning" => Some(SlashCmd::ToggleReasoning),
@@ -270,6 +273,7 @@ struct TuiState {
     desktop_ready: bool,
     maze_ready: bool,
     maze_client: Option<Arc<MazeClient>>,
+    catalogue: Arc<Catalogue>,
     ledger: Option<Ledger>,
 }
 
@@ -312,6 +316,7 @@ impl TuiState {
             desktop_ready: info.desktop_ready,
             maze_ready: info.maze_ready,
             maze_client: info.maze_client,
+            catalogue: info.catalogue,
             ledger,
         }
     }
@@ -638,6 +643,10 @@ impl TuiState {
         lines.push(Line::from(vec![
             Span::styled("  elapsed ", Style::default().fg(th.muted)),
             Span::styled(format!("{secs:.1}s"), Style::default().fg(th.text)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("  skills  ", Style::default().fg(th.muted)),
+            Span::styled(format!("{}", self.catalogue.len()), Style::default().fg(th.text)),
         ]));
         if let Some(ref ledger) = self.ledger {
             let st = ledger.stats();
@@ -967,7 +976,7 @@ fn clip_chars(s: &str, max_chars: usize) -> String {
 }
 
 pub fn run_tui(home: &AriadneHome, cfg: &Config) -> i32 {
-    let (mut agent, info) = match build_agent(cfg) {
+    let (mut agent, info) = match build_agent(home, cfg) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("ariadne: {e}");
@@ -1131,9 +1140,37 @@ fn handle_key(
             if let Some(sc) = parse_slash(trimmed) {
                 match sc {
                     SlashCmd::Help => state.entries.push(Entry::Notice(
-                        "Commands: /help, /status, /tools, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|ember|matrix|mono] (Ctrl+L), /maze <query>, /copy, /save <path>, /reasoning (Ctrl+R), /clear (/new), /quit"
+                        "Commands: /help, /status, /tools, /skills [query], /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|ember|matrix|mono] (Ctrl+L), /maze <query>, /copy, /save <path>, /reasoning (Ctrl+R), /clear (/new), /quit"
                             .to_owned(),
                     )),
+                    SlashCmd::Skills(query) => {
+                        match query.as_deref() {
+                            None => {
+                                if state.catalogue.is_empty() {
+                                    state.entries.push(Entry::Notice("no local skills found (add SKILL.md under <home>/skills/)".to_owned()));
+                                } else {
+                                    let names: Vec<&str> = state.catalogue.cards().iter().map(|c| c.name.as_str()).collect();
+                                    state.entries.push(Entry::Notice(format!(
+                                        "skills ({}): {}",
+                                        names.len(),
+                                        names.join(", ")
+                                    )));
+                                }
+                            }
+                            Some(q) => {
+                                let hits = state.catalogue.search(q, 5);
+                                if hits.is_empty() {
+                                    state.entries.push(Entry::Notice(format!("no skills matched '{q}'")));
+                                } else {
+                                    let lines: Vec<String> = hits
+                                        .iter()
+                                        .map(|h| format!("{} ({:.2}) — {}", h.name, h.score, h.description))
+                                        .collect();
+                                    state.entries.push(Entry::Notice(lines.join("\n")));
+                                }
+                            }
+                        }
+                    }
                     SlashCmd::Learn => match &state.ledger {
                         Some(l) => {
                             let _ = l.catch_up();
@@ -1336,6 +1373,8 @@ mod tests {
         assert_eq!(parse_slash("/learn"), Some(SlashCmd::Learn));
         assert_eq!(parse_slash("/pin ship it"), Some(SlashCmd::Pin("ship it".to_owned())));
         assert_eq!(parse_slash("/pin"), None);
+        assert_eq!(parse_slash("/skills"), Some(SlashCmd::Skills(None)));
+        assert_eq!(parse_slash("/skills rust"), Some(SlashCmd::Skills(Some("rust".to_owned()))));
         assert_eq!(parse_slash("/copy"), Some(SlashCmd::Copy));
         assert_eq!(parse_slash("/save out.md"), Some(SlashCmd::Save("out.md".to_owned())));
         assert_eq!(parse_slash("/save"), None);
@@ -1359,6 +1398,7 @@ mod tests {
             desktop_ready: false,
             maze_ready: true,
             maze_client: None,
+            catalogue: Arc::new(Catalogue::empty()),
         };
         let mut st = TuiState::new("m".to_owned(), "http://x/v1".to_owned(), info, vec![], None);
         st.entries.push(Entry::User("hi".to_owned()));
