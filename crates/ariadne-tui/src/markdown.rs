@@ -523,11 +523,65 @@ pub fn highlight_code_line(lang_raw: &str, line: &str, theme: &Theme) -> Vec<Spa
     spans
 }
 
+fn wrap_cell_text(text: &str, max_w: usize) -> Vec<String> {
+    let limit = max_w.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0usize;
+
+    for word in text.split_whitespace() {
+        let word_w = UnicodeWidthStr::width(word);
+        if word_w <= limit {
+            if cur.is_empty() {
+                cur.push_str(word);
+                cur_w = word_w;
+            } else if cur_w + 1 + word_w <= limit {
+                cur.push(' ');
+                cur.push_str(word);
+                cur_w += 1 + word_w;
+            } else {
+                lines.push(std::mem::take(&mut cur));
+                cur.push_str(word);
+                cur_w = word_w;
+            }
+            continue;
+        }
+        if !cur.is_empty() {
+            lines.push(std::mem::take(&mut cur));
+            cur_w = 0;
+        }
+        for ch in word.chars() {
+            let cw = UnicodeWidthStr::width(ch.encode_utf8(&mut [0u8; 4]));
+            if !cur.is_empty() && cur_w + cw > limit {
+                lines.push(std::mem::take(&mut cur));
+                cur_w = 0;
+            }
+            cur.push(ch);
+            cur_w += cw;
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
 /// Convert Markdown text into styled terminal lines plus `(header_line_idx, raw_code)` metadata
 /// for each fenced code block so callers can attach clickable copy badges.
+#[cfg(test)]
 pub fn render_markdown_with_blocks(
     md: &str,
     theme: &Theme,
+) -> (Vec<Line<'static>>, Vec<(usize, String)>) {
+    render_markdown_with_blocks_width(md, theme, usize::MAX)
+}
+
+/// Same as [`render_markdown_with_blocks`], but shrinks and wraps Markdown tables so every
+/// emitted table row fits within `max_width` display columns.
+pub fn render_markdown_with_blocks_width(
+    md: &str,
+    theme: &Theme,
+    max_width: usize,
 ) -> (Vec<Line<'static>>, Vec<(usize, String)>) {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_STRIKETHROUGH);
@@ -757,7 +811,7 @@ pub fn render_markdown_with_blocks(
                         .max()
                         .unwrap_or(0);
                     if cols > 0 {
-                        let mut widths = vec![0usize; cols];
+                        let mut widths = vec![1usize; cols];
                         for (i, h) in table_head.iter().enumerate() {
                             widths[i] = widths[i].max(UnicodeWidthStr::width(h.as_str()));
                         }
@@ -766,30 +820,71 @@ pub fn render_markdown_with_blocks(
                                 widths[i] = widths[i].max(UnicodeWidthStr::width(c.as_str()));
                             }
                         }
+                        let overhead = 3 * cols + 1;
+                        if max_width < usize::MAX
+                            && widths.iter().sum::<usize>() + overhead > max_width
+                        {
+                            let budget = max_width.saturating_sub(overhead).max(cols);
+                            while widths.iter().sum::<usize>() > budget {
+                                let target = widths
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, w)| **w > 3)
+                                    .max_by_key(|(_, w)| **w)
+                                    .or_else(|| {
+                                        widths
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|(_, w)| **w > 1)
+                                            .max_by_key(|(_, w)| **w)
+                                    })
+                                    .map(|(i, _)| i);
+                                let Some(idx) = target else {
+                                    break;
+                                };
+                                widths[idx] -= 1;
+                            }
+                        }
                         let border_st = Style::default().fg(theme.border);
                         let make_rule = |l: &str, m: &str, r: &str| {
                             let segs: Vec<String> =
                                 widths.iter().map(|w| "─".repeat(w + 2)).collect();
                             Line::from(Span::styled(format!("{l}{}{r}", segs.join(m)), border_st))
                         };
-                        let make_data_row = |cells: &[String], cell_st: Style| {
-                            let mut spans = vec![Span::styled("│", border_st)];
-                            for (i, w) in widths.iter().enumerate() {
-                                let txt = cells.get(i).map(String::as_str).unwrap_or("");
-                                let pad = w.saturating_sub(UnicodeWidthStr::width(txt));
-                                spans.push(Span::raw(" "));
-                                spans.push(Span::styled(txt.to_owned(), cell_st));
-                                if pad > 0 {
-                                    spans.push(Span::raw(" ".repeat(pad)));
+                        let make_data_rows = |cells: &[String], cell_st: Style| {
+                            let wrapped: Vec<Vec<String>> = widths
+                                .iter()
+                                .enumerate()
+                                .map(|(i, w)| {
+                                    let txt = cells.get(i).map(String::as_str).unwrap_or("");
+                                    wrap_cell_text(txt, *w)
+                                })
+                                .collect();
+                            let row_h = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+                            let mut rows_out = Vec::with_capacity(row_h);
+                            for sub_idx in 0..row_h {
+                                let mut spans = vec![Span::styled("│", border_st)];
+                                for (i, w) in widths.iter().enumerate() {
+                                    let txt = wrapped[i]
+                                        .get(sub_idx)
+                                        .map(String::as_str)
+                                        .unwrap_or("");
+                                    let pad = w.saturating_sub(UnicodeWidthStr::width(txt));
+                                    spans.push(Span::raw(" "));
+                                    spans.push(Span::styled(txt.to_owned(), cell_st));
+                                    if pad > 0 {
+                                        spans.push(Span::raw(" ".repeat(pad)));
+                                    }
+                                    spans.push(Span::raw(" "));
+                                    spans.push(Span::styled("│", border_st));
                                 }
-                                spans.push(Span::raw(" "));
-                                spans.push(Span::styled("│", border_st));
+                                rows_out.push(Line::from(spans));
                             }
-                            Line::from(spans)
+                            rows_out
                         };
                         out.push(make_rule("┌", "┬", "┐"));
                         if !table_head.is_empty() {
-                            out.push(make_data_row(
+                            out.extend(make_data_rows(
                                 &table_head,
                                 Style::default()
                                     .fg(theme.accent)
@@ -798,7 +893,7 @@ pub fn render_markdown_with_blocks(
                             out.push(make_rule("├", "┼", "┤"));
                         }
                         for r in &table_rows {
-                            out.push(make_data_row(r, Style::default().fg(theme.text)));
+                            out.extend(make_data_rows(r, Style::default().fg(theme.text)));
                         }
                         out.push(make_rule("└", "┴", "┘"));
                         out.push(Line::raw(""));
@@ -965,5 +1060,27 @@ fn main() {}
         assert!(plain.iter().any(|l| l.starts_with('├') && l.contains('┼') && l.ends_with('┤')));
         assert!(plain.iter().any(|l| l.contains("│ desktopd │ READY")));
         assert!(plain.iter().any(|l| l.starts_with('└') && l.contains('┴') && l.ends_with('┘')));
+    }
+
+    #[test]
+    fn markdown_table_wraps_cleanly_within_narrow_width() {
+        let md = "| Field | Last time (#74592) | This run |\n|---|---|---|\n| status | completed after retry | completed |\n| result | PASS immediately EXIT=0 zero diagnostics | PASS immediately |\n| friction | npx missing from batch PATH recovered via bash -lc | none |\n";
+        let (lines, _) = render_markdown_with_blocks_width(md, &Skin::Neural.theme(), 48);
+        let plain: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(plain.iter().any(|l| l.starts_with('┌') && l.ends_with('┐')));
+        assert!(plain.iter().any(|l| l.starts_with('└') && l.ends_with('┘')));
+        for line in &plain {
+            assert!(
+                UnicodeWidthStr::width(line.as_str()) <= 48,
+                "table line exceeded width 48: width={} line={line:?}",
+                UnicodeWidthStr::width(line.as_str())
+            );
+            if line.starts_with('│') {
+                assert!(line.ends_with('│'), "broken right border: {line:?}");
+            }
+        }
     }
 }

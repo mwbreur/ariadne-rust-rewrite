@@ -1,19 +1,60 @@
-# Starter configuration for ariadne-rust-rewrite (aligned with ITERFORM/Ariadne).
-# Target platforms: Windows and Linux (no macOS).
+# config.yaml — upstream-aligned configuration for ariadne (ITERFORM/Ariadne Rust rewrite).
+# Location: %USERPROFILE%\ariadne\config.yaml (Windows) or ~/ariadne/config.yaml (Linux/macOS).
+# Override with: --home DIR or DD_HOME.
+# Env overrides: DD_HOME, DD_BASE_URL, DD_MODEL, DD_API_KEY, DD_MAX_TURNS,
+#   DD_REASONING_EFFORT, DD_WIRE_ATTEMPTS, DD_WIRE_BUDGET_MS, DD_WIRE_CAP_MS,
+#   DD_WIRE_TOTAL_MS, DD_FAST_LAYER, DD_NO_SOAK, DD_VERBOSE, DD_LOG,
+#   DESKTOPD_SOCKET, DESKTOPD_TCP_ADDR.
 
 # Defaults match the active SSH-forwarded ports for 192.168.1.15 (strata/limbo + MazeMaker).
 model:
-  base_url: "http://127.0.0.1:8080/v1"
-  name: "qwen4-35b-a3b-gsq-rco-iq2_s"
-  api_key: ""
-  vision: true
+  base_url: "http://127.0.0.1:8080/v1"       # OpenAI-compatible endpoint; ends in /v1
+  name: "qwen4-35b-a3b-gsq-rco-iq2_s"        # Sent as "model"
+  api_key: ""                                # Optional; llama.cpp / limbo need none
+  vision: true                               # Gated automatically if /props reports no vision
+  # reasoning_effort: "high"                 # off | low | medium | high | xhigh | max | ultra
+  # referer: "https://github.com/ITERFORM/Ariadne"
+  # app_title: "Ariadne"
+  # app_categories: "cli-agent"
+  # attribution: "on"                        # off | false | none disables attribution headers
+  # extra:                                   # Verbatim extra request fields (e.g. OpenRouter)
+  #   provider:
+  #     allow_fallbacks: false
 
 agent:
-  max_iterations: 64
+  max_iterations: 64                         # Alias: max_turns (LLM/tool rounds per prompt)
+  # system_prompt: ""                        # Custom operator system prompt (optional)
+  # reasoning_effort: ""                     # Alias fallback if model.reasoning_effort is unset
+  thinking_budget: 0                         # 0 = uncapped
   retry:
     attempts: 3
     budget_ms: 60000
-    retry_after_cap_ms: 30000
+    retry_after_cap_ms: 300000               # Max wait per server Retry-After header
+    retry_after_total_ms: 240000             # Total Retry-After wait allowance per call
+
+display:
+  skin: "neural"                             # neural | sable | slate | amber | mint | graphite | paper
+  show_reasoning: true                       # false starts with thought boxes folded
+  verbose: "normal"                          # off | normal | full (DD_VERBOSE overrides)
+
+logging:
+  level: "info"                              # off | error | warn | info | debug | full (DD_LOG)
+  path: ""                                   # Empty: <home>/logs/harness.jsonl
+
+context:
+  payload_tape: true                         # Append-only prefix-stable tape
+  reasoning_window: 3                        # Newest reasoning blocks kept at epoch start
+  tool_group_ttl: 8                          # Newest tool groups kept whole at epoch start
+
+compression:
+  fast_layer_tokens: 128000                  # GPU-resident KV budget (DD_FAST_LAYER)
+  watermarks:
+    low: 0.7
+    high: 0.88
+    hard: 0.95
+  hot_swap_hard_ratio: 0.9
+  protect_last_n: 10
+  prewarm: true
 
 desktop:
   enabled: false
@@ -25,20 +66,32 @@ desktop:
 
 memory:
   mazemaker_url: "http://127.0.0.1:8765"
-  auto_recall: true
+  auto_recall: true                          # Alias: turn_recall
+  auto_soak: true                            # Persist finished turns (DD_NO_SOAK disables)
+  enrich_timeout_ms: 20000
+  recall_timeout_ms: 120000
+  recall_chars: 2400
 
 learn:
   enabled: true
   shared: true
 
-# Optional external Streamable HTTP MCP servers (auto-discovered via tools/list):
-# mcp:
-#   servers:
-#     docs:
-#       url: "http://127.0.0.1:9100/mcp"
-#       timeout_ms: 30000
-#       headers:
-#         Authorization: "Bearer ${DOCS_TOKEN}"
+# Upstream top-level MCP server table (also accepts nested `mcp.servers`):
+# mcp_servers:
+#   docs:
+#     url: "http://127.0.0.1:9100/mcp"
+#     timeout_ms: 30000
+#     enabled: true
+#     headers:
+#       Authorization: "Bearer ${DOCS_TOKEN}"
+
+tool_output:
+  max_bytes: 8000                            # run_terminal cap
+  max_lines: 2000                            # read_file default line limit
+  max_line_length: 4000                      # read_file single-line cap
+  read_bytes: 1048576                        # read_file byte budget
+
+command_denylist: []                         # Extra blocked command words for run_terminal
 
 # Optional web_fetch domain policy (deny takes precedence over allow):
 # web:

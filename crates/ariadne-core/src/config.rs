@@ -20,12 +20,132 @@ pub enum ConfigError {
 pub struct Config {
     pub model: ModelConfig,
     pub agent: AgentConfig,
+    pub display: DisplayConfig,
+    pub logging: LoggingConfig,
+    pub context: ContextConfig,
+    pub compression: CompressionConfig,
     pub desktop: DesktopConfig,
     pub memory: MemoryConfig,
     pub learn: LearnConfig,
     pub mcp: McpConfig,
+    /// Upstream alias for `mcp.servers`. Merged into `mcp.servers` during load.
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    pub tool_output: ToolOutputConfig,
+    pub command_denylist: Vec<String>,
     pub web: WebPolicyConfig,
     pub tools: ToolsConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisplayConfig {
+    pub skin: String,
+    pub show_reasoning: bool,
+    pub verbose: String,
+}
+
+impl Default for DisplayConfig {
+    fn default() -> Self {
+        Self {
+            skin: "neural".to_owned(),
+            show_reasoning: true,
+            verbose: "normal".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoggingConfig {
+    pub level: String,
+    pub path: String,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: "info".to_owned(),
+            path: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextConfig {
+    pub payload_tape: bool,
+    pub reasoning_window: usize,
+    pub tool_group_ttl: usize,
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            payload_tape: true,
+            reasoning_window: 3,
+            tool_group_ttl: 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WatermarksConfig {
+    pub low: f64,
+    pub high: f64,
+    pub hard: f64,
+}
+
+impl Default for WatermarksConfig {
+    fn default() -> Self {
+        Self {
+            low: 0.7,
+            high: 0.88,
+            hard: 0.95,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompressionConfig {
+    pub fast_layer_tokens: u64,
+    pub watermarks: WatermarksConfig,
+    pub hot_swap_hard_ratio: f64,
+    pub protect_last_n: usize,
+    pub prewarm: bool,
+}
+
+impl Default for CompressionConfig {
+    fn default() -> Self {
+        Self {
+            fast_layer_tokens: 128_000,
+            watermarks: WatermarksConfig::default(),
+            hot_swap_hard_ratio: 0.9,
+            protect_last_n: 10,
+            prewarm: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolOutputConfig {
+    pub max_bytes: usize,
+    pub max_lines: usize,
+    pub max_line_length: usize,
+    pub read_bytes: usize,
+}
+
+impl Default for ToolOutputConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: 8_000,
+            max_lines: 2_000,
+            max_line_length: 4_000,
+            read_bytes: 1_048_576,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +198,8 @@ pub struct ModelConfig {
     pub reasoning_effort: String,
     pub referer: String,
     pub app_title: String,
+    pub app_categories: String,
+    pub attribution: String,
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
@@ -91,6 +213,8 @@ impl Default for ModelConfig {
             reasoning_effort: String::new(),
             referer: String::new(),
             app_title: String::new(),
+            app_categories: String::new(),
+            attribution: String::new(),
             extra: serde_json::Map::new(),
         }
     }
@@ -99,8 +223,11 @@ impl Default for ModelConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
+    #[serde(alias = "max_turns")]
     pub max_iterations: usize,
     pub system_prompt: String,
+    pub reasoning_effort: String,
+    pub thinking_budget: u64,
     pub retry: RetryConfig,
 }
 
@@ -109,6 +236,8 @@ impl Default for AgentConfig {
         Self {
             max_iterations: 64,
             system_prompt: String::new(),
+            reasoning_effort: String::new(),
+            thinking_budget: 0,
             retry: RetryConfig::default(),
         }
     }
@@ -159,8 +288,12 @@ impl Default for DesktopConfig {
 #[serde(default)]
 pub struct MemoryConfig {
     pub mazemaker_url: String,
+    #[serde(alias = "turn_recall")]
     pub auto_recall: bool,
     pub auto_soak: bool,
+    pub enrich_timeout_ms: u64,
+    pub recall_timeout_ms: u64,
+    pub recall_chars: usize,
 }
 
 impl Default for MemoryConfig {
@@ -169,6 +302,9 @@ impl Default for MemoryConfig {
             mazemaker_url: "http://127.0.0.1:8765".to_owned(),
             auto_recall: true,
             auto_soak: true,
+            enrich_timeout_ms: 20_000,
+            recall_timeout_ms: 120_000,
+            recall_chars: 2_400,
         }
     }
 }
@@ -191,7 +327,13 @@ impl Default for LearnConfig {
 
 impl Config {
     pub fn from_yaml_str(text: &str) -> Result<Self, ConfigError> {
-        let cfg: Self = serde_yaml_ng::from_str(text)?;
+        let mut cfg: Self = serde_yaml_ng::from_str(text)?;
+        for (name, server) in cfg.mcp_servers.clone() {
+            cfg.mcp.servers.entry(name).or_insert(server);
+        }
+        if cfg.model.reasoning_effort.is_empty() && !cfg.agent.reasoning_effort.is_empty() {
+            cfg.model.reasoning_effort = cfg.agent.reasoning_effort.clone();
+        }
         Ok(cfg)
     }
 
@@ -262,6 +404,21 @@ impl Config {
             && !v.is_empty()
         {
             self.model.reasoning_effort = v;
+        }
+        if let Ok(v) = std::env::var("DD_VERBOSE")
+            && !v.is_empty()
+        {
+            self.display.verbose = v;
+        }
+        if let Ok(v) = std::env::var("DD_LOG")
+            && !v.is_empty()
+        {
+            self.logging.level = v;
+        }
+        if let Ok(v) = std::env::var("DD_FAST_LAYER")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            self.compression.fast_layer_tokens = n;
         }
         if let Ok(v) = std::env::var("DD_NO_SOAK") {
             let trimmed = v.trim();
@@ -418,5 +575,78 @@ model:
         );
         assert_eq!(cfg.agent.retry.retry_after_cap_ms, 300_000);
         assert_eq!(cfg.agent.retry.retry_after_total_ms, 240_000);
+    }
+
+    #[test]
+    fn parses_upstream_style_config_aliases_and_sections() {
+        let cfg = Config::from_yaml_str(
+            r#"
+model:
+  base_url: "http://127.0.0.1:8080/v1"
+  app_categories: "cli-agent"
+  attribution: "on"
+agent:
+  max_turns: 128
+  reasoning_effort: "xhigh"
+  thinking_budget: 4096
+display:
+  skin: "mint"
+  show_reasoning: false
+  verbose: "full"
+logging:
+  level: "debug"
+  path: "~/ariadne/logs/harness.jsonl"
+context:
+  payload_tape: true
+  reasoning_window: 5
+  tool_group_ttl: 12
+compression:
+  fast_layer_tokens: 65536
+  watermarks:
+    low: 0.6
+    high: 0.85
+    hard: 0.94
+  hot_swap_hard_ratio: 0.9
+  protect_last_n: 8
+  prewarm: false
+memory:
+  turn_recall: false
+  enrich_timeout_ms: 15000
+  recall_timeout_ms: 90000
+  recall_chars: 1800
+mcp_servers:
+  mazemaker:
+    url: "http://127.0.0.1:8765/mcp"
+    enabled: true
+tool_output:
+  max_bytes: 16000
+  max_lines: 3000
+  max_line_length: 8000
+  read_bytes: 2097152
+command_denylist: ["mkfs", "dd"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.model.app_categories, "cli-agent");
+        assert_eq!(cfg.model.attribution, "on");
+        assert_eq!(cfg.agent.max_iterations, 128);
+        assert_eq!(cfg.agent.reasoning_effort, "xhigh");
+        assert_eq!(cfg.model.reasoning_effort, "xhigh");
+        assert_eq!(cfg.agent.thinking_budget, 4096);
+        assert_eq!(cfg.display.skin, "mint");
+        assert!(!cfg.display.show_reasoning);
+        assert_eq!(cfg.display.verbose, "full");
+        assert_eq!(cfg.logging.level, "debug");
+        assert_eq!(cfg.context.reasoning_window, 5);
+        assert_eq!(cfg.context.tool_group_ttl, 12);
+        assert_eq!(cfg.compression.fast_layer_tokens, 65_536);
+        assert_eq!(cfg.compression.watermarks.high, 0.85);
+        assert!(!cfg.compression.prewarm);
+        assert!(!cfg.memory.auto_recall);
+        assert_eq!(cfg.memory.recall_chars, 1800);
+        assert!(cfg.mcp.servers.contains_key("mazemaker"));
+        assert_eq!(cfg.tool_output.max_bytes, 16_000);
+        assert_eq!(cfg.tool_output.max_lines, 3_000);
+        assert_eq!(cfg.command_denylist, vec!["mkfs", "dd"]);
     }
 }

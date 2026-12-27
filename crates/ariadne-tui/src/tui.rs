@@ -38,7 +38,7 @@ use serde_json::{Value, json};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{RuntimeInfo, SubagentStatus, SubagentStore, SubagentTile, build_agent};
-use crate::markdown::{Skin, Theme, render_markdown_with_blocks, tri_gradient_spans};
+use crate::markdown::{Skin, Theme, render_markdown_with_blocks_width, tri_gradient_spans};
 
 const SIDEBAR_AUTO_MIN_WIDTH: u16 = 100;
 const SIDEBAR_WIDTH: u16 = 34;
@@ -814,6 +814,8 @@ struct TuiState {
     prompt_queue: Arc<Mutex<VecDeque<String>>>,
     last_prompt: Option<String>,
     max_turns: usize,
+    current_iter: usize,
+    turn_tool_calls: usize,
     subagents: SubagentStore,
 }
 
@@ -880,7 +882,18 @@ impl TuiState {
         let initial_skin = std::fs::read_to_string(&skin_path)
             .ok()
             .and_then(|s| Skin::parse(&s))
+            .or_else(|| Skin::parse(&cfg.display.skin))
             .unwrap_or(Skin::Neural);
+        let initial_reason_view = if !cfg.display.show_reasoning {
+            ReasonView::Hide
+        } else {
+            ReasonView::Tail
+        };
+        let initial_verbosity = match cfg.display.verbose.trim().to_ascii_lowercase().as_str() {
+            "off" | "minimal" => Verbosity::Minimal,
+            "full" | "on" | "verbose" => Verbosity::Verbose,
+            _ => Verbosity::Normal,
+        };
         let init_msgs = resumed.map_or(0, |s| s.messages.len());
         let max_turns = cfg.agent.max_iterations;
         Self {
@@ -891,8 +904,8 @@ impl TuiState {
             busy_since: None,
             turn_chars: 0,
             spinner_tick: 0,
-            reason_view: ReasonView::Tail,
-            verbosity: Verbosity::Normal,
+            reason_view: initial_reason_view,
+            verbosity: initial_verbosity,
             show_help_modal: false,
             tab: Tab::Chat,
             opt_sel: 0,
@@ -951,6 +964,8 @@ impl TuiState {
             prompt_queue: Arc::new(Mutex::new(VecDeque::new())),
             last_prompt: None,
             max_turns,
+            current_iter: 0,
+            turn_tool_calls: 0,
         }
     }
 
@@ -1024,7 +1039,8 @@ impl TuiState {
     fn apply_agent_event(&mut self, ev: AgentEvent) {
         match ev {
             AgentEvent::TurnStarted { iteration } => {
-                self.status_note = format!("turn {iteration}");
+                self.current_iter = iteration;
+                self.status_note = format!("step {iteration}/{}", self.max_turns);
             }
             AgentEvent::Content(chunk) => {
                 let n = chunk.chars().count();
@@ -1068,6 +1084,7 @@ impl TuiState {
                 self.status_note = format!("tool: {name}...");
             }
             AgentEvent::ToolCall { name, arguments, .. } => {
+                self.turn_tool_calls += 1;
                 self.tool_started_at = Some(Instant::now());
                 let summary = summarize_tool_args(&name, &arguments);
                 self.entries.push(Entry::Tool {
@@ -1403,7 +1420,7 @@ impl TuiState {
                     lines.push(Line::from(hdr));
                     raw_hits.push((hdr_line, box_w.saturating_sub(badge_w), CopyTarget::Entry(entry_idx)));
 
-                    let (md_lines, code_blocks) = render_markdown_with_blocks(text, th);
+                    let (md_lines, code_blocks) = render_markdown_with_blocks_width(text, th, inner_w);
                     for (ml_idx, ml) in md_lines.into_iter().enumerate() {
                         if let Some((b_idx, (_, raw_code))) = code_blocks
                             .iter()
@@ -1915,7 +1932,10 @@ impl TuiState {
             ),
             s_row(
                 "turn",
-                format!("{} / 64 calls", self.tool_ok + self.tool_err),
+                format!(
+                    "{}/{} · {} calls",
+                    self.current_iter, self.max_turns, self.turn_tool_calls
+                ),
                 val,
             ),
             s_row(
@@ -2765,9 +2785,16 @@ impl TuiState {
         } else {
             String::new()
         };
+        let step_seg = if self.busy {
+            format!(
+                "step {}/{} · {} calls",
+                self.current_iter, self.max_turns, self.turn_tool_calls
+            )
+        } else {
+            format!("turn {} · max {}", self.turns_completed, self.max_turns)
+        };
         let mid_text = format!(
-            " │ work {secs:.1}s │ turn {}{tps_seg}{ctx_seg}{reuse_seg} │ {} tools{ro_seg}{cf_seg}",
-            self.turns_completed,
+            " │ work {secs:.1}s │ {step_seg}{tps_seg}{ctx_seg}{reuse_seg} │ {} tools{ro_seg}{cf_seg}",
             self.tool_list.len()
         );
         let brand = "⟁ Ariadne";
@@ -3028,13 +3055,20 @@ fn format_maze_memories(raw: &str) -> Option<String> {
         if obj.contains_key("_hint") && !obj.contains_key("id") && !obj.contains_key("content") {
             continue;
         }
-        let id = obj.get("id").and_then(Value::as_i64);
-        let raw_label = obj
+        if obj.get("found").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let mem = obj.get("memory").and_then(Value::as_object).unwrap_or(obj);
+        let id = mem
+            .get("id")
+            .or_else(|| obj.get("id"))
+            .and_then(Value::as_i64);
+        let raw_label = mem
             .get("label")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let raw_content = obj
+        let raw_content = mem
             .get("content")
             .and_then(Value::as_str)
             .unwrap_or("");
@@ -3051,15 +3085,18 @@ fn format_maze_memories(raw: &str) -> Option<String> {
             (None, _) => String::new(),
         };
 
-        let body = if let Some(after_u) = body_src.strip_prefix("=== USER ===")
-            && let Some((user_part, asst_part)) = after_u.split_once("=== ASSISTANT ===")
-        {
-            let u = clip_chars(&collapse_ws(user_part), 90);
-            let a = collapse_ws(asst_part);
-            if a.is_empty() {
-                format!("“{u}”")
+        let body = if let Some(after_u) = body_src.strip_prefix("=== USER ===") {
+            if let Some((user_part, asst_part)) = after_u.split_once("=== ASSISTANT ===") {
+                let u = clip_chars(&collapse_ws(user_part), 90);
+                let a = collapse_ws(asst_part);
+                if a.is_empty() {
+                    format!("“{u}”")
+                } else {
+                    format!("“{u}” → {a}")
+                }
             } else {
-                format!("“{u}” → {a}")
+                let u = clip_chars(&collapse_ws(after_u), 90);
+                format!("“{u}”")
             }
         } else if let Some(after_r) = body_src.strip_prefix("=== REASONING ===") {
             collapse_ws(after_r)
@@ -3105,7 +3142,16 @@ fn summarize_tool_result(name: &str, ok: bool, raw: &str) -> String {
     };
     match name {
         "mazemaker_recall" | "mazemaker_browse" | "mazemaker_get" | "mazemaker_think" => {
-            if let Some(arr) = v.as_array() {
+            let items: Option<&[Value]> = match &v {
+                Value::Array(arr) => Some(arr.as_slice()),
+                Value::Object(map) => map
+                    .get("memories")
+                    .or_else(|| map.get("results"))
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice),
+                _ => None,
+            };
+            if let Some(arr) = items {
                 let real: Vec<&Value> = arr
                     .iter()
                     .filter(|item| {
@@ -3113,6 +3159,7 @@ fn summarize_tool_result(name: &str, ok: bool, raw: &str) -> String {
                             !(o.contains_key("_hint")
                                 && !o.contains_key("id")
                                 && !o.contains_key("content"))
+                                && o.get("found").and_then(Value::as_bool) != Some(false)
                         })
                     })
                     .collect();
@@ -3121,8 +3168,12 @@ fn summarize_tool_result(name: &str, ok: bool, raw: &str) -> String {
                     .iter()
                     .take(3)
                     .map(|item| {
-                        let id = item.get("id").and_then(Value::as_i64);
-                        let label = item
+                        let mem = item.get("memory").unwrap_or(item);
+                        let id = mem
+                            .get("id")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_i64);
+                        let label = mem
                             .get("label")
                             .and_then(Value::as_str)
                             .map(|l| clip_chars(l, 28));
@@ -4596,6 +4647,8 @@ fn start_user_turn(state: &mut TuiState, prompt: String, cmd_tx: &mpsc::Sender<U
     state.busy = true;
     state.busy_since = Some(Instant::now());
     state.turn_chars = 0;
+    state.current_iter = 0;
+    state.turn_tool_calls = 0;
     state.status_note = "sending...".to_owned();
     let _ = cmd_tx.send(UiCmd::Send(prompt));
 }
@@ -5374,5 +5427,87 @@ mod tests {
             .join("\n");
         assert!(out_text.contains("output line 20"), "got:\n{out_text}");
         assert!(!out_text.contains("output line 1\n") && out_text != "output line 1");
+    }
+
+    #[test]
+    fn turn_step_and_tool_calls_track_live_max_turns() {
+        let info = RuntimeInfo {
+            desktop_ready: false,
+            maze_ready: false,
+            maze_client: None,
+            catalogue: Arc::new(Catalogue::empty()),
+            mcp_tools: 0,
+            cron_jobs: 0,
+            read_only: false,
+            subagents: new_subagent_store(),
+        };
+        let mut st = TuiState::new(
+            "m".to_owned(),
+            "http://x/v1".to_owned(),
+            String::new(),
+            info,
+            vec![],
+            None,
+            std::env::temp_dir().join("ariadne-tui-turn-sessions"),
+            std::env::temp_dir().join("ariadne-tui-turn-cron"),
+            std::env::temp_dir().join("ariadne-tui-turn-gateway"),
+            std::env::temp_dir().join("ariadne-tui-turn-history.txt"),
+            AriadneHome::new(std::env::temp_dir().join("ariadne-tui-turn-home")),
+            Config::default(),
+            None,
+            false,
+            102_400,
+        );
+        let (tx, _rx) = mpsc::channel();
+        let interrupt = AtomicBool::new(false);
+        let confirm = AtomicBool::new(false);
+        let mut quit = false;
+
+        st.current_iter = 9;
+        st.turn_tool_calls = 7;
+        start_user_turn(&mut st, "inspect".to_owned(), &tx);
+        assert_eq!(st.current_iter, 0);
+        assert_eq!(st.turn_tool_calls, 0);
+
+        st.apply_agent_event(AgentEvent::TurnStarted { iteration: 3 });
+        assert_eq!(st.current_iter, 3);
+        assert_eq!(st.status_note, "step 3/64");
+
+        st.apply_agent_event(AgentEvent::ToolCall {
+            id: "call_1".to_owned(),
+            name: "read_file".to_owned(),
+            arguments: "{}".to_owned(),
+        });
+        assert_eq!(st.turn_tool_calls, 1);
+
+        st.input.insert_str("/turns 128");
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            120,
+            &tx,
+            &interrupt,
+            &confirm,
+            &mut quit,
+        );
+        assert_eq!(st.max_turns, 128);
+
+        st.apply_agent_event(AgentEvent::TurnStarted { iteration: 4 });
+        assert_eq!(st.current_iter, 4);
+        assert_eq!(st.status_note, "step 4/128");
+    }
+
+    #[test]
+    fn formats_mazemaker_get_results_without_raw_json_or_user_marker() {
+        let raw = r#"{"count": 2, "results": [{"id": 74592, "found": true, "memory": {"id": 74592, "label": "auto:turn:1798411366", "content": "=== USER ===\nlooks good, 1 more test"}}, {"id": 74591, "found": false}]}"#;
+        let formatted = format_maze_memories(raw).expect("formatted mazemaker_get");
+        assert_eq!(formatted, "#74592 auto:turn:1798411366  “looks good, 1 more test”");
+        assert!(!formatted.contains("=== USER ==="));
+        assert!(!formatted.contains("{\"count\""));
+
+        let summary = summarize_tool_result("mazemaker_get", true, raw);
+        assert_eq!(summary, "1 memory: #74592 auto:turn:1798411366");
+        assert!(!summary.contains("=== USER ==="));
+        assert!(!summary.contains("{\"count\""));
     }
 }

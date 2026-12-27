@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.9] - 2026-12-28
+
+### Added
+- **Upstream-aligned `config.yaml` schema**: added `display`, `logging`, `context`, `compression`, `tool_output`, and `command_denylist` sections, upstream key aliases (`agent.max_turns`, `agent.reasoning_effort`, `memory.turn_recall`, top-level `mcp_servers`), `DD_VERBOSE`/`DD_LOG`/`DD_FAST_LAYER` env overrides, wired `display.*` defaults in `TuiState::new`, and refreshed `examples/config.yaml` and `PLAN.md`.
+
+### Fixed
+- **Responsive Markdown tables on resize**: added `render_markdown_with_blocks_width` + `wrap_cell_text` so wide tables shrink columns to fit `inner_w` and wrap cells onto multi-line rows without breaking `│` borders.
+- **Live `step/max_turns` & per-turn tool calls**: replaced hardcoded `/ 64 calls` in the right sidebar with live `{current_iter}/{max_turns} · {turn_tool_calls} calls` and added live `step/max_turns` + `max` indicator to the bottom status bar.
+- **Clean `mazemaker_get` formatting**: unwrapped `results[].memory`, skipped `found: false`, and stripped standalone `=== USER ===` markers in both `format_maze_memories` and `summarize_tool_result` (162 workspace tests).
+
 ## [1.3.8] - 2026-12-28
 
 ### Changed

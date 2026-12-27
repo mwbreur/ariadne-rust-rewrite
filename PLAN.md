@@ -90,7 +90,7 @@ Planned future crates (added when their milestone begins):
 - [x] Minimal runnable `ariadne` CLI (`--version`, `--help`, `status`, `desktop-ping`)
 
 ### Phase 1 — Core MVP (Target: 3–5 weeks)
-- [x] YAML config loader (`examples/config.yaml` compatible) + `--home` / `DD_HOME` resolution + env overrides (`DD_*`, `DESKTOPD_*`) + `~` expansion
+- [x] YAML config loader (`examples/config.yaml` compatible with upstream `ITERFORM/Ariadne` schema: `display`, `logging`, `context`, `compression`, `tool_output`, `command_denylist`, plus aliases `agent.max_turns`, `agent.reasoning_effort`, `memory.turn_recall`, and top-level `mcp_servers`) + `--home` / `DD_HOME` resolution + env overrides (`DD_*`, `DESKTOPD_*`) + `~` expansion
 - [x] OpenAI-compatible `/v1` streaming client (`reqwest` with `rustls`) + SSE accumulator + retry classification
 - [x] Single `Agent::run` loop shared by TUI and headless mode
 - [x] Core tools with Windows + Linux parity:
