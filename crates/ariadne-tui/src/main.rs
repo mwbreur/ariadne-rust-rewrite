@@ -34,6 +34,7 @@ struct CliOverrides {
     no_vision: bool,
     read_only: bool,
     confirm: bool,
+    open: bool,
 }
 
 enum Command {
@@ -43,6 +44,7 @@ enum Command {
     Tui,
     Ask(String),
     Serve(String),
+    Web(Option<String>),
     Init { force: bool },
     Status,
     Doctor,
@@ -65,6 +67,7 @@ fn print_help() {
          \n\
          COMMANDS:\n\
          \ttui             Start the interactive TUI (default when stdin is a TTY)\n\
+         \tweb [ADDR|PORT] Start Web Mission Control (default 127.0.0.1:8090) and open browser\n\
          \task <PROMPT>    Run one turn headlessly (streams to stdout)\n\
          \t-p <PROMPT>     Alias for `ask`\n\
          \tstatus          Show resolved runtime home, config, and pod defaults\n\
@@ -87,6 +90,7 @@ fn print_help() {
          \t--api-key KEY     Override model.api_key\n\
          \t--resume ID       Resume a saved session in the TUI\n\
          \t--serve ADDR      Run OpenAI-compatible HTTP API on ADDR (supports stream:true SSE)\n\
+         \t--open            Open the Web Mission Control UI in the default browser (--serve)\n\
          \t--serve-key KEY   Optional Bearer token required by --serve\n\
          \t--desktop         Enable desktopd tools (requires READY health check)\n\
          \t--read-only       Disable mutating tools (fs/shell/cron/maze/desktop)\n\
@@ -120,6 +124,7 @@ fn parse_args() -> (CliOverrides, Command) {
             "--serve" if cmd.is_none() => {
                 cmd = Some(Command::Serve(need_value("--serve", &mut args)));
             }
+            "--open" => ov.open = true,
             "--desktop" => ov.desktop = true,
             "--read-only" => ov.read_only = true,
             "--confirm" => ov.confirm = true,
@@ -127,6 +132,31 @@ fn parse_args() -> (CliOverrides, Command) {
             "-h" | "--help" | "help" => return (ov, Command::Help),
             "-V" | "--version" | "version" => return (ov, Command::Version),
             "tui" if cmd.is_none() => cmd = Some(Command::Tui),
+            "web" if cmd.is_none() => {
+                let mut rest = args.peekable();
+                let mut target = None;
+                let mut leftovers = Vec::new();
+                if let Some(first) = rest.next() {
+                    if first.starts_with('-') {
+                        leftovers.push(first);
+                    } else {
+                        target = Some(first);
+                    }
+                }
+                for a in leftovers.into_iter().chain(rest) {
+                    match a.as_str() {
+                        "--desktop" => ov.desktop = true,
+                        "--read-only" => ov.read_only = true,
+                        "--no-vision" => ov.no_vision = true,
+                        "--open" => ov.open = true,
+                        other => {
+                            eprintln!("ariadne: unexpected argument '{other}' (run with --help)");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                return (ov, Command::Web(target));
+            }
             "status" if cmd.is_none() => cmd = Some(Command::Status),
             "init" if cmd.is_none() => {
                 let force = args.any(|a| a == "--force");
@@ -824,7 +854,13 @@ fn main() {
         Command::Serve(addr) => {
             let cfg = load_config(&home, &ov);
             let key = ov.serve_key.as_deref().unwrap_or("");
-            serve::run_serve(&home, &cfg, &addr, key)
+            serve::run_serve(&home, &cfg, &addr, key, ov.open, false)
+        }
+        Command::Web(target) => {
+            let cfg = load_config(&home, &ov);
+            let key = ov.serve_key.as_deref().unwrap_or("");
+            let addr = serve::resolve_web_bind(target.as_deref());
+            serve::run_serve(&home, &cfg, &addr, key, true, true)
         }
         Command::Tui => {
             let cfg = load_config(&home, &ov);

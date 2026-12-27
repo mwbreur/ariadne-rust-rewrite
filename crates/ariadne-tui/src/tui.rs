@@ -93,6 +93,7 @@ const SLASH_COMMANDS: &[&str] = &[
     "/tab",
     "/tools",
     "/verbose",
+    "/web",
 ];
 
 fn load_history(path: &Path) -> Vec<String> {
@@ -531,6 +532,7 @@ enum SlashCmd {
     Verbose(Option<String>),
     Skin(Option<String>),
     Maze(String),
+    Web(Option<String>),
     Quit,
 }
 
@@ -570,6 +572,7 @@ fn parse_slash(raw: &str) -> Option<SlashCmd> {
         "/verbose" => Some(SlashCmd::Verbose(arg.map(str::to_owned))),
         "/skin" => Some(SlashCmd::Skin(arg.map(str::to_owned))),
         "/maze" => arg.map(|q| SlashCmd::Maze(q.to_owned())),
+        "/web" => Some(SlashCmd::Web(arg.map(str::to_owned))),
         "/quit" | "/exit" => Some(SlashCmd::Quit),
         _ => None,
     }
@@ -655,6 +658,9 @@ struct TuiState {
     cron_dir: std::path::PathBuf,
     gateway_dir: std::path::PathBuf,
     history_path: std::path::PathBuf,
+    home: AriadneHome,
+    cfg: Config,
+    web_url: Option<String>,
 }
 
 impl TuiState {
@@ -670,6 +676,8 @@ impl TuiState {
         cron_dir: std::path::PathBuf,
         gateway_dir: std::path::PathBuf,
         history_path: std::path::PathBuf,
+        home: AriadneHome,
+        cfg: Config,
         resumed: Option<&Session>,
         confirm_mode: bool,
         n_ctx: u64,
@@ -781,6 +789,9 @@ impl TuiState {
             cron_dir,
             gateway_dir,
             history_path,
+            home,
+            cfg,
+            web_url: None,
         }
     }
 
@@ -2435,6 +2446,7 @@ impl TuiState {
                 Line::from("  /effort [level]  /skills [q]  /cron [...]  /gateway [...]"),
                 Line::from("  /sessions  /resume <id>  /reasoning [hide|tail|full]  /verbose"),
                 Line::from("  /skin [name]  /learn  /pin <note>  /maze <q>  /copy  /save <path>"),
+                Line::from("  /web [port]  /clear  /quit"),
                 Line::raw(""),
                 Line::from(Span::styled(
                     "Press F5 or Esc to close",
@@ -2966,6 +2978,8 @@ pub fn run_tui(
         home.cron(),
         home.gateway(),
         home.state().join("history.txt"),
+        home.clone(),
+        cfg.clone(),
         resume_session.as_ref(),
         confirm,
         n_ctx,
@@ -3280,7 +3294,7 @@ fn handle_key(
             if let Some(sc) = parse_slash(trimmed) {
                 match sc {
                     SlashCmd::Help => state.entries.push(Entry::Notice(
-                        "Commands: /help (or F5), F1–F4 / Alt+1–4 / /tab <chat|cpp|agents|options>, /doctor, /status, /context, /tools, /model [name], /effort [level], /confirm, /compact, /plan [show|clear|<text>], /rebase [note], /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|sable|slate|amber|mint|graphite|paper] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /verbose [off|normal|on], /clear (/new), /quit"
+                        "Commands: /help (or F5), F1–F4 / Alt+1–4 / /tab <chat|cpp|agents|options>, /web [port], /doctor, /status, /context, /tools, /model [name], /effort [level], /confirm, /compact, /plan [show|clear|<text>], /rebase [note], /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|sable|slate|amber|mint|graphite|paper] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /verbose [off|normal|on], /clear (/new), /quit"
                             .to_owned(),
                     )),
                     SlashCmd::Doctor => {
@@ -3857,6 +3871,42 @@ fn handle_key(
                             ));
                         }
                     }
+                    SlashCmd::Web(arg) => {
+                        if arg.is_none()
+                            && let Some(ref url) = state.web_url
+                        {
+                            match crate::serve::open_browser(url) {
+                                Ok(()) => state.entries.push(Entry::Notice(format!(
+                                    "opened Mission Control in browser: {url}"
+                                ))),
+                                Err(e) => state.entries.push(Entry::Error(format!(
+                                    "server running at {url}, but {e}"
+                                ))),
+                            }
+                        } else {
+                            let bind = crate::serve::resolve_web_bind(arg.as_deref());
+                            match crate::serve::spawn_serve_background(
+                                state.home.clone(),
+                                state.cfg.clone(),
+                                &bind,
+                                String::new(),
+                            ) {
+                                Ok(url) => {
+                                    state.web_url = Some(url.clone());
+                                    state.status_note = format!("web: {url}");
+                                    match crate::serve::open_browser(&url) {
+                                        Ok(()) => state.entries.push(Entry::Notice(format!(
+                                            "Mission Control running at {url} (opened in browser)"
+                                        ))),
+                                        Err(e) => state.entries.push(Entry::Notice(format!(
+                                            "Mission Control running at {url} ({e})"
+                                        ))),
+                                    }
+                                }
+                                Err(e) => state.entries.push(Entry::Error(e)),
+                            }
+                        }
+                    }
                     SlashCmd::Quit => *should_quit = true,
                 }
                 return;
@@ -4024,6 +4074,8 @@ mod tests {
             std::env::temp_dir().join("ariadne-tui-unit-cron"),
             std::env::temp_dir().join("ariadne-tui-unit-gateway"),
             std::env::temp_dir().join("ariadne-tui-unit-history.txt"),
+            AriadneHome::new(std::env::temp_dir().join("ariadne-tui-unit-home")),
+            Config::default(),
             None,
             false,
             102_400,
@@ -4115,6 +4167,8 @@ mod tests {
             std::env::temp_dir().join("ariadne-tui-tab-cron"),
             std::env::temp_dir().join("ariadne-tui-tab-gateway"),
             std::env::temp_dir().join("ariadne-tui-tab-history.txt"),
+            AriadneHome::new(std::env::temp_dir().join("ariadne-tui-tab-home")),
+            Config::default(),
             None,
             false,
             102_400,
@@ -4203,6 +4257,11 @@ mod tests {
             parse_slash("/tab options"),
             Some(SlashCmd::Tab(Some("options".to_owned())))
         );
+        assert_eq!(parse_slash("/web"), Some(SlashCmd::Web(None)));
+        assert_eq!(
+            parse_slash("/web 8095"),
+            Some(SlashCmd::Web(Some("8095".to_owned())))
+        );
     }
 
     #[test]
@@ -4256,6 +4315,8 @@ mod tests {
             std::env::temp_dir().join("ariadne-tui-mem-cron"),
             std::env::temp_dir().join("ariadne-tui-mem-gateway"),
             std::env::temp_dir().join("ariadne-tui-mem-history.txt"),
+            AriadneHome::new(std::env::temp_dir().join("ariadne-tui-mem-home")),
+            Config::default(),
             None,
             false,
             102_400,

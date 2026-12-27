@@ -1022,32 +1022,67 @@ fn maybe_save_session(home: &AriadneHome, cfg: &Config, body: &Value, messages: 
     let _ = save_session(&home.sessions(), &session);
 }
 
-/// Run the HTTP server until killed.
-pub fn run_serve(home: &AriadneHome, cfg: &Config, bind_addr: &str, api_key: &str) -> i32 {
-    let listener = match TcpListener::bind(bind_addr) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("ariadne --serve: cannot bind '{bind_addr}': {e}");
-            return 1;
-        }
+/// Open `url` in the system default web browser (Windows & Linux).
+pub fn open_browser(url: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    #[cfg(windows)]
+    let res = Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    #[cfg(not(windows))]
+    let res = Command::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    res.map(|_| ()).map_err(|e| format!("failed to open browser: {e}"))
+}
+
+fn browser_url_for(actual: &str) -> String {
+    let host = if let Some(port) = actual.strip_prefix("0.0.0.0:") {
+        format!("127.0.0.1:{port}")
+    } else if let Some(port) = actual.strip_prefix("[::]:") {
+        format!("127.0.0.1:{port}")
+    } else {
+        actual.to_owned()
     };
+    format!("http://{host}/")
+}
+
+/// Normalize a user-supplied web bind spec (`None` → `127.0.0.1:8090`, `"8095"` → `127.0.0.1:8095`).
+pub fn resolve_web_bind(arg: Option<&str>) -> String {
+    match arg.map(str::trim).filter(|s| !s.is_empty()) {
+        None => "127.0.0.1:8090".to_owned(),
+        Some(s) if s.bytes().all(|b| b.is_ascii_digit()) => format!("127.0.0.1:{s}"),
+        Some(s) => s.to_owned(),
+    }
+}
+
+fn bind_listener(bind_addr: &str, fallback_port: bool) -> std::io::Result<TcpListener> {
+    match TcpListener::bind(bind_addr) {
+        Ok(l) => Ok(l),
+        Err(e) if fallback_port && e.kind() == std::io::ErrorKind::AddrInUse => {
+            TcpListener::bind("127.0.0.1:0")
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn serve_loop(
+    listener: TcpListener,
+    home: Arc<AriadneHome>,
+    cfg: Arc<Config>,
+    key: Arc<String>,
+    quiet: bool,
+) {
     let actual = listener
         .local_addr()
         .map(|a| a.to_string())
-        .unwrap_or_else(|_| bind_addr.to_owned());
-    println!("ariadne v{VERSION} serving OpenAI-compatible API on http://{actual}");
-    println!("  GET  http://{actual}/ (Web Mission Control UI)");
-    println!("  GET  http://{actual}/api/overview");
-    println!("  GET  http://{actual}/health");
-    println!("  GET  http://{actual}/v1/models");
-    println!("  POST http://{actual}/v1/chat/completions");
-    if !api_key.is_empty() {
-        println!("  auth: Bearer token required");
-    }
-
-    let home = Arc::new(home.clone());
-    let cfg = Arc::new(cfg.clone());
-    let key = Arc::new(api_key.to_owned());
+        .unwrap_or_default();
     let devices = Arc::new(DeviceStore::new(home.gateway()));
     let nonces = Arc::new(NonceCache::new());
     let logbook = Arc::new(Logbook::default_at(&home.logs()));
@@ -1066,15 +1101,21 @@ pub fn run_serve(home: &AriadneHome, cfg: &Config, bind_addr: &str, api_key: &st
         match res {
             Ok(Ok(n)) if n > 0 => {
                 cron_log.info("cron", &format!("executed {n} due cron job(s)"));
-                eprintln!("ariadne --serve: executed {n} due cron job(s)");
+                if !quiet {
+                    eprintln!("ariadne --serve: executed {n} due cron job(s)");
+                }
             }
             Ok(Err(e)) => {
                 cron_log.error("cron", &format!("cron error: {e}"));
-                eprintln!("ariadne --serve: cron error: {e}");
+                if !quiet {
+                    eprintln!("ariadne --serve: cron error: {e}");
+                }
             }
             Err(_) => {
                 cron_log.error("cron", "cron ticker caught panic");
-                eprintln!("ariadne --serve: cron ticker caught panic");
+                if !quiet {
+                    eprintln!("ariadne --serve: cron ticker caught panic");
+                }
             }
             _ => {}
         }
@@ -1106,6 +1147,74 @@ pub fn run_serve(home: &AriadneHome, cfg: &Config, bind_addr: &str, api_key: &st
             live.fetch_sub(1, Ordering::AcqRel);
         }
     }
+}
+
+/// Spawn the Mission Control HTTP server in a background thread (for TUI `/web`).
+/// Automatically falls back to an ephemeral port if `bind_addr` is already in use.
+pub fn spawn_serve_background(
+    home: AriadneHome,
+    cfg: Config,
+    bind_addr: &str,
+    api_key: String,
+) -> Result<String, String> {
+    let listener = bind_listener(bind_addr, true)
+        .map_err(|e| format!("cannot bind '{bind_addr}': {e}"))?;
+    let actual = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| bind_addr.to_owned());
+    let url = browser_url_for(&actual);
+    let home = Arc::new(home);
+    let cfg = Arc::new(cfg);
+    let key = Arc::new(api_key);
+    thread::Builder::new()
+        .name("ariadne-web".to_owned())
+        .spawn(move || serve_loop(listener, home, cfg, key, true))
+        .map_err(|e| format!("failed to spawn web server: {e}"))?;
+    Ok(url)
+}
+
+/// Run the HTTP server until killed.
+pub fn run_serve(
+    home: &AriadneHome,
+    cfg: &Config,
+    bind_addr: &str,
+    api_key: &str,
+    open_in_browser: bool,
+    fallback_port: bool,
+) -> i32 {
+    let listener = match bind_listener(bind_addr, fallback_port) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("ariadne --serve: cannot bind '{bind_addr}': {e}");
+            return 1;
+        }
+    };
+    let actual = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| bind_addr.to_owned());
+    let url = browser_url_for(&actual);
+    println!("ariadne v{VERSION} serving OpenAI-compatible API on http://{actual}");
+    println!("  GET  {url} (Web Mission Control UI)");
+    println!("  GET  http://{actual}/api/overview");
+    println!("  GET  http://{actual}/health");
+    println!("  GET  http://{actual}/v1/models");
+    println!("  POST http://{actual}/v1/chat/completions");
+    if !api_key.is_empty() {
+        println!("  auth: Bearer token required");
+    }
+    if open_in_browser && let Err(e) = open_browser(&url) {
+        eprintln!("ariadne: {e}");
+    }
+
+    serve_loop(
+        listener,
+        Arc::new(home.clone()),
+        Arc::new(cfg.clone()),
+        Arc::new(api_key.to_owned()),
+        false,
+    );
     0
 }
 
@@ -1612,6 +1721,32 @@ mod tests {
         assert!(desk_off.starts_with("HTTP/1.1 400 Bad Request"));
 
         server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&home_dir);
+    }
+
+    #[test]
+    fn spawn_serve_background_binds_and_serves_health() {
+        assert_eq!(resolve_web_bind(None), "127.0.0.1:8090");
+        assert_eq!(resolve_web_bind(Some("8095")), "127.0.0.1:8095");
+        assert_eq!(resolve_web_bind(Some("0.0.0.0:9001")), "0.0.0.0:9001");
+        assert_eq!(browser_url_for("0.0.0.0:8090"), "http://127.0.0.1:8090/");
+
+        let mut cfg = Config::default();
+        cfg.memory.mazemaker_url.clear();
+        cfg.desktop.enabled = false;
+        let home_dir = std::env::temp_dir().join(format!(
+            "ariadne-serve-bg-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home_dir);
+        let home = AriadneHome::new(&home_dir);
+
+        let url = spawn_serve_background(home, cfg, "127.0.0.1:0", String::new()).unwrap();
+        let addr_str = url.trim_start_matches("http://").trim_end_matches('/');
+        let addr: std::net::SocketAddr = addr_str.parse().unwrap();
+        let resp = send_raw(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp.contains("\"status\":\"ok\""));
         let _ = std::fs::remove_dir_all(&home_dir);
     }
 }
