@@ -7,11 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.5] - 2026-12-27
+
 ### Changed
-- Corrected cron parity documentation: scheduler CRUD and local persistence are useful partial parity, not full equivalence with upstream provider routing, pre-run scripts, skills injection, silent output, tick/turn arbitration, or watchdog behavior.
+- Corrected cron parity documentation (PR `#8`, `6d1ce93`): scheduler CRUD and local persistence are useful partial parity, not full equivalence with upstream provider routing, pre-run scripts, skills injection, silent output, tick/turn arbitration, or watchdog behavior.
 
 ### Fixed
-- Cron execution now reports required output/session/learning-ledger persistence failures and records bookkeeping failures as unsuccessful runs instead of silently discarding them.
+- Cron execution now reports required output/session/learning-ledger persistence failures and records bookkeeping failures as unsuccessful runs instead of silently discarding them (PR `#7`, `d4649e7`).
+
+### Testing
+- Added `app::tests::run_due_cron_jobs_surfaces_partial_persistence_failure` (`fac02db`) to verify partial persistence failures are surfaced and recorded (152 total workspace tests).
 
 ## [1.3.4] - 2026-12-27
 
