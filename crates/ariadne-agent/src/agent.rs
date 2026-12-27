@@ -28,6 +28,7 @@ pub enum AgentEvent {
     Retry { attempt: usize, wait_ms: u64, reason: String },
     Metrics(CallMetrics),
     MemoryRecalled { chars: usize, summary: String },
+    Steered(Vec<String>),
     WindowAdjusted { window: i64 },
     Finished { iterations: usize },
     Interrupted,
@@ -56,6 +57,7 @@ impl Default for AgentOptions {
 }
 
 pub type RecallHook = Box<dyn Fn(&str) -> Option<String> + Send>;
+pub type SteerHook = Box<dyn Fn() -> Vec<String> + Send>;
 pub type SoakHook = Box<dyn Fn(&str, &str) + Send>;
 pub type ApprovalHook = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
@@ -66,6 +68,7 @@ pub struct Agent {
     opts: AgentOptions,
     interrupt: Arc<AtomicBool>,
     recall_hook: Option<RecallHook>,
+    steer_hook: Option<SteerHook>,
     soak_hook: Option<SoakHook>,
     approval_hook: Option<ApprovalHook>,
 }
@@ -209,6 +212,7 @@ impl Agent {
             opts,
             interrupt: Arc::new(AtomicBool::new(false)),
             recall_hook: None,
+            steer_hook: None,
             soak_hook: None,
             approval_hook: None,
         }
@@ -217,6 +221,11 @@ impl Agent {
     /// Attach an optional turn-start memory recall hook (e.g. MazeMaker).
     pub fn set_recall_hook(&mut self, hook: RecallHook) {
         self.recall_hook = Some(hook);
+    }
+
+    /// Attach an optional mid-turn steering hook pulled at tool-round boundaries.
+    pub fn set_steer_hook(&mut self, hook: SteerHook) {
+        self.steer_hook = Some(hook);
     }
 
     /// Attach an optional post-turn background memory soak hook `(prompt, reply)`.
@@ -277,6 +286,15 @@ impl Agent {
     /// Update the outgoing `reasoning_effort` ladder level.
     pub fn set_reasoning_effort(&mut self, effort: String) {
         self.llm.set_reasoning_effort(effort);
+    }
+
+    /// Update the maximum tool-call iterations per user turn (clamped 1..=256).
+    pub fn set_max_iterations(&mut self, max: usize) {
+        self.opts.max_iterations = max.clamp(1, 256);
+    }
+
+    pub fn max_iterations(&self) -> usize {
+        self.opts.max_iterations
     }
 
     /// Rough token estimate for the current tape window.
@@ -376,6 +394,17 @@ impl Agent {
             if self.interrupted() {
                 sink(AgentEvent::Interrupted);
                 return RunOutcome::Interrupted;
+            }
+            if iteration > 1
+                && let Some(hook) = &self.steer_hook
+            {
+                let folded = hook();
+                if !folded.is_empty() {
+                    for p in &folded {
+                        self.tape.push(Message::user(p.clone()));
+                    }
+                    sink(AgentEvent::Steered(folded));
+                }
             }
             if self.tape.keep_within() {
                 sink(AgentEvent::WindowAdjusted { window: self.tape.window() });
@@ -815,5 +844,32 @@ mod tests {
         assert_eq!(agent.transcript()[0].content, "sys");
         assert!(agent.transcript()[1].content.contains("plan: ship it"));
         assert_eq!(agent.transcript().last().unwrap().content, "second reply");
+    }
+
+    #[test]
+    fn steer_hook_injects_user_prompts_between_tool_rounds() {
+        let queued = Arc::new(Mutex::new(vec!["focus on tests only".to_owned()]));
+        let q_hook = Arc::clone(&queued);
+        let llm = FakeLlm::boxed(vec![
+            Ok(call("echo", r#"{"text":"step1"}"#)),
+            Ok(Message::assistant("steered reply")),
+        ]);
+        let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
+        agent.set_steer_hook(Box::new(move || {
+            let mut g = q_hook.lock().unwrap();
+            std::mem::take(&mut *g)
+        }));
+
+        let mut steered_ev = None;
+        let outcome = agent.run("initial task", &mut |ev| {
+            if let AgentEvent::Steered(v) = ev {
+                steered_ev = Some(v);
+            }
+        });
+        assert_eq!(outcome, RunOutcome::Finished);
+        assert_eq!(steered_ev, Some(vec!["focus on tests only".to_owned()]));
+        let roles: Vec<&str> = agent.transcript().iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool", "user", "assistant"]);
+        assert_eq!(agent.transcript()[4].content, "focus on tests only");
     }
 }

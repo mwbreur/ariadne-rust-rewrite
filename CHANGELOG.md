@@ -5,6 +5,13 @@ All notable changes to `ariadne-rust-rewrite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-27
+
+### Added
+- **Mid-turn steering & automatic prompt queue** (matching upstream `ITERFORM/Ariadne` `dd_tui.cpp`): prompts entered while Ariadne is busy are queued (`queued: N · esc interrupts` on the prompt box border), steered into the active turn at the next tool-round boundary (`AgentEvent::Steered`), or started automatically when the turn finishes; `Esc`, `Ctrl+C`, and `/interrupt` clear any pending queue.
+- **Slash commands**: `/retry` (re-run last prompt), `/interrupt` (stop turn and clear queue), `/turns [1..=256]` (adjust max tool-call iterations live), and `/mcp` (list configured MCP servers and live tool count).
+- **Provider setup guide**: added [`docs/SETUP.md`](docs/SETUP.md) (featuring `ITERFORM/limbo` + MazeMaker first, plus copy-paste configs for llama.cpp, Ollama, LM Studio, vLLM, OpenRouter, and OpenAI-compatible endpoints) and linked it from `README.md`.
+
 ## [1.3.0] - 2026-12-27
 
 ### Added

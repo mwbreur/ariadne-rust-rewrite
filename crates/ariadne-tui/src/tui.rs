@@ -1,12 +1,13 @@
 //! Interactive `ratatui` TUI with syntax-highlighted Markdown, live telemetry
 //! sidebar, switchable skins, clipboard copy, transcript export, and MazeMaker.
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -74,8 +75,10 @@ const SLASH_COMMANDS: &[&str] = &[
     "/exit",
     "/gateway",
     "/help",
+    "/interrupt",
     "/learn",
     "/maze",
+    "/mcp",
     "/model",
     "/new",
     "/pin",
@@ -84,6 +87,7 @@ const SLASH_COMMANDS: &[&str] = &[
     "/reasoning",
     "/rebase",
     "/resume",
+    "/retry",
     "/save",
     "/sessions",
     "/sidebar",
@@ -92,6 +96,7 @@ const SLASH_COMMANDS: &[&str] = &[
     "/status",
     "/tab",
     "/tools",
+    "/turns",
     "/verbose",
     "/web",
 ];
@@ -130,6 +135,7 @@ enum UiCmd {
     Restore(Vec<Message>),
     SetModel(String),
     SetEffort(String),
+    SetMaxTurns(usize),
     Compact,
     Rebase(Option<String>),
     Reset,
@@ -506,6 +512,7 @@ impl InputState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SlashCmd {
     Help,
+    Interrupt,
     Clear,
     Compact,
     Context,
@@ -514,10 +521,13 @@ enum SlashCmd {
     Status,
     Sidebar,
     Learn,
+    Mcp,
     Pin(String),
     Plan(Option<String>),
     Rebase(Option<String>),
+    Retry,
     Tab(Option<String>),
+    Turns(Option<String>),
     Skills(Option<String>),
     Sessions,
     Resume(String),
@@ -546,6 +556,7 @@ fn parse_slash(raw: &str) -> Option<SlashCmd> {
     let arg = parts.next().map(str::trim).filter(|s| !s.is_empty());
     match head {
         "/help" => Some(SlashCmd::Help),
+        "/interrupt" => Some(SlashCmd::Interrupt),
         "/clear" | "/new" => Some(SlashCmd::Clear),
         "/compact" => Some(SlashCmd::Compact),
         "/context" => Some(SlashCmd::Context),
@@ -554,10 +565,13 @@ fn parse_slash(raw: &str) -> Option<SlashCmd> {
         "/status" => Some(SlashCmd::Status),
         "/sidebar" => Some(SlashCmd::Sidebar),
         "/learn" => Some(SlashCmd::Learn),
+        "/mcp" => Some(SlashCmd::Mcp),
         "/pin" => arg.map(|n| SlashCmd::Pin(n.to_owned())),
         "/plan" => Some(SlashCmd::Plan(arg.map(str::to_owned))),
         "/rebase" => Some(SlashCmd::Rebase(arg.map(str::to_owned))),
+        "/retry" => Some(SlashCmd::Retry),
         "/tab" => Some(SlashCmd::Tab(arg.map(str::to_owned))),
+        "/turns" => Some(SlashCmd::Turns(arg.map(str::to_owned))),
         "/skills" => Some(SlashCmd::Skills(arg.map(str::to_owned))),
         "/sessions" => Some(SlashCmd::Sessions),
         "/resume" => arg.map(|id| SlashCmd::Resume(id.to_owned())),
@@ -661,6 +675,9 @@ struct TuiState {
     home: AriadneHome,
     cfg: Config,
     web_url: Option<String>,
+    prompt_queue: Arc<Mutex<VecDeque<String>>>,
+    last_prompt: Option<String>,
+    max_turns: usize,
 }
 
 impl TuiState {
@@ -728,6 +745,7 @@ impl TuiState {
             .and_then(|s| Skin::parse(&s))
             .unwrap_or(Skin::Neural);
         let init_msgs = resumed.map_or(0, |s| s.messages.len());
+        let max_turns = cfg.agent.max_iterations;
         Self {
             entries,
             input,
@@ -792,6 +810,9 @@ impl TuiState {
             home,
             cfg,
             web_url: None,
+            prompt_queue: Arc::new(Mutex::new(VecDeque::new())),
+            last_prompt: None,
+            max_turns,
         }
     }
 
@@ -969,6 +990,20 @@ impl TuiState {
             AgentEvent::MemoryRecalled { chars, summary } => {
                 let text = format_maze_memories(&summary).unwrap_or(summary);
                 self.entries.push(Entry::Memory { chars, text });
+            }
+            AgentEvent::Steered(prompts) => {
+                let n = prompts.len();
+                for p in prompts {
+                    self.entries.push(Entry::User {
+                        text: p,
+                        clock: clock_hhmmss(),
+                    });
+                }
+                self.entries.push(Entry::Notice(format!(
+                    "steered · {n} prompt{} entered this turn",
+                    if n == 1 { "" } else { "s" }
+                )));
+                self.auto_scroll = true;
             }
             AgentEvent::WindowAdjusted { window } => {
                 self.entries.push(Entry::Notice(format!(
@@ -2267,7 +2302,16 @@ impl TuiState {
                 th.warn,
             )
         } else if self.busy {
-            (" esc interrupts ".to_owned(), th.dim)
+            let q_len = self
+                .prompt_queue
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len();
+            if q_len > 0 {
+                (format!(" queued: {q_len} · esc interrupts "), th.warn)
+            } else {
+                (" esc interrupts ".to_owned(), th.dim)
+            }
         } else {
             (String::new(), th.border)
         };
@@ -2446,7 +2490,7 @@ impl TuiState {
                 Line::from("  /effort [level]  /skills [q]  /cron [...]  /gateway [...]"),
                 Line::from("  /sessions  /resume <id>  /reasoning [hide|tail|full]  /verbose"),
                 Line::from("  /skin [name]  /learn  /pin <note>  /maze <q>  /copy  /save <path>"),
-                Line::from("  /web [port]  /clear  /quit"),
+                Line::from("  /web [port]  /retry  /interrupt  /turns [n]  /mcp  /clear  /quit"),
                 Line::raw(""),
                 Line::from(Span::styled(
                     "Press F5 or Esc to close",
@@ -2877,6 +2921,15 @@ pub fn run_tui(
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<UiCmd>();
     let (ev_tx, ev_rx) = mpsc::channel::<WorkerMsg>();
+    let prompt_queue: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+
+    {
+        let q_hook = Arc::clone(&prompt_queue);
+        agent.set_steer_hook(Box::new(move || {
+            let mut q = q_hook.lock().unwrap_or_else(|p| p.into_inner());
+            q.drain(..).collect()
+        }));
+    }
 
     if let Some(ref client) = info.maze_client {
         let mc = Arc::clone(client);
@@ -2935,6 +2988,9 @@ pub fn run_tui(
                 UiCmd::SetEffort(level) => {
                     agent.set_reasoning_effort(level);
                 }
+                UiCmd::SetMaxTurns(n) => {
+                    agent.set_max_iterations(n);
+                }
                 UiCmd::Compact => {
                     let (before, after, changed) = agent.compact();
                     let _ = ev_tx.send(WorkerMsg::Compacted { before, after, changed });
@@ -2985,6 +3041,7 @@ pub fn run_tui(
         n_ctx,
     );
     state.effort = cfg.model.reasoning_effort.clone();
+    state.prompt_queue = Arc::clone(&prompt_queue);
     let mut should_quit = false;
 
     while !should_quit {
@@ -3001,6 +3058,39 @@ pub fn run_tui(
                         state.status_note = "max iterations".to_owned();
                     }
                     state.persist_transcript(snapshot);
+                    if outcome == RunOutcome::Interrupted {
+                        let dropped = {
+                            let mut q = state
+                                .prompt_queue
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            let n = q.len();
+                            q.clear();
+                            n
+                        };
+                        if dropped > 0 {
+                            state.entries.push(Entry::Notice(format!(
+                                "cleared {dropped} queued prompt{}",
+                                if dropped == 1 { "" } else { "s" }
+                            )));
+                        }
+                    } else {
+                        let (next, left) = {
+                            let mut q = state
+                                .prompt_queue
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            (q.pop_front(), q.len())
+                        };
+                        if let Some(prompt) = next {
+                            start_user_turn(&mut state, prompt, &cmd_tx);
+                            if left > 0 {
+                                state.entries.push(Entry::Notice(format!(
+                                    "still queued ({left}) — the rest follow this turn"
+                                )));
+                            }
+                        }
+                    }
                 }
                 WorkerMsg::Compacted { before, after, changed } => {
                     state.est_tokens = after;
@@ -3164,6 +3254,7 @@ fn handle_key(
         KeyCode::Char('c') if ctrl => {
             if state.busy {
                 interrupt.store(true, Ordering::SeqCst);
+                clear_prompt_queue(state);
                 state.status_note = "interrupting...".to_owned();
             } else {
                 *should_quit = true;
@@ -3206,6 +3297,7 @@ fn handle_key(
                 state.show_help_modal = false;
             } else if state.busy {
                 interrupt.store(true, Ordering::SeqCst);
+                clear_prompt_queue(state);
                 state.status_note = "interrupting...".to_owned();
             }
         }
@@ -3294,9 +3386,66 @@ fn handle_key(
             if let Some(sc) = parse_slash(trimmed) {
                 match sc {
                     SlashCmd::Help => state.entries.push(Entry::Notice(
-                        "Commands: /help (or F5), F1–F4 / Alt+1–4 / /tab <chat|cpp|agents|options>, /web [port], /doctor, /status, /context, /tools, /model [name], /effort [level], /confirm, /compact, /plan [show|clear|<text>], /rebase [note], /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|sable|slate|amber|mint|graphite|paper] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /verbose [off|normal|on], /clear (/new), /quit"
+                        "Commands: /help (or F5), F1–F4 / Alt+1–4 / /tab <chat|cpp|agents|options>, /web [port], /retry, /interrupt, /turns [n], /mcp, /doctor, /status, /context, /tools, /model [name], /effort [level], /confirm, /compact, /plan [show|clear|<text>], /rebase [note], /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|sable|slate|amber|mint|graphite|paper] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /verbose [off|normal|on], /clear (/new), /quit"
                             .to_owned(),
                     )),
+                    SlashCmd::Interrupt => {
+                        if state.busy {
+                            interrupt.store(true, Ordering::SeqCst);
+                            clear_prompt_queue(state);
+                            state.status_note = "interrupting...".to_owned();
+                        } else {
+                            state.entries.push(Entry::Notice("nothing is running".to_owned()));
+                        }
+                    }
+                    SlashCmd::Retry => {
+                        if state.busy {
+                            state.entries.push(Entry::Notice(
+                                "/retry: a turn is running — /interrupt first, or wait for it".to_owned(),
+                            ));
+                        } else if let Some(prev) = state.last_prompt.clone() {
+                            start_user_turn(state, prev, cmd_tx);
+                        } else {
+                            state.entries.push(Entry::Notice(
+                                "/retry: nothing has been asked yet".to_owned(),
+                            ));
+                        }
+                    }
+                    SlashCmd::Turns(arg) => match arg {
+                        None => state.entries.push(Entry::Notice(format!(
+                            "max turns per prompt: {} (usage: /turns <1..=256>)",
+                            state.max_turns
+                        ))),
+                        Some(raw) => match raw.parse::<usize>() {
+                            Ok(n) if (1..=256).contains(&n) => {
+                                state.max_turns = n;
+                                let _ = cmd_tx.send(UiCmd::SetMaxTurns(n));
+                                state.entries.push(Entry::Notice(format!(
+                                    "max turns per prompt set to {n}"
+                                )));
+                            }
+                            _ => state.entries.push(Entry::Error(
+                                "usage: /turns <1..=256>".to_owned(),
+                            )),
+                        },
+                    },
+                    SlashCmd::Mcp => {
+                        if state.cfg.mcp.servers.is_empty() {
+                            state.entries.push(Entry::Notice(
+                                "mcp: no external MCP servers configured in config.yaml".to_owned(),
+                            ));
+                        } else {
+                            let mut lines = vec![format!(
+                                "mcp servers ({} total live tools):",
+                                state.mcp_tools
+                            )];
+                            for (name, sc) in &state.cfg.mcp.servers {
+                                let flag = if sc.enabled { "enabled" } else { "disabled" };
+                                lines.push(format!("  {name} [{flag}] {}", sc.url));
+                            }
+                            state.entries.push(Entry::Notice(lines.join("\n")));
+                        }
+                    }
                     SlashCmd::Doctor => {
                         let t0 = Instant::now();
                         let llm_line = match probe_models_endpoint(
@@ -3912,27 +4061,52 @@ fn handle_key(
                 return;
             }
             if state.busy {
-                state.entries.push(Entry::Notice(
-                    "Wait for the current turn to finish or press Esc to interrupt.".to_owned(),
-                ));
+                let n = {
+                    let mut q = state
+                        .prompt_queue
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    q.push_back(trimmed.to_owned());
+                    q.len()
+                };
+                state.status_note = format!("queued ({n})");
+                state.entries.push(Entry::Notice(format!(
+                    "queued ({n}) — enters this turn at its next round boundary, or runs next"
+                )));
+                state.auto_scroll = true;
                 return;
             }
-            state.entries.push(Entry::User {
-                text: trimmed.to_owned(),
-                clock: clock_hhmmss(),
-            });
-            state.auto_scroll = true;
-            state.busy = true;
-            state.busy_since = Some(Instant::now());
-            state.turn_chars = 0;
-            state.status_note = "sending...".to_owned();
-            let _ = cmd_tx.send(UiCmd::Send(trimmed.to_owned()));
+            start_user_turn(state, trimmed.to_owned(), cmd_tx);
         }
         KeyCode::Char(c) if !ctrl => {
             state.input.insert_char(c);
         }
         _ => {}
     }
+}
+
+fn clear_prompt_queue(state: &TuiState) -> usize {
+    let mut q = state
+        .prompt_queue
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let n = q.len();
+    q.clear();
+    n
+}
+
+fn start_user_turn(state: &mut TuiState, prompt: String, cmd_tx: &mpsc::Sender<UiCmd>) {
+    state.last_prompt = Some(prompt.clone());
+    state.entries.push(Entry::User {
+        text: prompt.clone(),
+        clock: clock_hhmmss(),
+    });
+    state.auto_scroll = true;
+    state.busy = true;
+    state.busy_since = Some(Instant::now());
+    state.turn_chars = 0;
+    state.status_note = "sending...".to_owned();
+    let _ = cmd_tx.send(UiCmd::Send(prompt));
 }
 
 #[cfg(test)]
@@ -4262,6 +4436,76 @@ mod tests {
             parse_slash("/web 8095"),
             Some(SlashCmd::Web(Some("8095".to_owned())))
         );
+        assert_eq!(parse_slash("/retry"), Some(SlashCmd::Retry));
+        assert_eq!(parse_slash("/interrupt"), Some(SlashCmd::Interrupt));
+        assert_eq!(
+            parse_slash("/turns 32"),
+            Some(SlashCmd::Turns(Some("32".to_owned())))
+        );
+        assert_eq!(parse_slash("/mcp"), Some(SlashCmd::Mcp));
+    }
+
+    #[test]
+    fn prompt_entered_while_busy_queues_and_esc_clears() {
+        let info = RuntimeInfo {
+            desktop_ready: false,
+            maze_ready: false,
+            maze_client: None,
+            catalogue: Arc::new(Catalogue::empty()),
+            mcp_tools: 0,
+            cron_jobs: 0,
+            read_only: false,
+        };
+        let mut st = TuiState::new(
+            "m".to_owned(),
+            "http://x/v1".to_owned(),
+            String::new(),
+            info,
+            vec![],
+            None,
+            std::env::temp_dir().join("ariadne-tui-q-sessions"),
+            std::env::temp_dir().join("ariadne-tui-q-cron"),
+            std::env::temp_dir().join("ariadne-tui-q-gateway"),
+            std::env::temp_dir().join("ariadne-tui-q-history.txt"),
+            AriadneHome::new(std::env::temp_dir().join("ariadne-tui-q-home")),
+            Config::default(),
+            None,
+            false,
+            102_400,
+        );
+        let (tx, _rx) = mpsc::channel();
+        let interrupt = AtomicBool::new(false);
+        let confirm = AtomicBool::new(false);
+        let mut quit = false;
+
+        st.busy = true;
+        st.input.insert_str("follow up question");
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            120,
+            &tx,
+            &interrupt,
+            &confirm,
+            &mut quit,
+        );
+        assert_eq!(
+            st.prompt_queue.lock().unwrap().front().map(String::as_str),
+            Some("follow up question")
+        );
+        assert!(st.status_note.contains("queued (1)"));
+
+        handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut st,
+            120,
+            &tx,
+            &interrupt,
+            &confirm,
+            &mut quit,
+        );
+        assert!(interrupt.load(Ordering::SeqCst));
+        assert!(st.prompt_queue.lock().unwrap().is_empty());
     }
 
     #[test]

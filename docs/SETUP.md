@@ -1,0 +1,224 @@
+# Connecting Ariadne to Your LLM & Memory Stack
+
+Ariadne was built **first and foremost** to run with **[`ITERFORM/limbo`](https://github.com/ITERFORM/limbo)** and **MazeMaker** — and it also works cleanly with any OpenAI-compatible `/v1` server (llama.cpp, Ollama, LM Studio, vLLM, OpenRouter, OpenAI, Groq, Together, DeepSeek).
+
+---
+
+## 1. Recommended Stack: `ITERFORM/limbo` + MazeMaker
+
+Ariadne is designed from the ground up around the ITERFORM ecosystem:
+
+- **[`ITERFORM/limbo`](https://github.com/ITERFORM/limbo)** — the primary inference stack. Connecting Ariadne to `limbo` (default `http://127.0.0.1:8080/v1`) unlocks:
+  - Automatic `/props` capability probing (vision support + KV pool `n_ctx` sizing)
+  - Prefix-stable KV cache reuse (`reuse %` telemetry in the TUI sidebar)
+  - Live `gen` and `prefill` `t/s` throughput gauges and sparkline
+  - Graceful context-window refusal parsing and epoch-bumping `/rebase`
+- **MazeMaker** — the persistent semantic memory graph (default `http://127.0.0.1:8765`). With MazeMaker connected, Ariadne adds:
+  - Automatic turn-start memory recall rendered in upstream row format (`#id thought/turn MM-DD HH:MM  “user” → assistant`)
+  - Redacted background post-turn soaking (`auto_soak`, disable with `DD_NO_SOAK=1`)
+  - Revisioned cross-session `/plan` ledger (`ariadne:plan:<session>:<rev>`)
+  - Live `nodes · edges` corpus counts in the sidebar
+  - Full read/write tools (`mazemaker_recall`, `mazemaker_get`, `mazemaker_think`, `mazemaker_browse`, `mazemaker_remember`)
+- **`ariadne-desktop` (`desktopd`)** *(optional)* — isolated Linux X11 desktop pod for grounded GUI actions and Web Mission Control's Live Desktop Preview. See [`docs/PODS.md`](PODS.md).
+
+### Default `config.yaml` (zero-config for `limbo` + MazeMaker on localhost)
+
+```yaml
+model:
+  base_url: "http://127.0.0.1:8080/v1"
+  name: "qwen4-35b-a3b-gsq-rco-iq2_s"
+  api_key: ""
+  vision: true
+
+memory:
+  mazemaker_url: "http://127.0.0.1:8765"
+  auto_recall: true
+  auto_soak: true
+```
+
+### Remote homelab / SSH tunnel
+
+If `limbo` and MazeMaker run on another machine, forward their ports locally and keep the default `127.0.0.1` URLs:
+
+```bash
+ssh -N \
+  -L 8080:127.0.0.1:8080 \
+  -L 8765:127.0.0.1:8765 \
+  user@your-llm-host
+```
+
+Verify everything is reachable:
+
+```bash
+# Linux / macOS
+./target/release/ariadne doctor
+
+# Windows (PowerShell)
+.\target\release\ariadne.exe doctor
+```
+
+---
+
+## 2. 60-Second Quick Setup
+
+1. Scaffold your config directory (`~/ariadne/` on Linux/macOS, `%USERPROFILE%\ariadne\` on Windows):
+   ```bash
+   ariadne init
+   ```
+2. Edit `config.yaml` using one of the templates below — or skip editing and pass `--base-url`, `--model`, and `--api-key` (or `DD_*` env vars).
+3. Test your connection:
+   ```bash
+   ariadne doctor
+   ```
+4. Launch the TUI (`ariadne`) or Web Mission Control (`ariadne web`).
+
+---
+
+## 3. Using Other LLM Backends
+
+Any endpoint implementing OpenAI's `/v1/chat/completions` (and optionally `/v1/models` and `/props`) works out of the box.
+
+### llama.cpp (`llama-server`)
+
+```yaml
+model:
+  base_url: "http://127.0.0.1:8080/v1"
+  name: "your-loaded-model"
+  api_key: ""
+  vision: true # auto-disabled if /props reports no vision support
+```
+
+### Ollama
+
+```yaml
+model:
+  base_url: "http://127.0.0.1:11434/v1"
+  name: "qwen2.5-coder:32b"
+  api_key: "ollama"
+  vision: false
+```
+
+Quick test without editing config:
+
+```bash
+ariadne --base-url http://127.0.0.1:11434/v1 --model qwen2.5-coder:32b --no-vision
+```
+
+### LM Studio
+
+Enable the Local Server in LM Studio (default port `1234`):
+
+```yaml
+model:
+  base_url: "http://127.0.0.1:1234/v1"
+  name: "loaded-model-identifier"
+  api_key: "lm-studio"
+  vision: false
+```
+
+### vLLM
+
+```yaml
+model:
+  base_url: "http://127.0.0.1:8000/v1"
+  name: "Qwen/Qwen2.5-Coder-32B-Instruct"
+  api_key: ""
+  vision: false
+```
+
+### OpenRouter
+
+Ariadne supports OpenRouter attribution headers, the reasoning effort ladder (`off`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`), and `model.extra` passthrough for provider routing:
+
+```yaml
+model:
+  base_url: "https://openrouter.ai/api/v1"
+  name: "anthropic/claude-sonnet-4"
+  api_key: "sk-or-v1-..."
+  vision: true
+  reasoning_effort: "medium"
+  referer: "https://github.com/mwbreur/ariadne-rust-rewrite"
+  app_title: "Ariadne"
+  extra:
+    provider:
+      allow_fallbacks: true
+```
+
+### OpenAI / Groq / Together / DeepSeek
+
+```yaml
+model:
+  base_url: "https://api.openai.com/v1" # or https://api.groq.com/openai/v1, https://api.deepseek.com/v1, etc.
+  name: "gpt-4.1"
+  api_key: "sk-..."
+  vision: true
+```
+
+> **Tip:** Prefer setting `DD_API_KEY` in your shell environment rather than committing keys to `config.yaml`.
+
+---
+
+## 4. Optional Integrations & Standalone Mode
+
+### Running without MazeMaker (standalone)
+
+If you don't run MazeMaker yet, clear `mazemaker_url` so Ariadne starts cleanly without memory probing:
+
+```yaml
+memory:
+  mazemaker_url: ""
+  auto_recall: false
+  auto_soak: false
+```
+
+*(You can still keep MazeMaker enabled for recall while disabling automatic turn soaking with `DD_NO_SOAK=1`.)*
+
+### Adding External MCP Servers
+
+```yaml
+mcp:
+  servers:
+    docs:
+      url: "http://127.0.0.1:9100/mcp"
+      headers:
+        Authorization: "Bearer ${DOCS_TOKEN}"
+      timeout_ms: 30000
+      enabled: true
+```
+
+### Connecting `desktopd`
+
+See [`docs/PODS.md`](PODS.md) for configuring `desktop.socket_path` (Linux Unix socket) or `desktop.tcp_addr` (Windows / SSH-forwarded TCP bridge).
+
+---
+
+## 5. Environment Variables & CLI Flags
+
+Environment variables override `config.yaml`; CLI flags override both.
+
+| Variable | Effect |
+|---|---|
+| `DD_HOME` | Override Ariadne home directory (default `~/ariadne`) |
+| `DD_BASE_URL` | Override `model.base_url` |
+| `DD_MODEL` | Override `model.name` |
+| `DD_API_KEY` | Override `model.api_key` |
+| `DD_REASONING_EFFORT` | Set `off` / `low` / `medium` / `high` / `xhigh` / `max` / `ultra` |
+| `DD_MAX_TURNS` | Override `agent.max_iterations` (default `64`) |
+| `DD_NO_SOAK` | Set to `1`/`true` to disable automatic post-turn MazeMaker soaking |
+| `DD_WIRE_ATTEMPTS` | Retry attempts on transient transport/429/5xx errors (default `3`) |
+| `DD_WIRE_BUDGET_MS` | Per-call retry budget in ms (default `60000`) |
+| `DD_WIRE_CAP_MS` | Max single `Retry-After` sleep in ms (default `300000`) |
+| `DD_WIRE_TOTAL_MS` | Total `Retry-After` wait budget in ms (default `240000`) |
+| `DESKTOPD_SOCKET` | Override Linux `desktopd` Unix socket path |
+| `DESKTOPD_TCP_ADDR` | Override `desktopd` TCP address (e.g. `127.0.0.1:9443`) |
+
+---
+
+## 6. Troubleshooting
+
+- **`connection failed` / refused port**: Run `ariadne doctor` to see which endpoint failed (`llm`, `maze`, `desktopd`). Check that your server is listening on the expected host/port (and includes `/v1` in `model.base_url`).
+- **Image/vision errors on text-only models**: Pass `--no-vision` or set `model.vision: false`. (For `limbo` / `llama.cpp`, `/props` auto-detects this.)
+- **Rate-limit waits too long or too short**: Tune `DD_WIRE_CAP_MS` and `DD_WIRE_TOTAL_MS`.
+- **Switch model or effort live inside the TUI**: Use `/model <name>` and `/effort <level>` without restarting.
+- **Safer execution on unfamiliar repos**: Launch with `--confirm` (prompts `[y/N]` before mutating tools) or `--read-only`.
+- **Windows port `19443` permission error (`os error 10013`)**: Windows Hyper-V/WSL reserves `19362–19461`; forward `127.0.0.1:9443 → remote:19443` and set `desktop.tcp_addr: "127.0.0.1:9443"`.

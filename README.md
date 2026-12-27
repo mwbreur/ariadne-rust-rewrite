@@ -17,7 +17,7 @@
 
 ---
 
-**Quick links:** [`PLAN.md`](PLAN.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`docs/PODS.md`](docs/PODS.md)
+**Quick links:** [`docs/SETUP.md`](docs/SETUP.md) · [`PLAN.md`](PLAN.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`docs/PODS.md`](docs/PODS.md)
 
 ## What is Ariadne (Rust)?
 
@@ -86,6 +86,8 @@ flowchart TB
 - **Security & reliability invariants**: tool-output secret redaction (PEM keys, `Bearer`, `sk-`, `ghp_`, `github_pat_`, `AKIA`, `xox*-`, `AIza`), canonicalized SSRF guard + `WebsitePolicy`, `ToolGate` (`--read-only` / `--confirm` / `tools.disabled`), constant-time Bearer token & device hash verification, and `NonceCache` replay defense.
 
 ## Quick Start
+
+> **Built for [`ITERFORM/limbo`](https://github.com/ITERFORM/limbo) + MazeMaker.** Ariadne works out of the box with `limbo` (`http://127.0.0.1:8080/v1`) and MazeMaker (`http://127.0.0.1:8765`), and also supports llama.cpp, Ollama, LM Studio, vLLM, OpenRouter, OpenAI, and any OpenAI-compatible `/v1` API — see **[`docs/SETUP.md`](docs/SETUP.md)** for copy-paste configs.
 
 ### Prebuilt Releases
 

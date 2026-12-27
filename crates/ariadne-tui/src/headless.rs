@@ -55,6 +55,7 @@ pub fn run_headless(home: &AriadneHome, cfg: &Config, prompt: &str) -> i32 {
         AgentEvent::MemoryRecalled { chars, .. } => {
             let _ = writeln!(stderr, "[maze] recalled {chars} chars");
         }
+        AgentEvent::Steered(_) => {}
         AgentEvent::WindowAdjusted { window } => {
             let _ = writeln!(stderr, "[tape] adjusted to fit window={window}");
         }
