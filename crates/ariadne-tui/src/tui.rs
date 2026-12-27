@@ -37,7 +37,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use serde_json::{Value, json};
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{RuntimeInfo, build_agent};
+use crate::app::{RuntimeInfo, SubagentStatus, SubagentStore, SubagentTile, build_agent};
 use crate::markdown::{Skin, Theme, render_markdown_with_blocks, tri_gradient_spans};
 
 const SIDEBAR_AUTO_MIN_WIDTH: u16 = 100;
@@ -814,6 +814,7 @@ struct TuiState {
     prompt_queue: Arc<Mutex<VecDeque<String>>>,
     last_prompt: Option<String>,
     max_turns: usize,
+    subagents: SubagentStore,
 }
 
 impl TuiState {
@@ -939,6 +940,7 @@ impl TuiState {
             pending_approval: None,
             mcp_tools: info.mcp_tools,
             cron_jobs: info.cron_jobs,
+            subagents: info.subagents,
             sessions_dir,
             cron_dir,
             gateway_dir,
@@ -1626,6 +1628,41 @@ impl TuiState {
                             format!("◂ {output}"),
                             if *ok { th.text } else { th.err },
                         ),
+                        None if name == "delegate_task" => {
+                            let running: Vec<SubagentTile> = self
+                                .subagents
+                                .lock()
+                                .map(|v| {
+                                    v.iter()
+                                        .filter(|t| t.status == SubagentStatus::Running)
+                                        .cloned()
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if running.is_empty() {
+                                ("◂ spawning subagent… · F3 for AGENTS".to_owned(), th.hot)
+                            } else {
+                                let first = &running[0];
+                                let elapsed = first.started_at.elapsed().as_secs_f32();
+                                let tool_seg = first
+                                    .current_tool
+                                    .as_deref()
+                                    .map(|t| format!(" ({t})"))
+                                    .unwrap_or_default();
+                                let count_word = if running.len() == 1 {
+                                    "1 subagent".to_owned()
+                                } else {
+                                    format!("{} subagents", running.len())
+                                };
+                                (
+                                    format!(
+                                        "◂ running {count_word} · #{} turn {}/{}{tool_seg} {elapsed:.1}s · F3 for AGENTS",
+                                        first.id, first.iteration, first.max_iterations
+                                    ),
+                                    th.hot,
+                                )
+                            }
+                        }
                         None => ("◂ …".to_owned(), th.muted),
                     };
                     let mut res_rows = Vec::new();
@@ -2158,7 +2195,11 @@ impl TuiState {
         let is_splash = self.entries.len() == 1 && matches!(self.entries[0], Entry::Welcome);
 
         // Build exact upstream top tab bar: ┤ ⟁ ARIADNE ├─┤ C++ ├─┤ AGENTS ├─┤ OPTIONS ├
-        let delegates_running = 0usize;
+        let delegates_running = self
+            .subagents
+            .lock()
+            .map(|v| v.iter().filter(|t| t.status == SubagentStatus::Running).count())
+            .unwrap_or(0);
         let tab_specs: [(Tab, String); 4] = [
             (Tab::Chat, "⟁ ARIADNE".to_owned()),
             (Tab::Cpp, "C++".to_owned()),
@@ -2188,6 +2229,11 @@ impl TuiState {
             title_spans.push(Span::styled("┤ ", b_st));
             if *t == self.tab {
                 title_spans.extend(tri_gradient_spans(label, th.border, th.title, th.gold, true));
+            } else if *t == Tab::Agents && delegates_running > 0 {
+                title_spans.push(Span::styled(
+                    label.clone(),
+                    Style::default().fg(th.hot).add_modifier(Modifier::BOLD),
+                ));
             } else {
                 title_spans.push(Span::styled(label.clone(), Style::default().fg(th.muted)));
             }
@@ -2316,34 +2362,155 @@ impl TuiState {
                 frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), main_inner);
             }
             Tab::Agents => {
-                let mut lines = vec![
-                    Line::from(Span::styled(
+                let mut tiles: Vec<SubagentTile> = self
+                    .subagents
+                    .lock()
+                    .map(|v| v.iter().rev().cloned().collect())
+                    .unwrap_or_default();
+                let total = tiles.len();
+                let running = tiles
+                    .iter()
+                    .filter(|t| t.status == SubagentStatus::Running)
+                    .count();
+                let layout = Layout::vertical([Constraint::Length(2), Constraint::Min(0)])
+                    .split(main_inner);
+                let header = vec![Line::from(vec![
+                    Span::styled(
                         "DELEGATED SUBAGENT LANES",
                         Style::default().fg(th.session_label).add_modifier(Modifier::BOLD),
-                    )),
-                    Line::raw(""),
-                ];
-                let delegates: Vec<_> = self
-                    .recent_tools
-                    .iter()
-                    .filter(|(n, _, _)| n == "delegate_task")
-                    .collect();
-                if delegates.is_empty() {
-                    lines.push(Line::from(Span::styled(
+                    ),
+                    Span::styled(
+                        format!(" · {running} running · {total} total · F1 chat"),
+                        Style::default().fg(th.muted),
+                    ),
+                ])];
+                frame.render_widget(Paragraph::new(header), layout[0]);
+
+                if tiles.is_empty() {
+                    let empty = Paragraph::new(Line::from(Span::styled(
                         "  no delegated subagents yet — ask Ariadne to use delegate_task",
                         Style::default().fg(th.muted).add_modifier(Modifier::ITALIC),
                     )));
+                    frame.render_widget(empty, layout[1]);
                 } else {
-                    for (name, ok, ms) in delegates.iter().rev() {
-                        let (g, c) = if *ok { ("✓", th.ok) } else { ("✗", th.err) };
-                        lines.push(Line::from(vec![
-                            Span::styled(format!("  {g} "), Style::default().fg(c)),
-                            Span::styled((*name).clone(), Style::default().fg(th.text)),
-                            Span::styled(format!("  {}", fmt_ms(*ms)), Style::default().fg(th.muted)),
-                        ]));
+                    tiles.truncate(6);
+                    let cols = if layout[1].width >= 96 && tiles.len() >= 2 {
+                        2
+                    } else {
+                        1
+                    };
+                    let max_rows = 3;
+                    let visible_count = tiles.len().min(cols * max_rows);
+                    let rows = visible_count.div_ceil(cols);
+                    let row_constraints: Vec<Constraint> = (0..rows)
+                        .map(|_| Constraint::Min(7))
+                        .collect();
+                    let row_rects = Layout::vertical(row_constraints).split(layout[1]);
+
+                    for (idx, tile) in tiles.into_iter().take(visible_count).enumerate() {
+                        let r = idx / cols;
+                        let c = idx % cols;
+                        let cell = if cols == 2 {
+                            Layout::horizontal([
+                                Constraint::Percentage(50),
+                                Constraint::Percentage(50),
+                            ])
+                            .split(row_rects[r])[c]
+                        } else {
+                            row_rects[r]
+                        };
+                        let (glyph, border_col, status_col) = match tile.status {
+                            SubagentStatus::Running => ("●", th.hot, th.hot),
+                            SubagentStatus::Completed => ("✓", th.ok, th.ok),
+                            SubagentStatus::MaxIterations => ("!", th.warn, th.warn),
+                            SubagentStatus::Failed | SubagentStatus::Interrupted => {
+                                ("✗", th.err, th.err)
+                            }
+                        };
+                        let elapsed_ms = tile
+                            .finished_ms
+                            .unwrap_or_else(|| tile.started_at.elapsed().as_millis() as u64);
+                        let title = format!(
+                            " #{} · {glyph} {} · turn {}/{} · {} ",
+                            tile.id,
+                            tile.status.label(),
+                            tile.iteration,
+                            tile.max_iterations,
+                            fmt_ms(elapsed_ms)
+                        );
+                        let block = Block::default()
+                            .borders(Borders::ALL)
+                            .border_type(BorderType::Rounded)
+                            .border_style(Style::default().fg(border_col))
+                            .title_top(Line::from(Span::styled(
+                                title,
+                                Style::default().fg(status_col).add_modifier(Modifier::BOLD),
+                            )));
+                        let inner = block.inner(cell);
+                        frame.render_widget(block, cell);
+
+                        let text_w = inner.width.saturating_sub(7).max(8) as usize;
+                        let full_w = inner.width.saturating_sub(1).max(8) as usize;
+                        let state_line = if let Some(ref tool) = tile.current_tool {
+                            format!("⚙ {tool}…")
+                        } else {
+                            format!(
+                                "{} tool{}",
+                                tile.tool_calls,
+                                if tile.tool_calls == 1 { "" } else { "s" }
+                            )
+                        };
+                        let mut body = vec![
+                            Line::from(vec![
+                                Span::styled("goal:  ", Style::default().fg(th.label)),
+                                Span::styled(
+                                    clip_chars(&tile.goal, text_w),
+                                    Style::default().fg(th.text).add_modifier(Modifier::BOLD),
+                                ),
+                            ]),
+                            Line::from(vec![
+                                Span::styled("state: ", Style::default().fg(th.label)),
+                                Span::styled(
+                                    clip_chars(&state_line, text_w),
+                                    Style::default().fg(if tile.current_tool.is_some() {
+                                        th.gold
+                                    } else {
+                                        th.muted
+                                    }),
+                                ),
+                            ]),
+                        ];
+                        for entry in tile.recent_log.iter().rev().take(3).rev() {
+                            body.push(Line::from(Span::styled(
+                                clip_chars(entry, full_w),
+                                Style::default().fg(th.muted),
+                            )));
+                        }
+                        if let Some(ref err) = tile.error {
+                            body.push(Line::from(Span::styled(
+                                clip_chars(&format!("err: {err}"), full_w),
+                                Style::default().fg(th.err),
+                            )));
+                        } else if !tile.summary.is_empty() {
+                            let flat = tile.summary.replace('\n', " ");
+                            let tail: String = {
+                                let chars: Vec<char> = flat.chars().collect();
+                                if chars.len() > full_w {
+                                    let start = chars.len() - (full_w.saturating_sub(1));
+                                    let s: String = chars[start..].iter().collect();
+                                    format!("…{s}")
+                                } else {
+                                    flat
+                                }
+                            };
+                            body.push(Line::from(Span::styled(
+                                tail,
+                                Style::default().fg(th.text),
+                            )));
+                        }
+                        frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), inner);
                     }
                 }
-                frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), main_inner);
             }
             Tab::Options => {
                 let mut lines = vec![
@@ -4325,6 +4492,7 @@ fn start_user_turn(state: &mut TuiState, prompt: String, cmd_tx: &mpsc::Sender<U
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::new_subagent_store;
 
     #[test]
     fn input_handles_multibyte_utf8_cursor_edits() {
@@ -4449,6 +4617,7 @@ mod tests {
             mcp_tools: 0,
             cron_jobs: 0,
             read_only: false,
+            subagents: new_subagent_store(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -4542,6 +4711,7 @@ mod tests {
             mcp_tools: 0,
             cron_jobs: 0,
             read_only: false,
+            subagents: new_subagent_store(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -4668,6 +4838,7 @@ mod tests {
             mcp_tools: 0,
             cron_jobs: 0,
             read_only: false,
+            subagents: new_subagent_store(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -4760,6 +4931,7 @@ mod tests {
             mcp_tools: 0,
             cron_jobs: 0,
             read_only: false,
+            subagents: new_subagent_store(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -4800,6 +4972,7 @@ mod tests {
             mcp_tools: 0,
             cron_jobs: 0,
             read_only: false,
+            subagents: new_subagent_store(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -4858,6 +5031,7 @@ mod tests {
             mcp_tools: 0,
             cron_jobs: 0,
             read_only: false,
+            subagents: new_subagent_store(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -4917,6 +5091,7 @@ mod tests {
             mcp_tools: 0,
             cron_jobs: 0,
             read_only: false,
+            subagents: new_subagent_store(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -4971,5 +5146,74 @@ mod tests {
         assert!(!enter_is_burst_paste(&[enter_press.clone(), enter_release], 0));
         assert!(!enter_is_burst_paste(&[enter_press.clone(), mouse], 0));
         assert!(enter_is_burst_paste(&[enter_press, next_char], 0));
+    }
+
+    #[test]
+    fn agents_tab_tracks_running_subagent_tiles_and_chat_progress() {
+        let info = RuntimeInfo {
+            desktop_ready: false,
+            maze_ready: false,
+            maze_client: None,
+            catalogue: Arc::new(Catalogue::empty()),
+            mcp_tools: 0,
+            cron_jobs: 0,
+            read_only: false,
+            subagents: new_subagent_store(),
+        };
+        let mut st = TuiState::new(
+            "m".to_owned(),
+            "http://x/v1".to_owned(),
+            String::new(),
+            info,
+            vec![],
+            None,
+            std::env::temp_dir().join("ariadne-tui-agents-sessions"),
+            std::env::temp_dir().join("ariadne-tui-agents-cron"),
+            std::env::temp_dir().join("ariadne-tui-agents-gateway"),
+            std::env::temp_dir().join("ariadne-tui-agents-history.txt"),
+            AriadneHome::new(std::env::temp_dir().join("ariadne-tui-agents-home")),
+            Config::default(),
+            None,
+            false,
+            102_400,
+        );
+        st.subagents.lock().unwrap().push(SubagentTile {
+            id: 1,
+            goal: "audit auth flow".to_owned(),
+            status: SubagentStatus::Running,
+            iteration: 2,
+            max_iterations: 12,
+            current_tool: Some("read_file".to_owned()),
+            tool_calls: 3,
+            started_at: Instant::now(),
+            finished_ms: None,
+            recent_log: vec!["spawned".to_owned(), "turn 2/12".to_owned(), "▸ read_file".to_owned()],
+            summary: String::new(),
+            error: None,
+        });
+        st.entries.push(Entry::Tool {
+            name: "delegate_task".to_owned(),
+            args: "audit auth flow".to_owned(),
+            result: None,
+        });
+
+        let running_count = st
+            .subagents
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.status == SubagentStatus::Running)
+            .count();
+        assert_eq!(running_count, 1);
+
+        let (lines, _) = st.build_lines(100);
+        let text: String = lines
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("running 1 subagent"), "got:\n{text}");
+        assert!(text.contains("#1 turn 2/12 (read_file)"), "got:\n{text}");
+        assert!(text.contains("F3 for AGENTS"), "got:\n{text}");
     }
 }

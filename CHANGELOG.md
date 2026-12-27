@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.7] - 2026-12-27
+
+### Added
+- **Live subagent tracking & parallel delegation**: added `SubagentStore` / `SubagentTile` wired through `delegate_task`, forwarding `with_request_options(...)` to child clients and supporting up to 6 concurrent subagent lanes via `tasks: [...]` alongside single `goal`.
+- **`AGENTS` tab tile windows & live chat progress**: replaced the flat post-completion list with a responsive rounded-border subagent tile grid (goal, active tool, recent log, summary/error tail), wired the live `AGENTS ●N` top tab badge, and added live progress lines on running `delegate_task` chat cards (`F3 for AGENTS`, 157 workspace tests).
+
 ## [1.3.6] - 2026-12-27
 
 ### Fixed

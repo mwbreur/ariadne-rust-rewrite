@@ -1,8 +1,8 @@
 //! Shared runtime wiring for interactive TUI, headless mode, and `--serve`.
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ariadne_agent::{
     Agent, AgentEvent, AgentOptions, OpenAiClient, RunOutcome, default_system_prompt,
@@ -20,6 +20,53 @@ use ariadne_tools::{
 };
 use serde_json::{Value, json};
 
+/// Lifecycle state of a delegated subagent tile shown in the `AGENTS` tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentStatus {
+    Running,
+    Completed,
+    Failed,
+    Interrupted,
+    MaxIterations,
+}
+
+impl SubagentStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "done",
+            Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
+            Self::MaxIterations => "max-iter",
+        }
+    }
+}
+
+/// Live telemetry snapshot for a single delegated subagent lane.
+#[derive(Debug, Clone)]
+pub struct SubagentTile {
+    pub id: usize,
+    pub goal: String,
+    pub status: SubagentStatus,
+    pub iteration: usize,
+    pub max_iterations: usize,
+    pub current_tool: Option<String>,
+    pub tool_calls: usize,
+    pub started_at: Instant,
+    pub finished_ms: Option<u64>,
+    pub recent_log: Vec<String>,
+    pub summary: String,
+    pub error: Option<String>,
+}
+
+/// Shared live store of delegated subagent tiles across parent/child threads and the TUI.
+pub type SubagentStore = Arc<Mutex<Vec<SubagentTile>>>;
+
+/// Create an empty thread-safe subagent tile store.
+pub fn new_subagent_store() -> SubagentStore {
+    Arc::new(Mutex::new(Vec::new()))
+}
+
 /// Live status of optional external pods and local knowledge detected at startup.
 #[derive(Clone)]
 pub struct RuntimeInfo {
@@ -30,6 +77,7 @@ pub struct RuntimeInfo {
     pub mcp_tools: usize,
     pub cron_jobs: usize,
     pub read_only: bool,
+    pub subagents: SubagentStore,
 }
 
 /// Construct a `DesktopClient` from config, returning `None` if no transport is configured
@@ -120,29 +168,253 @@ fn skills_tool_entries(
     ]
 }
 
+fn push_subagent_log(tile: &mut SubagentTile, line: String) {
+    tile.recent_log.push(line);
+    if tile.recent_log.len() > 12 {
+        tile.recent_log.remove(0);
+    }
+}
+
+fn run_one_subagent(
+    cfg: &Config,
+    child_registry: &Arc<ToolRegistry>,
+    parent_interrupt: &Arc<AtomicBool>,
+    subagents: &SubagentStore,
+    goal: &str,
+    extra: &str,
+    max_iterations: usize,
+) -> Result<Value, String> {
+    let started_at = Instant::now();
+    let id = {
+        let mut tiles = subagents.lock().unwrap_or_else(|p| p.into_inner());
+        let id = tiles.len() + 1;
+        tiles.push(SubagentTile {
+            id,
+            goal: goal.to_owned(),
+            status: SubagentStatus::Running,
+            iteration: 0,
+            max_iterations,
+            current_tool: None,
+            tool_calls: 0,
+            started_at,
+            finished_ms: None,
+            recent_log: vec!["spawned".to_owned()],
+            summary: String::new(),
+            error: None,
+        });
+        id
+    };
+
+    let update = |f: &dyn Fn(&mut SubagentTile)| {
+        let mut tiles = subagents.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(tile) = tiles.iter_mut().find(|t| t.id == id) {
+            f(tile);
+        }
+    };
+
+    let llm = match OpenAiClient::new(
+        &cfg.model.base_url,
+        &cfg.model.name,
+        &cfg.model.api_key,
+        cfg.agent.retry.clone(),
+    ) {
+        Ok(client) => client.with_request_options(
+            cfg.model.reasoning_effort.clone(),
+            cfg.model.referer.clone(),
+            cfg.model.app_title.clone(),
+            cfg.model.extra.clone(),
+        ),
+        Err(e) => {
+            let msg = e.to_string();
+            let elapsed = started_at.elapsed().as_millis() as u64;
+            update(&|tile| {
+                tile.status = SubagentStatus::Failed;
+                tile.finished_ms = Some(elapsed);
+                tile.error = Some(msg.clone());
+                push_subagent_log(tile, format!("✗ {msg}"));
+            });
+            return Err(msg);
+        }
+    };
+
+    let sys = "You are a focused Ariadne subagent. Complete the assigned goal using tools and return a concise, verified summary. You cannot spawn further subagents.";
+    let opts = AgentOptions {
+        max_iterations,
+        vision: cfg.model.vision,
+    };
+    let mut child = Agent::new(Box::new(llm), Arc::clone(child_registry), sys, opts)
+        .with_interrupt(Arc::clone(parent_interrupt));
+    let prompt = if extra.trim().is_empty() {
+        goal.to_owned()
+    } else {
+        format!("{goal}\n\nContext:\n{extra}")
+    };
+
+    let mut summary = String::new();
+    let mut iterations = 0usize;
+    let mut last_err = None;
+    let outcome = child.run_subagent(&prompt, &mut |ev| match ev {
+        AgentEvent::TurnStarted { iteration } => {
+            iterations = iteration;
+            update(&|tile| {
+                tile.iteration = iteration;
+                tile.current_tool = None;
+                push_subagent_log(tile, format!("turn {iteration}/{max_iterations}"));
+            });
+        }
+        AgentEvent::ToolCallStarted { name } => {
+            update(&|tile| {
+                tile.current_tool = Some(name.clone());
+            });
+        }
+        AgentEvent::ToolCall { name, .. } => {
+            update(&|tile| {
+                tile.current_tool = Some(name.clone());
+                tile.tool_calls += 1;
+                push_subagent_log(tile, format!("▸ {name}"));
+            });
+        }
+        AgentEvent::ToolResult { name, ok, .. } => {
+            let glyph = if ok { "✓" } else { "✗" };
+            update(&|tile| {
+                tile.current_tool = None;
+                push_subagent_log(tile, format!("{glyph} {name}"));
+            });
+        }
+        AgentEvent::Content(chunk) => {
+            summary.push_str(&chunk);
+            update(&|tile| {
+                tile.summary.push_str(&chunk);
+            });
+        }
+        AgentEvent::Error(e) => {
+            last_err = Some(e.clone());
+            update(&|tile| {
+                tile.error = Some(e.clone());
+                push_subagent_log(tile, format!("✗ {e}"));
+            });
+        }
+        _ => {}
+    });
+
+    let (status_enum, status_str) = match outcome {
+        RunOutcome::Finished => (SubagentStatus::Completed, "completed"),
+        RunOutcome::Interrupted => (SubagentStatus::Interrupted, "interrupted"),
+        RunOutcome::MaxIterations => (SubagentStatus::MaxIterations, "max_iterations"),
+        RunOutcome::Failed => (SubagentStatus::Failed, "failed"),
+    };
+    let final_summary = summary.trim().to_owned();
+    let finished_ms = started_at.elapsed().as_millis() as u64;
+    update(&|tile| {
+        tile.status = status_enum;
+        tile.finished_ms = Some(finished_ms);
+        tile.current_tool = None;
+        tile.summary = final_summary.clone();
+    });
+
+    Ok(json!({
+        "id": id,
+        "goal": goal,
+        "ok": outcome == RunOutcome::Finished,
+        "status": status_str,
+        "iterations": iterations,
+        "summary": final_summary,
+        "error": last_err,
+    }))
+}
+
 fn make_delegate_tool(
     cfg: Config,
     child_registry: Arc<ToolRegistry>,
     parent_interrupt: Arc<AtomicBool>,
+    subagents: SubagentStore,
 ) -> ToolEntry {
     ToolEntry {
         name: "delegate_task".to_owned(),
         toolset: "delegation".to_owned(),
-        description: "Run a bounded subagent on a focused subtask (shares interrupt flag, cannot nest further)".to_owned(),
+        description: "Run one bounded subagent (`goal`) or up to 6 parallel subagents (`tasks` array) on focused subtasks; live tiles appear in the AGENTS tab (shares interrupt flag, cannot nest further)".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "goal": {"type": "string", "description": "Concrete task for the subagent"},
+                "goal": {"type": "string", "description": "Concrete task for a single subagent"},
                 "context": {"type": "string", "description": "Optional extra context or constraints"},
-                "max_iterations": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Max turns for child (default 12)"}
-            },
-            "required": ["goal"]
+                "max_iterations": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Max turns for child (default 12)"},
+                "tasks": {
+                    "type": "array",
+                    "maxItems": 6,
+                    "description": "Optional list of up to 6 subtasks to run in parallel subagent lanes",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "goal": {"type": "string", "description": "Concrete task for this subagent"},
+                            "context": {"type": "string", "description": "Optional extra context or constraints"},
+                            "max_iterations": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Max turns for child (default 12)"}
+                        },
+                        "required": ["goal"]
+                    }
+                }
+            }
         }),
         handler: Some(Arc::new(move |args: &Value| {
+            if let Some(arr) = args.get("tasks").and_then(Value::as_array)
+                && !arr.is_empty()
+            {
+                let mut specs = Vec::with_capacity(arr.len().min(6));
+                for item in arr.iter().take(6) {
+                    let g = item
+                        .get("goal")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| "each item in 'tasks' must have string 'goal'".to_owned())?;
+                    let extra = item.get("context").and_then(Value::as_str).unwrap_or("");
+                    let max_it = item
+                        .get("max_iterations")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(12)
+                        .clamp(1, 32) as usize;
+                    specs.push((g.to_owned(), extra.to_owned(), max_it));
+                }
+                let results: Vec<Result<Value, String>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = specs
+                        .iter()
+                        .map(|(g, extra, max_it)| {
+                            let cfg = &cfg;
+                            let reg = &child_registry;
+                            let intr = &parent_interrupt;
+                            let store = &subagents;
+                            let max_it = *max_it;
+                            scope.spawn(move || {
+                                run_one_subagent(cfg, reg, intr, store, g, extra, max_it)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or_else(|_| Err("subagent thread panicked".to_owned())))
+                        .collect()
+                });
+                let mut items = Vec::with_capacity(results.len());
+                let mut all_ok = true;
+                for res in results {
+                    match res {
+                        Ok(v) => {
+                            if v.get("ok").and_then(Value::as_bool) != Some(true) {
+                                all_ok = false;
+                            }
+                            items.push(v);
+                        }
+                        Err(e) => {
+                            all_ok = false;
+                            items.push(json!({ "ok": false, "status": "failed", "error": e }));
+                        }
+                    }
+                }
+                return Ok(json!({ "ok": all_ok, "tasks": items }).to_string());
+            }
+
             let goal = args
                 .get("goal")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "missing string 'goal'".to_owned())?;
+                .ok_or_else(|| "missing string 'goal' or non-empty 'tasks' array".to_owned())?;
             let extra = args.get("context").and_then(Value::as_str).unwrap_or("");
             let max_iterations = args
                 .get("max_iterations")
@@ -150,49 +422,16 @@ fn make_delegate_tool(
                 .unwrap_or(12)
                 .clamp(1, 32) as usize;
 
-            let llm = OpenAiClient::new(
-                &cfg.model.base_url,
-                &cfg.model.name,
-                &cfg.model.api_key,
-                cfg.agent.retry.clone(),
-            )
-            .map_err(|e| e.to_string())?;
-            let sys = "You are a focused Ariadne subagent. Complete the assigned goal using tools and return a concise, verified summary. You cannot spawn further subagents.";
-            let opts = AgentOptions {
+            let v = run_one_subagent(
+                &cfg,
+                &child_registry,
+                &parent_interrupt,
+                &subagents,
+                goal,
+                extra,
                 max_iterations,
-                vision: cfg.model.vision,
-            };
-            let mut child = Agent::new(Box::new(llm), Arc::clone(&child_registry), sys, opts)
-                .with_interrupt(Arc::clone(&parent_interrupt));
-            let prompt = if extra.trim().is_empty() {
-                goal.to_owned()
-            } else {
-                format!("{goal}\n\nContext:\n{extra}")
-            };
-
-            let mut summary = String::new();
-            let mut iterations = 0usize;
-            let mut last_err = None;
-            let outcome = child.run_subagent(&prompt, &mut |ev| match ev {
-                AgentEvent::TurnStarted { iteration } => iterations = iteration,
-                AgentEvent::Content(chunk) => summary.push_str(&chunk),
-                AgentEvent::Error(e) => last_err = Some(e),
-                _ => {}
-            });
-            let status = match outcome {
-                RunOutcome::Finished => "completed",
-                RunOutcome::Interrupted => "interrupted",
-                RunOutcome::MaxIterations => "max_iterations",
-                RunOutcome::Failed => "failed",
-            };
-            Ok(json!({
-                "ok": outcome == RunOutcome::Finished,
-                "status": status,
-                "iterations": iterations,
-                "summary": summary.trim(),
-                "error": last_err,
-            })
-            .to_string())
+            )?;
+            Ok(v.to_string())
         })),
     }
 }
@@ -409,6 +648,7 @@ pub fn build_registry_with_interrupt(
         mcp_tools,
         cron_jobs,
         read_only: cfg.tools.read_only,
+        subagents: new_subagent_store(),
     };
     (Arc::new(reg), info)
 }
@@ -427,6 +667,7 @@ pub fn build_agent(home: &AriadneHome, cfg: &Config) -> Result<(Agent, RuntimeIn
         cfg.clone(),
         child_registry,
         Arc::clone(&interrupt),
+        Arc::clone(&info.subagents),
     ));
     let gate = ToolGate {
         disabled: cfg.tools.disabled.iter().cloned().collect(),
@@ -752,5 +993,108 @@ mod tests {
 
         let _ = server.join();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delegate_task_records_live_tiles_for_single_and_parallel_batches() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            for i in 0..3usize {
+                let (mut s, _) = listener.accept().unwrap();
+                workers.push(std::thread::spawn(move || {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let header_end = loop {
+                        let Ok(n) = s.read(&mut buf) else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                    let content_len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < header_end + 4 + content_len {
+                        match s.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => raw.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let sse = format!(
+                        "data: {{\"id\":\"sub-{i}\",\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"subagent-{i} ok\"}},\"finish_reason\":null}}]}}\n\n\
+                         data: {{\"id\":\"sub-{i}\",\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+                         data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                }));
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let mut cfg = Config::default();
+        cfg.model.base_url = format!("http://{addr}/v1");
+        let subagents = new_subagent_store();
+        let entry = make_delegate_tool(
+            cfg,
+            Arc::new(ToolRegistry::new()),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&subagents),
+        );
+        let handler = entry.handler.expect("delegate handler");
+
+        // Single task
+        let single_raw = handler(&json!({ "goal": "check single lane" })).unwrap();
+        let single: Value = serde_json::from_str(&single_raw).unwrap();
+        assert_eq!(single["ok"], json!(true));
+        assert_eq!(single["status"], json!("completed"));
+        assert!(single["summary"].as_str().unwrap_or("").contains("ok"));
+
+        // Parallel batch
+        let batch_raw = handler(&json!({
+            "tasks": [
+                { "goal": "lane alpha" },
+                { "goal": "lane beta" }
+            ]
+        }))
+        .unwrap();
+        let batch: Value = serde_json::from_str(&batch_raw).unwrap();
+        assert_eq!(batch["ok"], json!(true));
+        assert_eq!(batch["tasks"].as_array().unwrap().len(), 2);
+
+        let tiles = subagents.lock().unwrap();
+        assert_eq!(tiles.len(), 3);
+        for tile in tiles.iter() {
+            assert_eq!(tile.status, SubagentStatus::Completed);
+            assert!(tile.iteration >= 1);
+            assert!(tile.finished_ms.is_some());
+            assert!(tile.summary.contains("ok"));
+        }
+
+        let _ = server.join();
     }
 }
