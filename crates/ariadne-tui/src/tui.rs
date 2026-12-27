@@ -435,6 +435,8 @@ struct TuiState {
     tab: Tab,
     opt_sel: usize,
     tab_hits: Vec<(u16, u16, Tab)>,
+    copy_hits: Vec<(u16, u16, usize)>,
+    copy_flash: Option<(usize, Instant)>,
     sidebar_override: Option<bool>,
     auto_scroll: bool,
     scroll: u16,
@@ -549,6 +551,8 @@ impl TuiState {
             tab: Tab::Chat,
             opt_sel: 0,
             tab_hits: Vec::new(),
+            copy_hits: Vec::new(),
+            copy_flash: None,
             sidebar_override: None,
             auto_scroll: true,
             scroll: 0,
@@ -892,15 +896,55 @@ impl TuiState {
         lines
     }
 
-    fn build_lines(&self, body_width: usize) -> Vec<Line<'static>> {
+    fn copy_badge(&self, entry_idx: usize) -> (&'static str, Style) {
+        let flashed = self
+            .copy_flash
+            .is_some_and(|(idx, at)| idx == entry_idx && at.elapsed() < Duration::from_millis(1500));
+        if flashed {
+            (
+                "✓",
+                Style::default()
+                    .fg(self.theme.ok)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (
+                "❐",
+                Style::default()
+                    .fg(self.theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            )
+        }
+    }
+
+    fn build_lines(&self, body_width: usize) -> (Vec<Line<'static>>, Vec<(usize, usize, usize)>) {
         let th = &self.theme;
         let box_w = body_width.max(30);
         let mut lines = Vec::new();
-        for entry in &self.entries {
+        let mut raw_hits = Vec::new();
+        let mut turn_num = 0usize;
+        for (entry_idx, entry) in self.entries.iter().enumerate() {
+            let (badge_g, badge_st) = self.copy_badge(entry_idx);
+            let badge_w = UnicodeWidthStr::width(badge_g);
             match entry {
                 Entry::Welcome => {}
                 Entry::User { text, clock } => {
+                    turn_num += 1;
+                    if turn_num > 1 {
+                        let label = format!(" turn {turn_num} ");
+                        let lw = UnicodeWidthStr::width(label.as_str());
+                        let rem = box_w.saturating_sub(lw);
+                        let left = rem / 2;
+                        let right = rem - left;
+                        lines.push(Line::from(vec![
+                            Span::styled("─".repeat(left), Style::default().fg(th.session_border)),
+                            Span::styled(label, Style::default().fg(th.muted)),
+                            Span::styled("─".repeat(right), Style::default().fg(th.session_border)),
+                        ]));
+                        lines.push(Line::raw(""));
+                    }
                     let bar = Style::default().fg(th.gold);
+                    let mut left_w = 5usize; // "▍ " + "you"
                     let mut hdr = vec![
                         Span::styled("▍ ", bar),
                         Span::styled(
@@ -909,12 +953,18 @@ impl TuiState {
                         ),
                     ];
                     if !clock.is_empty() {
-                        hdr.push(Span::styled(
-                            format!(" · {clock}"),
-                            Style::default().fg(th.muted),
-                        ));
+                        let clk = format!(" · {clock}");
+                        left_w += UnicodeWidthStr::width(clk.as_str());
+                        hdr.push(Span::styled(clk, Style::default().fg(th.muted)));
                     }
+                    let pad = box_w.saturating_sub(left_w + badge_w);
+                    if pad > 0 {
+                        hdr.push(Span::raw(" ".repeat(pad)));
+                    }
+                    hdr.push(Span::styled(badge_g, badge_st));
+                    let hdr_line = lines.len();
                     lines.push(Line::from(hdr));
+                    raw_hits.push((hdr_line, box_w.saturating_sub(badge_w), entry_idx));
                     for part in text.split('\n') {
                         lines.push(Line::from(vec![
                             Span::styled("▍ ", bar),
@@ -950,12 +1000,15 @@ impl TuiState {
                             b_st,
                         ));
                         hdr.push(Span::styled(ms_txt.clone(), Style::default().fg(th.muted)));
-                        hdr.push(Span::styled(" ├─╮", b_st));
+                        hdr.push(Span::styled(" ├─", b_st));
                     } else {
                         let fill = box_w.saturating_sub(label_w + 7);
-                        hdr.push(Span::styled(format!(" ├{}╮", "─".repeat(fill)), b_st));
+                        hdr.push(Span::styled(format!(" ├{}", "─".repeat(fill)), b_st));
                     }
+                    hdr.push(Span::styled(badge_g, badge_st));
+                    let hdr_line = lines.len();
                     lines.push(Line::from(hdr));
+                    raw_hits.push((hdr_line, box_w.saturating_sub(badge_w), entry_idx));
 
                     for ml in render_markdown(text, th) {
                         for (mut row_spans, row_w) in wrap_spans_to_width(ml.spans, inner_w) {
@@ -1019,12 +1072,15 @@ impl TuiState {
                             dim_st,
                         ));
                         hdr.push(Span::styled(meta, Style::default().fg(th.muted)));
-                        hdr.push(Span::styled(" ├╌╮", dim_st));
+                        hdr.push(Span::styled(" ├╌", dim_st));
                     } else {
                         let fill = box_w.saturating_sub(head_w + 7);
-                        hdr.push(Span::styled(format!(" ├{}╮", "╌".repeat(fill)), dim_st));
+                        hdr.push(Span::styled(format!(" ├{}", "╌".repeat(fill)), dim_st));
                     }
+                    hdr.push(Span::styled(badge_g, badge_st));
+                    let hdr_line = lines.len();
                     lines.push(Line::from(hdr));
+                    raw_hits.push((hdr_line, box_w.saturating_sub(badge_w), entry_idx));
                     let body = if text.is_empty() { "…" } else { text.as_str() };
                     for part in body.split('\n') {
                         for (mut row_spans, row_w) in
@@ -1076,6 +1132,7 @@ impl TuiState {
                     let shown_name = clip_chars(name, max_name_w);
                     let name_w = UnicodeWidthStr::width(shown_name.as_str());
                     let fill = box_w.saturating_sub(name_w + status_w + 8);
+                    let hdr_line = lines.len();
                     lines.push(Line::from(vec![
                         Span::styled("┌ ", b_st),
                         Span::styled("▸", Style::default().fg(th.gold).add_modifier(Modifier::BOLD)),
@@ -1086,8 +1143,10 @@ impl TuiState {
                         ),
                         Span::styled(format!(" {} ", "─".repeat(fill)), b_st),
                         Span::styled(status_txt, status_st),
-                        Span::styled(" ┐", b_st),
+                        Span::styled(" ", b_st),
+                        Span::styled(badge_g, badge_st),
                     ]));
+                    raw_hits.push((hdr_line, box_w.saturating_sub(badge_w), entry_idx));
                     let inner_w = box_w.saturating_sub(4).max(1);
                     if !args.is_empty() {
                         for part in args.split('\n') {
@@ -1146,11 +1205,14 @@ impl TuiState {
                     let label = "✗ error";
                     let label_w = UnicodeWidthStr::width(label);
                     let fill = box_w.saturating_sub(label_w + 7);
+                    let hdr_line = lines.len();
                     lines.push(Line::from(vec![
                         Span::styled("╭─┤ ", e_st),
                         Span::styled(label, e_st.add_modifier(Modifier::BOLD)),
-                        Span::styled(format!(" ├{}╮", "─".repeat(fill)), e_st),
+                        Span::styled(format!(" ├{}", "─".repeat(fill)), e_st),
+                        Span::styled(badge_g, badge_st),
                     ]));
+                    raw_hits.push((hdr_line, box_w.saturating_sub(badge_w), entry_idx));
                     for part in text.split('\n') {
                         for (mut row_spans, row_w) in wrap_spans_to_width(
                             vec![Span::styled(part.to_owned(), e_st)],
@@ -1173,7 +1235,7 @@ impl TuiState {
                 }
             }
         }
-        lines
+        (lines, raw_hits)
     }
 
     fn draw_sidebar(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
@@ -1562,25 +1624,39 @@ impl TuiState {
         let main_inner = main_block.inner(transcript_area);
         frame.render_widget(main_block, transcript_area);
 
+        self.copy_hits.clear();
         match self.tab {
             Tab::Chat => {
                 if is_splash {
                     let lines = self.build_splash(main_inner.width, main_inner.height);
                     frame.render_widget(Paragraph::new(lines), main_inner);
                 } else {
-                    let lines = self.build_lines(main_inner.width.saturating_sub(1) as usize);
+                    let (lines, raw_hits) = self.build_lines(main_inner.width.saturating_sub(1) as usize);
                     let inner_width = main_inner.width.max(1) as usize;
                     let inner_height = main_inner.height;
-                    let visual_lines: usize = lines
-                        .iter()
-                        .map(|l| {
-                            let w = l.width();
-                            if w == 0 { 1 } else { w.div_ceil(inner_width) }
-                        })
-                        .sum();
+                    let mut line_y: Vec<usize> = Vec::with_capacity(lines.len());
+                    let mut visual_lines = 0usize;
+                    for l in &lines {
+                        line_y.push(visual_lines);
+                        let w = l.width();
+                        visual_lines += if w == 0 { 1 } else { w.div_ceil(inner_width) };
+                    }
                     self.max_scroll = visual_lines.saturating_sub(inner_height as usize) as u16;
                     if self.auto_scroll || self.scroll > self.max_scroll {
                         self.scroll = self.max_scroll;
+                    }
+                    let scroll_top = self.scroll as usize;
+                    for (line_idx, col, entry_idx) in raw_hits {
+                        if let Some(&vrow) = line_y.get(line_idx)
+                            && vrow >= scroll_top
+                            && (vrow - scroll_top) < inner_height as usize
+                        {
+                            self.copy_hits.push((
+                                main_inner.x.saturating_add(col as u16),
+                                main_inner.y.saturating_add((vrow - scroll_top) as u16),
+                                entry_idx,
+                            ));
+                        }
                     }
                     let transcript = Paragraph::new(lines)
                         .wrap(Wrap { trim: false })
@@ -2013,6 +2089,30 @@ impl TuiState {
     }
 }
 
+fn entry_copy_text(entry: &Entry) -> Option<String> {
+    match entry {
+        Entry::User { text, .. } => Some(text.clone()),
+        Entry::Assistant { text, .. } => Some(text.clone()),
+        Entry::Reasoning { text, .. } => Some(text.clone()),
+        Entry::Tool { name, args, result } => {
+            let mut s = if args.is_empty() {
+                name.clone()
+            } else {
+                format!("{name} {args}")
+            };
+            if let Some((_, out, _)) = result
+                && !out.is_empty()
+            {
+                s.push('\n');
+                s.push_str(out);
+            }
+            Some(s)
+        }
+        Entry::Error(text) => Some(text.clone()),
+        _ => None,
+    }
+}
+
 fn copy_to_clipboard(text: &str) -> Result<(), String> {
     #[cfg(windows)]
     let candidates: &[(&str, &[&str])] = &[("clip", &[])];
@@ -2348,6 +2448,29 @@ pub fn run_tui(
                         state.tab = tab;
                     }
                 }
+                MouseEventKind::Down(MouseButton::Left) if state.tab == Tab::Chat => {
+                    if let Some((_, _, entry_idx)) = state
+                        .copy_hits
+                        .iter()
+                        .copied()
+                        .find(|(hx, hy, _)| {
+                            m.row == *hy
+                                && m.column >= hx.saturating_sub(1)
+                                && m.column <= hx.saturating_add(1)
+                        })
+                        && let Some(text) = state.entries.get(entry_idx).and_then(entry_copy_text)
+                    {
+                        match copy_to_clipboard(&text) {
+                            Ok(()) => {
+                                state.copy_flash = Some((entry_idx, Instant::now()));
+                                state.status_note = format!("copied {} bytes", text.len());
+                            }
+                            Err(_) => {
+                                state.status_note = "copy failed".to_owned();
+                            }
+                        }
+                    }
+                }
                 _ => {}
             },
             Event::Key(key) => {
@@ -2530,7 +2653,7 @@ fn handle_key(
             if let Some(sc) = parse_slash(trimmed) {
                 match sc {
                     SlashCmd::Help => state.entries.push(Entry::Notice(
-                        "Commands: /help (or F5), F1–F4 / Alt+1–4 switch tabs, /doctor, /status, /tools, /model [name], /confirm, /compact, /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|ember|matrix|mono] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /clear (/new), /quit"
+                        "Commands: /help (or F5), F1–F4 / Alt+1–4 switch tabs, /doctor, /status, /tools, /model [name], /confirm, /compact, /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|sable|slate|amber|mint|graphite|paper] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /clear (/new), /quit"
                             .to_owned(),
                     )),
                     SlashCmd::Doctor => {
@@ -3110,6 +3233,10 @@ mod tests {
             ms: 2300,
         });
         st.entries.push(Entry::Error("boom".to_owned()));
+        st.entries.push(Entry::User {
+            text: "follow up".to_owned(),
+            clock: "02:34:10".to_owned(),
+        });
         let md = st.export_markdown();
         assert!(md.contains("## User\n\nhi"));
         assert!(md.contains("## Ariadne\n\nhello!"));
@@ -3117,7 +3244,14 @@ mod tests {
 
         assert!(st.show_reasoning);
         for w in [40usize, 80, 110] {
-            let lines = st.build_lines(w);
+            let (lines, hits) = st.build_lines(w);
+            assert_eq!(hits.len(), 6, "expected copy icon on all 6 entries");
+            let divider = lines.iter().find(|l| {
+                let s: String = l.spans.iter().map(|sp| sp.content.as_ref()).collect();
+                s.contains("turn 2")
+            });
+            assert!(divider.is_some(), "missing turn 2 divider at box_w={w}");
+            assert_eq!(divider.unwrap().width(), w, "divider width mismatch at box_w={w}");
             let card: Vec<&Line<'static>> = lines
                 .iter()
                 .filter(|l| {
