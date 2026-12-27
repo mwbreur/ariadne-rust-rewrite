@@ -53,6 +53,85 @@ pub trait LlmClient: Send {
     fn model(&self) -> &str;
 
     fn set_model(&mut self, _model: String) {}
+
+    fn set_reasoning_effort(&mut self, _effort: String) {}
+}
+
+/// Capabilities probed from llama.cpp / compatible `<root>/props`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerProps {
+    pub n_ctx: Option<u64>,
+    pub vision: Option<bool>,
+    pub total_slots: Option<u64>,
+}
+
+pub fn parse_server_props(text: &str) -> Option<ServerProps> {
+    let v: Value = serde_json::from_str(text.trim()).ok()?;
+    let n_ctx = v
+        .pointer("/default_generation_settings/n_ctx")
+        .or_else(|| v.get("n_ctx"))
+        .and_then(Value::as_u64);
+    let vision = v
+        .pointer("/modalities/vision")
+        .or_else(|| v.get("vision"))
+        .and_then(Value::as_bool);
+    let total_slots = v.get("total_slots").and_then(Value::as_u64);
+    if n_ctx.is_none() && vision.is_none() && total_slots.is_none() {
+        return None;
+    }
+    Some(ServerProps {
+        n_ctx,
+        vision,
+        total_slots,
+    })
+}
+
+/// Probe `<root>/props` (stripping a trailing `/v1`). Returns `None` if unsupported.
+pub fn probe_server_props(
+    base_url: &str,
+    api_key: &str,
+    timeout: Duration,
+) -> Option<ServerProps> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .build()
+        .ok()?;
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed).trim_end_matches('/');
+    let url = format!("{root}/props");
+    let mut req = client.get(&url);
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let resp = req.send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    parse_server_props(&resp.text().ok()?)
+}
+
+fn has_ctl(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn apply_request_options(
+    body: &mut Value,
+    reasoning_effort: &str,
+    extra: &serde_json::Map<String, Value>,
+) {
+    if let Some(obj) = body.as_object_mut() {
+        for (k, v) in extra {
+            if matches!(k.as_str(), "model" | "messages" | "stream") {
+                continue;
+            }
+            obj.insert(k.clone(), v.clone());
+        }
+        let eff = reasoning_effort.trim();
+        if !eff.is_empty() && !eff.eq_ignore_ascii_case("off") {
+            obj.insert("reasoning_effort".to_owned(), json!(eff));
+        }
+    }
 }
 
 pub fn build_request_body(model: &str, messages: &[Message], tools: &[Value]) -> Value {
@@ -253,6 +332,10 @@ pub struct OpenAiClient {
     model: String,
     api_key: String,
     retry: RetryConfig,
+    reasoning_effort: String,
+    referer: String,
+    app_title: String,
+    extra: serde_json::Map<String, Value>,
 }
 
 impl OpenAiClient {
@@ -275,7 +358,25 @@ impl OpenAiClient {
             model: model.to_owned(),
             api_key: api_key.to_owned(),
             retry,
+            reasoning_effort: String::new(),
+            referer: String::new(),
+            app_title: String::new(),
+            extra: serde_json::Map::new(),
         })
+    }
+
+    pub fn with_request_options(
+        mut self,
+        reasoning_effort: String,
+        referer: String,
+        app_title: String,
+        extra: serde_json::Map<String, Value>,
+    ) -> Self {
+        self.reasoning_effort = reasoning_effort;
+        self.referer = referer;
+        self.app_title = app_title;
+        self.extra = extra;
+        self
     }
 
     pub fn endpoint(&self) -> String {
@@ -324,6 +425,10 @@ impl LlmClient for OpenAiClient {
         self.model = model;
     }
 
+    fn set_reasoning_effort(&mut self, effort: String) {
+        self.reasoning_effort = effort;
+    }
+
     fn chat(
         &self,
         messages: &[Message],
@@ -331,11 +436,14 @@ impl LlmClient for OpenAiClient {
         interrupt: &AtomicBool,
         on_event: &mut dyn FnMut(LlmEvent),
     ) -> Result<Message, LlmError> {
-        let body = serde_json::to_vec(&build_request_body(&self.model, messages, tools))
+        let mut body_val = build_request_body(&self.model, messages, tools);
+        apply_request_options(&mut body_val, &self.reasoning_effort, &self.extra);
+        let body = serde_json::to_vec(&body_val)
             .map_err(|e| LlmError::Config(e.to_string()))?;
         let attempts = self.retry.attempts.max(1);
         let started = Instant::now();
         let mut attempt = 0usize;
+        let mut retry_after_spent_ms = 0u64;
 
         loop {
             attempt += 1;
@@ -351,6 +459,12 @@ impl LlmClient for OpenAiClient {
                 .body(body.clone());
             if !self.api_key.is_empty() {
                 req = req.bearer_auth(&self.api_key);
+            }
+            if !self.referer.is_empty() && !has_ctl(&self.referer) {
+                req = req.header("HTTP-Referer", &self.referer);
+            }
+            if !self.app_title.is_empty() && !has_ctl(&self.app_title) {
+                req = req.header("X-Title", &self.app_title);
             }
             let call_t0 = Instant::now();
 
@@ -393,11 +507,21 @@ impl LlmClient for OpenAiClient {
             if !(200..300).contains(&status) {
                 let retry_after = parse_retry_after(resp.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()));
                 let text = resp.text().unwrap_or_default();
-                let wait = retry_after.map_or_else(
-                    || self.backoff(attempt),
-                    |ms| Duration::from_millis(ms.min(self.retry.retry_after_cap_ms)),
-                );
-                if is_retryable_status(status) && self.may_retry(attempt, attempts, started, wait) {
+                let wait_ms = retry_after
+                    .map(|ms| ms.min(self.retry.retry_after_cap_ms))
+                    .unwrap_or_else(|| self.backoff(attempt).as_millis() as u64);
+                let wait = Duration::from_millis(wait_ms);
+                let allowed = if retry_after.is_some() && self.retry.retry_after_total_ms > 0 {
+                    attempt < attempts
+                        && retry_after_spent_ms.saturating_add(wait_ms)
+                            <= self.retry.retry_after_total_ms
+                } else {
+                    self.may_retry(attempt, attempts, started, wait)
+                };
+                if is_retryable_status(status) && allowed {
+                    if retry_after.is_some() {
+                        retry_after_spent_ms = retry_after_spent_ms.saturating_add(wait_ms);
+                    }
                     self.pause(attempt, wait, format!("HTTP {status}"), interrupt, on_event)?;
                     continue;
                 }
@@ -596,7 +720,12 @@ mod tests {
     }
 
     fn retry_fast() -> RetryConfig {
-        RetryConfig { attempts: 3, budget_ms: 10_000, retry_after_cap_ms: 1_000 }
+        RetryConfig {
+            attempts: 3,
+            budget_ms: 10_000,
+            retry_after_cap_ms: 1_000,
+            retry_after_total_ms: 5_000,
+        }
     }
 
     #[test]
@@ -700,5 +829,29 @@ mod tests {
         assert!(matches!(err, LlmError::Interrupted { .. }), "got: {err:?}");
         assert!(t0.elapsed() < Duration::from_millis(1500));
         let _ = server;
+    }
+
+    #[test]
+    fn parses_server_props_and_applies_request_options() {
+        let props = parse_server_props(
+            r#"{"default_generation_settings":{"n_ctx":65536},"modalities":{"vision":false},"total_slots":4}"#,
+        )
+        .unwrap();
+        assert_eq!(props.n_ctx, Some(65536));
+        assert_eq!(props.vision, Some(false));
+        assert_eq!(props.total_slots, Some(4));
+
+        let mut body = build_request_body("m", &[Message::user("hi")], &[]);
+        let mut extra = serde_json::Map::new();
+        extra.insert("model".to_owned(), json!("evil-override"));
+        extra.insert("provider".to_owned(), json!({"allow_fallbacks": false}));
+        apply_request_options(&mut body, "xhigh", &extra);
+        assert_eq!(body["model"], "m");
+        assert_eq!(body["reasoning_effort"], "xhigh");
+        assert_eq!(body["provider"]["allow_fallbacks"], false);
+
+        let mut off_body = build_request_body("m", &[Message::user("hi")], &[]);
+        apply_request_options(&mut off_body, "off", &serde_json::Map::new());
+        assert!(off_body.get("reasoning_effort").is_none());
     }
 }

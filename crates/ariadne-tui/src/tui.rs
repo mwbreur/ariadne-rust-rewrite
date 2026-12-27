@@ -69,6 +69,7 @@ const SLASH_COMMANDS: &[&str] = &[
     "/copy",
     "/cron",
     "/doctor",
+    "/effort",
     "/exit",
     "/gateway",
     "/help",
@@ -123,6 +124,7 @@ enum UiCmd {
     Send(String),
     Restore(Vec<Message>),
     SetModel(String),
+    SetEffort(String),
     Compact,
     Reset,
     Quit,
@@ -514,6 +516,7 @@ enum SlashCmd {
     Doctor,
     Gateway(Option<String>),
     Model(Option<String>),
+    Effort(Option<String>),
     Reasoning(Option<String>),
     Verbose(Option<String>),
     Skin(Option<String>),
@@ -548,6 +551,7 @@ fn parse_slash(raw: &str) -> Option<SlashCmd> {
         "/doctor" => Some(SlashCmd::Doctor),
         "/gateway" => Some(SlashCmd::Gateway(arg.map(str::to_owned))),
         "/model" => Some(SlashCmd::Model(arg.map(str::to_owned))),
+        "/effort" => Some(SlashCmd::Effort(arg.map(str::to_owned))),
         "/reasoning" => Some(SlashCmd::Reasoning(arg.map(str::to_owned))),
         "/verbose" => Some(SlashCmd::Verbose(arg.map(str::to_owned))),
         "/skin" => Some(SlashCmd::Skin(arg.map(str::to_owned))),
@@ -607,6 +611,7 @@ struct TuiState {
     recent_tools: Vec<(String, bool, u64)>,
     tool_started_at: Option<Instant>,
     model: String,
+    effort: String,
     base_url: String,
     api_key: String,
     cwd: String,
@@ -731,6 +736,7 @@ impl TuiState {
             recent_tools: Vec::new(),
             tool_started_at: None,
             model,
+            effort: String::new(),
             base_url,
             api_key,
             cwd,
@@ -1620,10 +1626,14 @@ impl TuiState {
             s_row("server", server.to_owned(), val),
             s_row(
                 "effort",
-                match self.reason_view {
-                    ReasonView::Hide => "auto".to_owned(),
-                    ReasonView::Tail => "on · tail".to_owned(),
-                    ReasonView::Full => "on · full".to_owned(),
+                if !self.effort.is_empty() && self.effort != "off" {
+                    format!("{} · {}", self.effort, self.reason_view.label())
+                } else {
+                    match self.reason_view {
+                        ReasonView::Hide => "auto".to_owned(),
+                        ReasonView::Tail => "on · tail".to_owned(),
+                        ReasonView::Full => "on · full".to_owned(),
+                    }
                 },
                 Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
             ),
@@ -2746,6 +2756,9 @@ pub fn run_tui(
                 UiCmd::SetModel(name) => {
                     agent.set_model(name);
                 }
+                UiCmd::SetEffort(level) => {
+                    agent.set_reasoning_effort(level);
+                }
                 UiCmd::Compact => {
                     let (before, after, changed) = agent.compact();
                     let _ = ev_tx.send(WorkerMsg::Compacted { before, after, changed });
@@ -2765,6 +2778,14 @@ pub fn run_tui(
         &model,
         Duration::from_secs(2),
     )
+    .or_else(|| {
+        ariadne_agent::probe_server_props(
+            &cfg.model.base_url,
+            &cfg.model.api_key,
+            Duration::from_secs(2),
+        )
+        .and_then(|p| p.n_ctx)
+    })
     .unwrap_or(0);
     let mut state = TuiState::new(
         model,
@@ -2781,6 +2802,7 @@ pub fn run_tui(
         confirm,
         n_ctx,
     );
+    state.effort = cfg.model.reasoning_effort.clone();
     let mut should_quit = false;
 
     while !should_quit {
@@ -3126,6 +3148,37 @@ fn handle_key(
                             if state.confirm_mode { "on" } else { "off" }
                         )));
                     }
+                    SlashCmd::Effort(arg) => match arg {
+                        None => {
+                            let cur = if state.effort.is_empty() {
+                                "auto (unset)"
+                            } else {
+                                state.effort.as_str()
+                            };
+                            state.entries.push(Entry::Notice(format!(
+                                "reasoning effort: {cur} (levels: off, low, medium, high, xhigh, max, ultra)"
+                            )));
+                        }
+                        Some(raw) => {
+                            let level = raw.trim().to_ascii_lowercase();
+                            if matches!(
+                                level.as_str(),
+                                "off" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+                            ) {
+                                state.effort = level.clone();
+                                state.status_note = format!("effort: {level}");
+                                state.entries.push(Entry::Notice(format!(
+                                    "reasoning effort set to '{level}'"
+                                )));
+                                let _ = cmd_tx.send(UiCmd::SetEffort(level));
+                            } else {
+                                state.entries.push(Entry::Error(
+                                    "unknown effort (use: off, low, medium, high, xhigh, max, ultra)"
+                                        .to_owned(),
+                                ));
+                            }
+                        }
+                    },
                     SlashCmd::Model(name) => match name {
                         None => state.entries.push(Entry::Notice(format!("model: {}", state.model))),
                         Some(m) => {
@@ -3608,6 +3661,8 @@ mod tests {
         assert_eq!(parse_slash("/gateway pair laptop"), Some(SlashCmd::Gateway(Some("pair laptop".to_owned()))));
         assert_eq!(parse_slash("/model"), Some(SlashCmd::Model(None)));
         assert_eq!(parse_slash("/model qwen4"), Some(SlashCmd::Model(Some("qwen4".to_owned()))));
+        assert_eq!(parse_slash("/effort"), Some(SlashCmd::Effort(None)));
+        assert_eq!(parse_slash("/effort xhigh"), Some(SlashCmd::Effort(Some("xhigh".to_owned()))));
         assert_eq!(parse_slash("/clear"), Some(SlashCmd::Clear));
         assert_eq!(parse_slash("/compact"), Some(SlashCmd::Compact));
         assert_eq!(parse_slash("/confirm"), Some(SlashCmd::Confirm));

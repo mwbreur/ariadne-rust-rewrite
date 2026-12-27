@@ -15,7 +15,7 @@ pub enum ConfigError {
     Yaml(#[from] serde_yaml_ng::Error),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub model: ModelConfig,
@@ -68,13 +68,17 @@ impl Default for McpServerConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelConfig {
     pub base_url: String,
     pub name: String,
     pub api_key: String,
     pub vision: bool,
+    pub reasoning_effort: String,
+    pub referer: String,
+    pub app_title: String,
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for ModelConfig {
@@ -84,6 +88,10 @@ impl Default for ModelConfig {
             name: "qwen4-35b-a3b-gsq-rco-iq2_s".to_owned(),
             api_key: String::new(),
             vision: true,
+            reasoning_effort: String::new(),
+            referer: String::new(),
+            app_title: String::new(),
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -112,6 +120,7 @@ pub struct RetryConfig {
     pub attempts: usize,
     pub budget_ms: u64,
     pub retry_after_cap_ms: u64,
+    pub retry_after_total_ms: u64,
 }
 
 impl Default for RetryConfig {
@@ -119,7 +128,8 @@ impl Default for RetryConfig {
         Self {
             attempts: 3,
             budget_ms: 60_000,
-            retry_after_cap_ms: 30_000,
+            retry_after_cap_ms: 300_000,
+            retry_after_total_ms: 240_000,
         }
     }
 }
@@ -235,6 +245,21 @@ impl Config {
             && let Ok(n) = v.parse::<u64>()
         {
             self.agent.retry.retry_after_cap_ms = n;
+        }
+        if let Ok(v) = std::env::var("DD_WIRE_TOTAL_MS")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            self.agent.retry.retry_after_total_ms = n;
+        }
+        if let Ok(v) = std::env::var("DD_MAX_TURNS")
+            && let Ok(n) = v.parse::<usize>()
+        {
+            self.agent.max_iterations = n.max(1);
+        }
+        if let Ok(v) = std::env::var("DD_REASONING_EFFORT")
+            && !v.is_empty()
+        {
+            self.model.reasoning_effort = v;
         }
         if let Ok(v) = std::env::var("DESKTOPD_SOCKET")
             && !v.is_empty()
@@ -356,5 +381,30 @@ tools:
         assert_eq!(cfg.web.deny_domains, vec!["evil.example.com"]);
         assert_eq!(cfg.tools.disabled, vec!["run_terminal"]);
         assert!(cfg.tools.read_only);
+    }
+
+    #[test]
+    fn parses_model_effort_attribution_extra_and_retry_total() {
+        let cfg = Config::from_yaml_str(
+            r#"
+model:
+  reasoning_effort: "high"
+  referer: "https://example.com"
+  app_title: "Ariadne"
+  extra:
+    provider:
+      allow_fallbacks: false
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.model.reasoning_effort, "high");
+        assert_eq!(cfg.model.referer, "https://example.com");
+        assert_eq!(cfg.model.app_title, "Ariadne");
+        assert_eq!(
+            cfg.model.extra.get("provider").and_then(|p| p.get("allow_fallbacks")),
+            Some(&serde_json::json!(false))
+        );
+        assert_eq!(cfg.agent.retry.retry_after_cap_ms, 300_000);
+        assert_eq!(cfg.agent.retry.retry_after_total_ms, 240_000);
     }
 }

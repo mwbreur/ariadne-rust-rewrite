@@ -4,7 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use ariadne_agent::{Agent, AgentEvent, AgentOptions, OpenAiClient, RunOutcome, default_system_prompt};
+use ariadne_agent::{
+    Agent, AgentEvent, AgentOptions, OpenAiClient, RunOutcome, default_system_prompt,
+    probe_server_props,
+};
 use ariadne_core::{AriadneHome, Config};
 use ariadne_cron::JobStore;
 use ariadne_desktop::{DesktopClient, TcpProxyClient};
@@ -431,15 +434,27 @@ pub fn build_agent(home: &AriadneHome, cfg: &Config) -> Result<(Agent, RuntimeIn
         &cfg.model.api_key,
         cfg.agent.retry.clone(),
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())?
+    .with_request_options(
+        cfg.model.reasoning_effort.clone(),
+        cfg.model.referer.clone(),
+        cfg.model.app_title.clone(),
+        cfg.model.extra.clone(),
+    );
     let sys = if cfg.agent.system_prompt.trim().is_empty() {
         default_system_prompt(info.desktop_ready, info.maze_ready)
     } else {
         cfg.agent.system_prompt.clone()
     };
+    let mut vision = cfg.model.vision;
+    if let Some(props) = probe_server_props(&cfg.model.base_url, &cfg.model.api_key, Duration::from_secs(2))
+        && props.vision == Some(false)
+    {
+        vision = false;
+    }
     let opts = AgentOptions {
         max_iterations: cfg.agent.max_iterations,
-        vision: cfg.model.vision,
+        vision,
     };
     let mut agent =
         Agent::new(Box::new(llm), Arc::new(parent_reg), sys, opts).with_interrupt(interrupt);

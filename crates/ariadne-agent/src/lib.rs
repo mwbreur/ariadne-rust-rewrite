@@ -7,12 +7,12 @@ pub mod tape;
 
 pub use agent::{
     Agent, AgentEvent, AgentOptions, ApprovalHook, RunOutcome, TOOL_OUTPUT_CAP_BYTES,
-    default_system_prompt,
+    default_system_prompt, redact_secrets,
 };
 pub use llm::{
-    LlmClient, LlmError, LlmEvent, OpenAiClient, build_request_body, fetch_model_context_length,
-    fetch_models_list, is_retryable_status, parse_completion, parse_retry_after,
-    probe_models_endpoint,
+    LlmClient, LlmError, LlmEvent, OpenAiClient, ServerProps, build_request_body,
+    fetch_model_context_length, fetch_models_list, is_retryable_status, parse_completion,
+    parse_retry_after, parse_server_props, probe_models_endpoint, probe_server_props,
 };
 pub use sse::{CallMetrics, StreamAccumulator, StreamDelta};
 pub use tape::{TapeWindow, parse_window_refusal};

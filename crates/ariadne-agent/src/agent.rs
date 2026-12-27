@@ -68,6 +68,106 @@ pub struct Agent {
     approval_hook: Option<ApprovalHook>,
 }
 
+fn is_secret_tok_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+}
+
+/// Scrub high-confidence secret tokens and private key blocks from tool outputs
+/// before sending them to the model or writing them to the transcript.
+pub fn redact_secrets(text: &str) -> String {
+    // 1. Redact PEM private key blocks.
+    let mut stage1 = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("-----BEGIN ") {
+        let after = &rest[start..];
+        let Some(hdr_end_rel) = after[11..].find("-----") else {
+            break;
+        };
+        let hdr_end = 11 + hdr_end_rel;
+        let header = &after[..hdr_end + 5];
+        if header.contains("PRIVATE KEY")
+            && let Some(end_idx) = after[hdr_end + 5..].find("-----END ")
+        {
+            let tail = &after[hdr_end + 5 + end_idx..];
+            if let Some(end_dash) = tail[9..].find("-----") {
+                stage1.push_str(&rest[..start]);
+                stage1.push_str("[REDACTED_PRIVATE_KEY]");
+                rest = &tail[9 + end_dash + 5..];
+                continue;
+            }
+        }
+        stage1.push_str(&rest[..start + hdr_end + 5]);
+        rest = &after[hdr_end + 5..];
+    }
+    stage1.push_str(rest);
+
+    // 2. Redact Bearer tokens and prefixed API keys.
+    const PREFIXES: &[(&str, usize)] = &[
+        ("github_pat_", 16),
+        ("sk-", 16),
+        ("ghp_", 16),
+        ("gho_", 16),
+        ("ghu_", 16),
+        ("ghs_", 16),
+        ("ghr_", 16),
+        ("AKIA", 16),
+        ("xoxb-", 16),
+        ("xoxp-", 16),
+        ("xoxa-", 16),
+        ("xoxr-", 16),
+        ("xoxs-", 16),
+        ("AIza", 16),
+    ];
+    let bytes = stage1.as_bytes();
+    let mut out = String::with_capacity(stage1.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let mut matched = false;
+        let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if boundary {
+            for label in ["Bearer ", "bearer "] {
+                if bytes[i..].starts_with(label.as_bytes()) {
+                    let j0 = i + label.len();
+                    let mut j = j0;
+                    while j < bytes.len() && is_secret_tok_char(bytes[j]) {
+                        j += 1;
+                    }
+                    if j - j0 >= 20 {
+                        out.push_str(label);
+                        out.push_str("[REDACTED]");
+                        i = j;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if !matched {
+                for &(pfx, min_tail) in PREFIXES {
+                    if bytes[i..].starts_with(pfx.as_bytes()) {
+                        let j0 = i + pfx.len();
+                        let mut j = j0;
+                        while j < bytes.len() && is_secret_tok_char(bytes[j]) {
+                            j += 1;
+                        }
+                        if j - j0 >= min_tail {
+                            out.push_str("[REDACTED]");
+                            i = j;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !matched {
+            let ch = stage1[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 fn cap_text(s: &mut String, cap: usize) {
     if s.len() <= cap {
         return;
@@ -164,6 +264,11 @@ impl Agent {
     /// Hot-switch the active model name without resetting the conversation.
     pub fn set_model(&mut self, model: String) {
         self.llm.set_model(model);
+    }
+
+    /// Update the outgoing `reasoning_effort` ladder level.
+    pub fn set_reasoning_effort(&mut self, effort: String) {
+        self.llm.set_reasoning_effort(effort);
     }
 
     /// Rough token estimate for the current tape window.
@@ -329,6 +434,7 @@ impl Agent {
                 let outcome = self.tools.execute(&tc.name, &tc.arguments);
                 let mut msg = Message::tool(tc.id.clone(), outcome.output);
                 extract_tool_images(&mut msg);
+                msg.content = redact_secrets(&msg.content);
                 cap_text(&mut msg.content, TOOL_OUTPUT_CAP_BYTES);
                 sink(AgentEvent::ToolResult {
                     id: tc.id,
@@ -612,5 +718,20 @@ mod tests {
         assert_eq!(outcome, RunOutcome::Finished);
         assert_eq!(agent.transcript()[1].images.len(), 1);
         assert_eq!(agent.transcript()[1].images[0].digest, "abc123");
+    }
+
+    #[test]
+    fn redacts_secrets_and_pem_blocks_without_touching_normal_text() {
+        let raw = "key=sk-1234567890abcdefghijklmnop gh=ghp_1234567890abcdefghijklmnop aws=AKIAIOSFODNN7EXAMPLE auth: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc\n-----BEGIN RSA PRIVATE KEY-----\nSECRET\n-----END RSA PRIVATE KEY-----\nfn main() {}";
+        let out = redact_secrets(raw);
+        assert!(!out.contains("sk-1234567890"));
+        assert!(!out.contains("ghp_1234567890"));
+        assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!out.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"));
+        assert!(!out.contains("SECRET"));
+        assert!(out.contains("[REDACTED]"));
+        assert!(out.contains("[REDACTED_PRIVATE_KEY]"));
+        assert!(out.contains("Bearer [REDACTED]"));
+        assert!(out.contains("fn main() {}"));
     }
 }

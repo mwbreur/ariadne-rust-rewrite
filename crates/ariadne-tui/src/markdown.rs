@@ -3,6 +3,7 @@
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
 /// Switchable TUI color palettes matching upstream `ITERFORM/Ariadne` (`ui.cpp`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -546,6 +547,13 @@ pub fn render_markdown_with_blocks(
     let mut blockquote_depth = 0usize;
     let mut list_stack: Vec<Option<u64>> = Vec::new();
     let mut pending_item_prefix: Option<String> = None;
+    let mut in_table = false;
+    let mut in_table_head = false;
+    let mut in_table_cell = false;
+    let mut table_head: Vec<String> = Vec::new();
+    let mut table_rows: Vec<Vec<String>> = Vec::new();
+    let mut cur_row: Vec<String> = Vec::new();
+    let mut cur_cell = String::new();
 
     let style_for = |bold: bool,
                      italic: bool,
@@ -659,6 +667,25 @@ pub fn render_markdown_with_blocks(
                     )));
                 }
                 Tag::Link { .. } => {}
+                Tag::Table(_) => {
+                    if !cur.is_empty() {
+                        flush_line(&mut cur, &mut out, blockquote_depth, &mut pending_item_prefix);
+                    }
+                    in_table = true;
+                    table_head.clear();
+                    table_rows.clear();
+                }
+                Tag::TableHead => {
+                    in_table_head = true;
+                    cur_row.clear();
+                }
+                Tag::TableRow => {
+                    cur_row.clear();
+                }
+                Tag::TableCell => {
+                    in_table_cell = true;
+                    cur_cell.clear();
+                }
                 _ => {}
             },
             Event::End(tag) => match tag {
@@ -709,10 +736,82 @@ pub fn render_markdown_with_blocks(
                     )));
                     out.push(Line::raw(""));
                 }
+                TagEnd::TableCell => {
+                    in_table_cell = false;
+                    cur_row.push(cur_cell.trim().to_owned());
+                    cur_cell.clear();
+                }
+                TagEnd::TableHead => {
+                    in_table_head = false;
+                    table_head = std::mem::take(&mut cur_row);
+                }
+                TagEnd::TableRow => {
+                    if !in_table_head && !cur_row.is_empty() {
+                        table_rows.push(std::mem::take(&mut cur_row));
+                    }
+                }
+                TagEnd::Table => {
+                    in_table = false;
+                    let cols = std::iter::once(table_head.len())
+                        .chain(table_rows.iter().map(Vec::len))
+                        .max()
+                        .unwrap_or(0);
+                    if cols > 0 {
+                        let mut widths = vec![0usize; cols];
+                        for (i, h) in table_head.iter().enumerate() {
+                            widths[i] = widths[i].max(UnicodeWidthStr::width(h.as_str()));
+                        }
+                        for r in &table_rows {
+                            for (i, c) in r.iter().enumerate() {
+                                widths[i] = widths[i].max(UnicodeWidthStr::width(c.as_str()));
+                            }
+                        }
+                        let border_st = Style::default().fg(theme.border);
+                        let make_rule = |l: &str, m: &str, r: &str| {
+                            let segs: Vec<String> =
+                                widths.iter().map(|w| "─".repeat(w + 2)).collect();
+                            Line::from(Span::styled(format!("{l}{}{r}", segs.join(m)), border_st))
+                        };
+                        let make_data_row = |cells: &[String], cell_st: Style| {
+                            let mut spans = vec![Span::styled("│", border_st)];
+                            for (i, w) in widths.iter().enumerate() {
+                                let txt = cells.get(i).map(String::as_str).unwrap_or("");
+                                let pad = w.saturating_sub(UnicodeWidthStr::width(txt));
+                                spans.push(Span::raw(" "));
+                                spans.push(Span::styled(txt.to_owned(), cell_st));
+                                if pad > 0 {
+                                    spans.push(Span::raw(" ".repeat(pad)));
+                                }
+                                spans.push(Span::raw(" "));
+                                spans.push(Span::styled("│", border_st));
+                            }
+                            Line::from(spans)
+                        };
+                        out.push(make_rule("┌", "┬", "┐"));
+                        if !table_head.is_empty() {
+                            out.push(make_data_row(
+                                &table_head,
+                                Style::default()
+                                    .fg(theme.accent)
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                            out.push(make_rule("├", "┼", "┤"));
+                        }
+                        for r in &table_rows {
+                            out.push(make_data_row(r, Style::default().fg(theme.text)));
+                        }
+                        out.push(make_rule("└", "┴", "┘"));
+                        out.push(Line::raw(""));
+                    }
+                    table_head.clear();
+                    table_rows.clear();
+                }
                 _ => {}
             },
             Event::Text(text) => {
-                if let Some(ref lang) = code_lang {
+                if in_table && in_table_cell {
+                    cur_cell.push_str(&text);
+                } else if let Some(ref lang) = code_lang {
                     if let Some((_, ref mut raw)) = active_block {
                         raw.push_str(&text);
                     }
@@ -740,10 +839,14 @@ pub fn render_markdown_with_blocks(
                 }
             }
             Event::Code(code) => {
-                cur.push(Span::styled(
-                    format!(" {code} "),
-                    Style::default().fg(theme.ty).bg(theme.code_bg),
-                ));
+                if in_table && in_table_cell {
+                    cur_cell.push_str(&code);
+                } else {
+                    cur.push(Span::styled(
+                        format!(" {code} "),
+                        Style::default().fg(theme.ty).bg(theme.code_bg),
+                    ));
+                }
             }
             Event::SoftBreak | Event::HardBreak => {
                 flush_line(&mut cur, &mut out, blockquote_depth, &mut pending_item_prefix);
@@ -847,5 +950,20 @@ fn main() {}
         assert_eq!(Skin::Paper.prev(), Skin::Graphite);
         assert_eq!(Skin::Neural.theme().bg, Color::Reset);
         assert_eq!(Skin::Paper.theme().bg, Color::Rgb(0xEF, 0xEA, 0xE0));
+    }
+
+    #[test]
+    fn renders_aligned_markdown_tables() {
+        let md = "| Tool | Status |\n|---|---|\n| llm | ok |\n| desktopd | READY |\n";
+        let (lines, _) = render_markdown_with_blocks(md, &Skin::Neural.theme());
+        let plain: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(plain.iter().any(|l| l.starts_with('┌') && l.contains('┬') && l.ends_with('┐')));
+        assert!(plain.iter().any(|l| l.contains("│ Tool") && l.contains("Status │")));
+        assert!(plain.iter().any(|l| l.starts_with('├') && l.contains('┼') && l.ends_with('┤')));
+        assert!(plain.iter().any(|l| l.contains("│ desktopd │ READY")));
+        assert!(plain.iter().any(|l| l.starts_with('└') && l.contains('┴') && l.ends_with('┘')));
     }
 }

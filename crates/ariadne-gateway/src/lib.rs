@@ -4,9 +4,11 @@
 //! (`fs2::FileExt::lock_exclusive`) on `<dir>/LOCK` with atomic temp+sync+rename
 //! writes. Only SHA-256 hashes of device tokens are stored on disk.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,6 +20,7 @@ use thiserror::Error;
 const DEVICES_FILE: &str = "devices.json";
 const LOCK_FILE: &str = "LOCK";
 pub const DEFAULT_MAX_SKEW_SECS: i64 = 300;
+pub const DEFAULT_MAX_NONCES: usize = 8192;
 
 #[derive(Debug, Error)]
 pub enum GatewayError {
@@ -32,6 +35,52 @@ pub enum GatewayError {
     Random(String),
     #[error("invalid device name: {0}")]
     InvalidName(String),
+    #[error("invalid nonce")]
+    InvalidNonce,
+    #[error("replayed nonce detected")]
+    ReplayDetected,
+}
+
+/// Bounded in-memory replay cache for gateway handshake nonces.
+#[derive(Debug, Default)]
+pub struct NonceCache {
+    seen: Mutex<HashMap<String, u64>>,
+}
+
+impl NonceCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reject empty/overlong or already-seen nonces within `ttl_secs`.
+    pub fn check_and_record(
+        &self,
+        nonce: &str,
+        now_unix: u64,
+        ttl_secs: u64,
+    ) -> Result<(), GatewayError> {
+        let trimmed = nonce.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            return Err(GatewayError::InvalidNonce);
+        }
+        let mut map = self.seen.lock().unwrap_or_else(|p| p.into_inner());
+        map.retain(|_, exp| *exp > now_unix);
+        if map.contains_key(trimmed) {
+            return Err(GatewayError::ReplayDetected);
+        }
+        if map.len() >= DEFAULT_MAX_NONCES {
+            // Evict the earliest-expiring entry to stay strictly bounded.
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, exp)| *exp)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(trimmed.to_owned(), now_unix.saturating_add(ttl_secs));
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,5 +374,17 @@ mod tests {
         assert!(!verify_timestamp_skew(1301, 1000, 300));
         assert!(!verify_timestamp_skew(i64::MIN, i64::MAX, 300));
         assert!(!verify_timestamp_skew(1000, 1000, -1));
+    }
+
+    #[test]
+    fn nonce_cache_blocks_replays_until_ttl_expires() {
+        let cache = NonceCache::new();
+        assert!(cache.check_and_record("", 100, 60).is_err());
+        assert!(cache.check_and_record("n-1", 100, 60).is_ok());
+        assert!(matches!(
+            cache.check_and_record("n-1", 120, 60),
+            Err(GatewayError::ReplayDetected)
+        ));
+        assert!(cache.check_and_record("n-1", 160, 60).is_ok());
     }
 }
