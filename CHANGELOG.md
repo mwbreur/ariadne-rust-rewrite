@@ -5,6 +5,12 @@ All notable changes to `ariadne-rust-rewrite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-27
+
+### Fixed
+- Aligned `mazemaker_remember` MCP schema and handler (`crates/ariadne-tools/src/maze.rs`, `serve.rs`, `tui.rs`) with the live MazeMaker server (`content` required, optional `label`, `additionalProperties: false`; no longer sends unexpected `title` or `tags`, while still mapping legacy `title` input to `label`).
+- Aligned `mazemaker_recall` MCP schema and handler with the live MazeMaker server (`limit` up to 50 plus optional `max_chars`, `scope`, and `rerank`, `additionalProperties: false`).
+
 ## [1.0.0] - 2026-12-27
 
 ### Added

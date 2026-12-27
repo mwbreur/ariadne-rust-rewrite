@@ -232,6 +232,47 @@ impl MazeClient {
     }
 }
 
+pub fn build_recall_params(args: &Value) -> Result<Value, String> {
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing string 'query'".to_owned())?;
+    let mut params = json!({ "query": query });
+    if let Some(lim) = args.get("limit").and_then(Value::as_i64) {
+        params["limit"] = json!(lim.clamp(1, 50));
+    }
+    if let Some(max_chars) = args.get("max_chars").and_then(Value::as_i64) {
+        params["max_chars"] = json!(max_chars.clamp(0, 20_000));
+    }
+    if let Some(scope) = args.get("scope").and_then(Value::as_str)
+        && !scope.is_empty()
+    {
+        params["scope"] = json!(scope);
+    }
+    if let Some(rerank) = args.get("rerank").and_then(Value::as_bool) {
+        params["rerank"] = json!(rerank);
+    }
+    Ok(params)
+}
+
+pub fn build_remember_params(args: &Value) -> Result<Value, String> {
+    let content = args
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing string 'content'".to_owned())?;
+    let mut params = json!({ "content": content });
+    if let Some(label) = args
+        .get("label")
+        .or_else(|| args.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        params["label"] = json!(label);
+    }
+    Ok(params)
+}
+
 pub fn maze_tool_entries(client: Arc<MazeClient>) -> Vec<ToolEntry> {
     let recall_client = Arc::clone(&client);
     let remember_client = client;
@@ -244,19 +285,16 @@ pub fn maze_tool_entries(client: Arc<MazeClient>) -> Vec<ToolEntry> {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Semantic search query"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Maximum memories to return"}
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum memories to return"},
+                    "max_chars": {"type": "integer", "minimum": 0, "maximum": 20000, "description": "Per-result content character budget (0 = untruncated)"},
+                    "scope": {"type": "string", "description": "Optional label namespace scope (e.g. 'curated', 'auto', 'decision:*')"},
+                    "rerank": {"type": "boolean", "description": "Force cross-encoder rerank on or off"}
                 },
-                "required": ["query"]
+                "required": ["query"],
+                "additionalProperties": false
             }),
             handler: Some(Arc::new(move |args: &Value| {
-                let query = args
-                    .get("query")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing string 'query'".to_owned())?;
-                let mut params = json!({ "query": query });
-                if let Some(lim) = args.get("limit").and_then(Value::as_i64) {
-                    params["limit"] = json!(lim.clamp(1, 20));
-                }
+                let params = build_recall_params(args)?;
                 recall_client.call_tool("mazemaker_recall", params)
             })),
         },
@@ -267,25 +305,14 @@ pub fn maze_tool_entries(client: Arc<MazeClient>) -> Vec<ToolEntry> {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "title": {"type": "string", "description": "Short labelled title (e.g. 'fact:ports')"},
-                    "content": {"type": "string", "description": "Body describing what is true and why"},
-                    "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional tags"}
+                    "content": {"type": "string", "description": "Memory content describing what is true, why it matters, and how it was resolved"},
+                    "label": {"type": "string", "description": "Optional curated label (e.g. 'fact:ports', 'status:topic', 'decision:arch')"}
                 },
-                "required": ["title", "content"]
+                "required": ["content"],
+                "additionalProperties": false
             }),
             handler: Some(Arc::new(move |args: &Value| {
-                let title = args
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing string 'title'".to_owned())?;
-                let content = args
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "missing string 'content'".to_owned())?;
-                let mut params = json!({ "title": title, "content": content });
-                if let Some(tags) = args.get("tags").and_then(Value::as_array) {
-                    params["tags"] = Value::Array(tags.clone());
-                }
+                let params = build_remember_params(args)?;
                 remember_client.call_tool("mazemaker_remember", params)
             })),
         },
@@ -321,5 +348,29 @@ mod tests {
         let v = parse_mcp_response(err_rpc).unwrap();
         assert!(extract_mcp_text(&v).unwrap_err().contains("bad params"));
         assert!(parse_mcp_response("not json at all").is_err());
+    }
+
+    #[test]
+    fn builds_remember_params_matching_live_mcp_schema() {
+        let with_label = build_remember_params(&json!({
+            "label": "status:ok",
+            "content": "body"
+        }))
+        .unwrap();
+        assert_eq!(with_label, json!({ "label": "status:ok", "content": "body" }));
+
+        let legacy = build_remember_params(&json!({
+            "title": "legacy",
+            "tags": ["a"],
+            "content": "body"
+        }))
+        .unwrap();
+        assert_eq!(legacy, json!({ "label": "legacy", "content": "body" }));
+        assert!(legacy.get("title").is_none());
+        assert!(legacy.get("tags").is_none());
+
+        let only_body = build_remember_params(&json!({ "content": "only body" })).unwrap();
+        assert_eq!(only_body, json!({ "content": "only body" }));
+        assert!(only_body.get("label").is_none());
     }
 }

@@ -1824,7 +1824,11 @@ fn summarize_tool_args(name: &str, raw: &str) -> String {
             format!("\"{}\"", clip_chars(q, 100))
         }
         "mazemaker_remember" => {
-            let t = v.get("title").and_then(Value::as_str).unwrap_or("");
+            let t = v
+                .get("label")
+                .or_else(|| v.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
             clip_chars(t, 100)
         }
         "delegate_task" => {

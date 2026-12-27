@@ -596,20 +596,26 @@ fn handle_conn(
                 write_json(&mut stream, "400 Bad Request", &json!({ "error": "invalid JSON" }));
                 return;
             };
-            let title = body.get("title").and_then(Value::as_str).unwrap_or("").trim();
+            let label = body
+                .get("label")
+                .or_else(|| body.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
             let content = body.get("content").and_then(Value::as_str).unwrap_or("").trim();
-            if title.is_empty() || content.is_empty() {
-                write_json(&mut stream, "400 Bad Request", &json!({ "error": "title and content are required" }));
+            if content.is_empty() {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": "content is required" }));
                 return;
             }
+            let mut params = json!({ "content": content });
+            if !label.is_empty() {
+                params["label"] = json!(label);
+            }
             match MazeClient::new(&cfg.memory.mazemaker_url).and_then(|c| {
-                c.call_tool(
-                    "mazemaker_remember",
-                    json!({ "title": title, "content": content }),
-                )
+                c.call_tool("mazemaker_remember", params)
             }) {
                 Ok(text) => {
-                    logbook.info("maze", &format!("remembered '{title}'"));
+                    logbook.info("maze", &format!("remembered '{label}'"));
                     write_json(&mut stream, "200 OK", &json!({ "ok": true, "result": text }));
                 }
                 Err(e) => write_json(&mut stream, "502 Bad Gateway", &json!({ "error": e })),
