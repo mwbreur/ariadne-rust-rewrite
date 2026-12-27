@@ -27,7 +27,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use serde_json::{Value, json};
@@ -164,11 +164,19 @@ fn fmt_ms(ms: u64) -> String {
     }
 }
 
+fn clock_hhmmss() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() % 86_400)
+        .unwrap_or(0);
+    format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+}
+
 enum Entry {
     Welcome,
-    User(String),
-    Assistant(String),
-    Reasoning(String),
+    User { text: String, clock: String },
+    Assistant { text: String, ms: u64 },
+    Reasoning { text: String, ms: u64, resolved: bool },
     ToolCall { name: String, args: String },
     ToolResult { name: String, ok: bool, output: String },
     Notice(String),
@@ -501,10 +509,16 @@ impl TuiState {
                             } else {
                                 m.content.as_str()
                             };
-                            e.push(Entry::User(body.to_owned()));
+                            e.push(Entry::User {
+                                text: body.to_owned(),
+                                clock: String::new(),
+                            });
                         }
                         "assistant" if !m.content.is_empty() => {
-                            e.push(Entry::Assistant(m.content.clone()));
+                            e.push(Entry::Assistant {
+                                text: m.content.clone(),
+                                ms: 0,
+                            });
                         }
                         _ => {}
                     }
@@ -597,7 +611,7 @@ impl TuiState {
 
     fn last_assistant_text(&self) -> Option<&str> {
         self.entries.iter().rev().find_map(|e| match e {
-            Entry::Assistant(s) if !s.is_empty() => Some(s.as_str()),
+            Entry::Assistant { text, .. } if !text.is_empty() => Some(text.as_str()),
             _ => None,
         })
     }
@@ -611,11 +625,11 @@ impl TuiState {
         for entry in &self.entries {
             match entry {
                 Entry::Welcome => {}
-                Entry::User(t) => out.push_str(&format!("## User\n\n{t}\n\n")),
-                Entry::Assistant(t) => out.push_str(&format!("## Ariadne\n\n{t}\n\n")),
-                Entry::Reasoning(t) => {
+                Entry::User { text, .. } => out.push_str(&format!("## User\n\n{text}\n\n")),
+                Entry::Assistant { text, .. } => out.push_str(&format!("## Ariadne\n\n{text}\n\n")),
+                Entry::Reasoning { text, .. } => {
                     if self.show_reasoning {
-                        out.push_str(&format!("> *Thinking:* {t}\n\n"));
+                        out.push_str(&format!("> *Thinking:* {text}\n\n"));
                     }
                 }
                 Entry::ToolCall { name, args } => {
@@ -641,17 +655,38 @@ impl TuiState {
                 let n = chunk.chars().count();
                 self.turn_chars += n;
                 self.chars_streamed += n;
-                if let Some(Entry::Assistant(buf)) = self.entries.last_mut() {
-                    buf.push_str(&chunk);
+                let elapsed = self
+                    .busy_since
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(0);
+                if let Some(Entry::Reasoning { resolved, ms, .. }) = self.entries.last_mut()
+                    && !*resolved
+                {
+                    *resolved = true;
+                    if *ms == 0 {
+                        *ms = elapsed;
+                    }
+                }
+                if let Some(Entry::Assistant { text, .. }) = self.entries.last_mut() {
+                    text.push_str(&chunk);
                 } else {
-                    self.entries.push(Entry::Assistant(chunk));
+                    self.entries.push(Entry::Assistant {
+                        text: chunk,
+                        ms: 0,
+                    });
                 }
             }
             AgentEvent::Reasoning(chunk) => {
-                if let Some(Entry::Reasoning(buf)) = self.entries.last_mut() {
-                    buf.push_str(&chunk);
+                if let Some(Entry::Reasoning { text, resolved, .. }) = self.entries.last_mut()
+                    && !*resolved
+                {
+                    text.push_str(&chunk);
                 } else {
-                    self.entries.push(Entry::Reasoning(chunk));
+                    self.entries.push(Entry::Reasoning {
+                        text: chunk,
+                        ms: 0,
+                        resolved: false,
+                    });
                 }
             }
             AgentEvent::ToolCallStarted { name } => {
@@ -720,6 +755,27 @@ impl TuiState {
                     .unwrap_or(0);
                 if let Some(t) = self.busy_since {
                     self.last_turn_secs = t.elapsed().as_secs_f32();
+                }
+                let card_ms = if self.last_metrics.latency_ms > 0 {
+                    self.last_metrics.latency_ms
+                } else {
+                    ms
+                };
+                for e in self.entries.iter_mut().rev() {
+                    match e {
+                        Entry::Assistant { ms: ams, .. } if *ams == 0 => {
+                            *ams = card_ms;
+                            break;
+                        }
+                        Entry::Reasoning { resolved, ms: rms, .. } if !*resolved => {
+                            *resolved = true;
+                            if *rms == 0 {
+                                *rms = ms;
+                            }
+                        }
+                        Entry::User { .. } => break,
+                        _ => {}
+                    }
                 }
                 if let Some(ref ledger) = self.ledger {
                     let _ = ledger.record(RecordKind::TurnEnd {
@@ -824,27 +880,39 @@ impl TuiState {
         for entry in &self.entries {
             match entry {
                 Entry::Welcome => {}
-                Entry::User(text) => {
-                    lines.push(Line::from(vec![
-                        Span::styled("▍ ", Style::default().fg(th.border)),
+                Entry::User { text, clock } => {
+                    let bar = Style::default().fg(th.gold);
+                    let mut hdr = vec![
+                        Span::styled("▍ ", bar),
                         Span::styled(
                             "you",
                             Style::default().fg(th.gold).add_modifier(Modifier::BOLD),
                         ),
-                    ]));
+                    ];
+                    if !clock.is_empty() {
+                        hdr.push(Span::styled(
+                            format!(" · {clock}"),
+                            Style::default().fg(th.muted),
+                        ));
+                    }
+                    lines.push(Line::from(hdr));
                     for part in text.split('\n') {
                         lines.push(Line::from(vec![
-                            Span::styled("▍ ", Style::default().fg(th.border)),
+                            Span::styled("▍ ", bar),
                             Span::styled(part.to_owned(), Style::default().fg(th.text)),
                         ]));
                     }
                     lines.push(Line::raw(""));
                 }
-                Entry::Assistant(text) => {
+                Entry::Assistant { text, ms } => {
                     let b_st = Style::default().fg(th.response);
                     let inner_w = box_w.saturating_sub(4).max(1);
                     let label_w = UnicodeWidthStr::width(RESPONSE_LABEL);
-                    let fill = box_w.saturating_sub(label_w + 7);
+                    let meta = if *ms > 0 {
+                        Some(fmt_ms(*ms))
+                    } else {
+                        None
+                    };
                     let mut hdr = vec![Span::styled("╭─┤ ", b_st)];
                     hdr.extend(tri_gradient_spans(
                         RESPONSE_LABEL,
@@ -853,7 +921,21 @@ impl TuiState {
                         th.gold,
                         true,
                     ));
-                    hdr.push(Span::styled(format!(" ├{}╮", "─".repeat(fill)), b_st));
+                    if let Some(ref ms_txt) = meta
+                        && box_w >= label_w + UnicodeWidthStr::width(ms_txt.as_str()) + 14
+                    {
+                        let meta_w = UnicodeWidthStr::width(ms_txt.as_str());
+                        let fill = box_w.saturating_sub(label_w + meta_w + 12);
+                        hdr.push(Span::styled(
+                            format!(" ├{}┤ ", "─".repeat(fill)),
+                            b_st,
+                        ));
+                        hdr.push(Span::styled(ms_txt.clone(), Style::default().fg(th.muted)));
+                        hdr.push(Span::styled(" ├─╮", b_st));
+                    } else {
+                        let fill = box_w.saturating_sub(label_w + 7);
+                        hdr.push(Span::styled(format!(" ├{}╮", "─".repeat(fill)), b_st));
+                    }
                     lines.push(Line::from(hdr));
 
                     for ml in render_markdown(text, th) {
@@ -873,31 +955,76 @@ impl TuiState {
                     )));
                     lines.push(Line::raw(""));
                 }
-                Entry::Reasoning(text) => {
-                    if !self.show_reasoning {
-                        continue;
+                Entry::Reasoning { text, ms, resolved } => {
+                    let head = if *resolved {
+                        "◈ thought"
+                    } else {
+                        "◈ thinking"
+                    };
+                    let est_tok = text.len().div_ceil(4).max(1) as u64;
+                    let mut meta = format!(
+                        "{}{} tok",
+                        if *resolved { "" } else { "≈" },
+                        fmt_tok(est_tok)
+                    );
+                    if *ms > 0 {
+                        meta.push_str(&format!(" · {}", fmt_ms(*ms)));
                     }
                     let dim_st = Style::default().fg(th.dim);
-                    lines.push(Line::from(vec![
-                        Span::styled("╭─┤ ", dim_st),
-                        Span::styled(
-                            "reasoning",
-                            Style::default()
-                                .fg(th.accent)
-                                .add_modifier(Modifier::ITALIC | Modifier::BOLD),
-                        ),
-                        Span::styled(" ├─", dim_st),
-                    ]));
-                    for part in text.split('\n') {
+                    let head_st = Style::default()
+                        .fg(th.accent)
+                        .add_modifier(Modifier::ITALIC | Modifier::BOLD);
+                    let txt_st = Style::default().fg(th.muted).add_modifier(Modifier::ITALIC);
+                    if !self.show_reasoning {
                         lines.push(Line::from(vec![
-                            Span::styled("│ ", dim_st),
+                            Span::styled(head, Style::default().fg(th.accent).add_modifier(Modifier::ITALIC)),
                             Span::styled(
-                                part.to_owned(),
-                                Style::default().fg(th.muted).add_modifier(Modifier::ITALIC),
+                                format!(" · {meta} · /reasoning show"),
+                                Style::default().fg(th.muted),
                             ),
                         ]));
+                        lines.push(Line::raw(""));
+                        continue;
                     }
-                    lines.push(Line::from(Span::styled("╰─", dim_st)));
+                    let inner_w = box_w.saturating_sub(4).max(1);
+                    let head_w = UnicodeWidthStr::width(head);
+                    let meta_w = UnicodeWidthStr::width(meta.as_str());
+                    let mut hdr = vec![
+                        Span::styled("╭╌┤ ", dim_st),
+                        Span::styled(head, head_st),
+                    ];
+                    if box_w >= head_w + meta_w + 14 {
+                        let fill = box_w.saturating_sub(head_w + meta_w + 12);
+                        hdr.push(Span::styled(
+                            format!(" ├{}┤ ", "╌".repeat(fill)),
+                            dim_st,
+                        ));
+                        hdr.push(Span::styled(meta, Style::default().fg(th.muted)));
+                        hdr.push(Span::styled(" ├╌╮", dim_st));
+                    } else {
+                        let fill = box_w.saturating_sub(head_w + 7);
+                        hdr.push(Span::styled(format!(" ├{}╮", "╌".repeat(fill)), dim_st));
+                    }
+                    lines.push(Line::from(hdr));
+                    let body = if text.is_empty() { "…" } else { text.as_str() };
+                    for part in body.split('\n') {
+                        for (mut row_spans, row_w) in
+                            wrap_spans_to_width(vec![Span::styled(part.to_owned(), txt_st)], inner_w)
+                        {
+                            let pad = inner_w.saturating_sub(row_w);
+                            row_spans.insert(0, Span::styled("┆ ", dim_st));
+                            if pad > 0 {
+                                row_spans.push(Span::raw(" ".repeat(pad)));
+                            }
+                            row_spans.push(Span::styled(" ┆", dim_st));
+                            lines.push(Line::from(row_spans));
+                        }
+                    }
+                    lines.push(Line::from(Span::styled(
+                        format!("╰{}╯", "╌".repeat(box_w.saturating_sub(2))),
+                        dim_st,
+                    )));
+                    lines.push(Line::raw(""));
                 }
                 Entry::ToolCall { name, args } => {
                     lines.push(Line::from(vec![
@@ -930,19 +1057,34 @@ impl TuiState {
                 }
                 Entry::Error(text) => {
                     let e_st = Style::default().fg(th.err);
+                    let inner_w = box_w.saturating_sub(4).max(1);
+                    let label = "✗ error";
+                    let label_w = UnicodeWidthStr::width(label);
+                    let fill = box_w.saturating_sub(label_w + 7);
                     lines.push(Line::from(vec![
                         Span::styled("╭─┤ ", e_st),
-                        Span::styled(
-                            "✗ error",
-                            e_st.add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(" ├─", e_st),
+                        Span::styled(label, e_st.add_modifier(Modifier::BOLD)),
+                        Span::styled(format!(" ├{}╮", "─".repeat(fill)), e_st),
                     ]));
-                    lines.push(Line::from(vec![
-                        Span::styled("│ ", e_st),
-                        Span::styled(text.clone(), Style::default().fg(th.text)),
-                    ]));
-                    lines.push(Line::from(Span::styled("╰─", e_st)));
+                    for part in text.split('\n') {
+                        for (mut row_spans, row_w) in wrap_spans_to_width(
+                            vec![Span::styled(part.to_owned(), e_st)],
+                            inner_w,
+                        ) {
+                            let pad = inner_w.saturating_sub(row_w);
+                            row_spans.insert(0, Span::styled("│ ", e_st));
+                            if pad > 0 {
+                                row_spans.push(Span::raw(" ".repeat(pad)));
+                            }
+                            row_spans.push(Span::styled(" │", e_st));
+                            lines.push(Line::from(row_spans));
+                        }
+                    }
+                    lines.push(Line::from(Span::styled(
+                        format!("╰{}╯", "─".repeat(box_w.saturating_sub(2))),
+                        e_st,
+                    )));
+                    lines.push(Line::raw(""));
                 }
             }
         }
@@ -1262,6 +1404,9 @@ impl TuiState {
     fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
         let th = self.theme;
         let area = frame.area();
+        if th.bg != Color::Reset {
+            frame.render_widget(Block::default().style(Style::default().bg(th.bg)), area);
+        }
         let input_height = (self.input.line_count() as u16 + 2).clamp(3, 6);
         let chunks = Layout::vertical([
             Constraint::Min(4),
@@ -1486,12 +1631,15 @@ impl TuiState {
                     ),
                     (
                         "skin",
-                        &["neural", "ember", "matrix", "mono"],
+                        &["neural", "sable", "slate", "amber", "mint", "graphite", "paper"],
                         match th.skin {
                             Skin::Neural => 0,
-                            Skin::Ember => 1,
-                            Skin::Matrix => 2,
-                            Skin::Mono => 3,
+                            Skin::Sable => 1,
+                            Skin::Slate => 2,
+                            Skin::Amber => 3,
+                            Skin::Mint => 4,
+                            Skin::Graphite => 5,
+                            Skin::Paper => 6,
                         },
                         "live color palette (same as Ctrl+L / /skin)",
                     ),
@@ -1742,7 +1890,7 @@ impl TuiState {
                 Line::from("  F1–F4         Switch tabs (ARIADNE / C++ / AGENTS / OPTIONS)"),
                 Line::from("  Alt+1–4       Switch tabs directly"),
                 Line::from("  F5            Toggle this help overlay"),
-                Line::from("  Ctrl+L        Cycle color skin (neural/ember/matrix/mono)"),
+                Line::from("  Ctrl+L        Cycle skin (neural/sable/slate/amber/mint/graphite/paper)"),
                 Line::from("  Ctrl+B        Toggle live Inspector sidebar"),
                 Line::from("  Ctrl+R        Toggle reasoning trace display"),
                 Line::from("  Shift/Alt+↵   Insert newline in prompt"),
@@ -2245,7 +2393,11 @@ fn handle_key(
                     confirm_flag.store(state.confirm_mode, Ordering::Relaxed);
                 }
                 3 => {
-                    let next = state.theme.skin.next();
+                    let next = if key.code == KeyCode::Left {
+                        state.theme.skin.prev()
+                    } else {
+                        state.theme.skin.next()
+                    };
                     state.theme = next.theme();
                 }
                 _ => {}
@@ -2273,7 +2425,11 @@ fn handle_key(
                     confirm_flag.store(state.confirm_mode, Ordering::Relaxed);
                 }
                 3 => {
-                    let next = state.theme.skin.next();
+                    let next = if key.code == KeyCode::Left {
+                        state.theme.skin.prev()
+                    } else {
+                        state.theme.skin.next()
+                    };
                     state.theme = next.theme();
                 }
                 _ => {}
@@ -2501,10 +2657,16 @@ fn handle_key(
                                             } else {
                                                 m.content.as_str()
                                             };
-                                            state.entries.push(Entry::User(body.to_owned()));
+                                            state.entries.push(Entry::User {
+                                                text: body.to_owned(),
+                                                clock: String::new(),
+                                            });
                                         }
                                         "assistant" if !m.content.is_empty() => {
-                                            state.entries.push(Entry::Assistant(m.content.clone()));
+                                            state.entries.push(Entry::Assistant {
+                                                text: m.content.clone(),
+                                                ms: 0,
+                                            });
                                         }
                                         _ => {}
                                     }
@@ -2642,7 +2804,7 @@ fn handle_key(
                                 state.entries.push(Entry::Notice(format!("skin: {}", skin.name())));
                             }
                             None => state.entries.push(Entry::Error(
-                                "unknown skin (use: neural, ember, matrix, mono)".to_owned(),
+                                "unknown skin (use: neural, sable, slate, amber, mint, graphite, paper)".to_owned(),
                             )),
                         }
                     }
@@ -2653,7 +2815,7 @@ fn handle_key(
                                 args: format!("\"{}\"", clip_chars(&query, 100)),
                             });
                             match client.call_tool("mazemaker_recall", json!({ "query": query, "limit": 5 })) {
-                                Ok(out) => state.entries.push(Entry::Assistant(out)),
+                                Ok(out) => state.entries.push(Entry::Assistant { text: out, ms: 0 }),
                                 Err(e) => state.entries.push(Entry::Error(e)),
                             }
                             state.auto_scroll = true;
@@ -2673,7 +2835,10 @@ fn handle_key(
                 ));
                 return;
             }
-            state.entries.push(Entry::User(trimmed.to_owned()));
+            state.entries.push(Entry::User {
+                text: trimmed.to_owned(),
+                clock: clock_hhmmss(),
+            });
             state.auto_scroll = true;
             state.busy = true;
             state.busy_since = Some(Instant::now());
@@ -2827,23 +2992,39 @@ mod tests {
             false,
             102_400,
         );
-        st.entries.push(Entry::User("hi".to_owned()));
-        st.entries.push(Entry::Assistant("hello!".to_owned()));
+        st.entries.push(Entry::User {
+            text: "hi".to_owned(),
+            clock: "02:33:50".to_owned(),
+        });
+        st.entries.push(Entry::Reasoning {
+            text: "thinking through the greeting".to_owned(),
+            ms: 482,
+            resolved: true,
+        });
+        st.entries.push(Entry::Assistant {
+            text: "hello!".to_owned(),
+            ms: 2300,
+        });
+        st.entries.push(Entry::Error("boom".to_owned()));
         let md = st.export_markdown();
         assert!(md.contains("## User\n\nhi"));
         assert!(md.contains("## Ariadne\n\nhello!"));
         assert_eq!(st.last_assistant_text(), Some("hello!"));
 
+        st.show_reasoning = true;
         for w in [40usize, 80, 110] {
             let lines = st.build_lines(w);
             let card: Vec<&Line<'static>> = lines
                 .iter()
                 .filter(|l| {
                     let s: String = l.spans.iter().map(|sp| sp.content.as_ref()).collect();
-                    s.starts_with('╭') || s.starts_with('│') || s.starts_with('╰')
+                    s.starts_with('╭')
+                        || s.starts_with('│')
+                        || s.starts_with('┆')
+                        || s.starts_with('╰')
                 })
                 .collect();
-            assert!(card.len() >= 3);
+            assert!(card.len() >= 9);
             for line in card {
                 assert_eq!(line.width(), w, "width mismatch at box_w={w}");
             }

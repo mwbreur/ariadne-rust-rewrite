@@ -4,41 +4,65 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-/// Switchable TUI color palettes.
+/// Switchable TUI color palettes matching upstream `ITERFORM/Ariadne` (`ui.cpp`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Skin {
     Neural,
-    Ember,
-    Matrix,
-    Mono,
+    Sable,
+    Slate,
+    Amber,
+    Mint,
+    Graphite,
+    Paper,
 }
 
 impl Skin {
     pub fn parse(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "neural" => Some(Self::Neural),
-            "ember" | "daemon" | "red" => Some(Self::Ember),
-            "matrix" | "cyber" | "green" => Some(Self::Matrix),
-            "mono" | "plain" => Some(Self::Mono),
+            "sable" => Some(Self::Sable),
+            "slate" => Some(Self::Slate),
+            "amber" | "ember" | "daemon" | "red" => Some(Self::Amber),
+            "mint" | "matrix" | "cyber" | "green" => Some(Self::Mint),
+            "graphite" | "mono" | "plain" => Some(Self::Graphite),
+            "paper" | "light" => Some(Self::Paper),
             _ => None,
         }
     }
 
     pub fn next(self) -> Self {
         match self {
-            Self::Neural => Self::Ember,
-            Self::Ember => Self::Matrix,
-            Self::Matrix => Self::Mono,
-            Self::Mono => Self::Neural,
+            Self::Neural => Self::Sable,
+            Self::Sable => Self::Slate,
+            Self::Slate => Self::Amber,
+            Self::Amber => Self::Mint,
+            Self::Mint => Self::Graphite,
+            Self::Graphite => Self::Paper,
+            Self::Paper => Self::Neural,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Neural => Self::Paper,
+            Self::Sable => Self::Neural,
+            Self::Slate => Self::Sable,
+            Self::Amber => Self::Slate,
+            Self::Mint => Self::Amber,
+            Self::Graphite => Self::Mint,
+            Self::Paper => Self::Graphite,
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Neural => "neural",
-            Self::Ember => "ember",
-            Self::Matrix => "matrix",
-            Self::Mono => "mono",
+            Self::Sable => "sable",
+            Self::Slate => "slate",
+            Self::Amber => "amber",
+            Self::Mint => "mint",
+            Self::Graphite => "graphite",
+            Self::Paper => "paper",
         }
     }
 
@@ -47,6 +71,7 @@ impl Skin {
             Self::Neural => Theme {
                 skin: self,
                 // Exact upstream ITERFORM/Ariadne (ui.hpp) default neural palette
+                bg: Color::Reset,
                 border: Color::Rgb(0xB0, 0x26, 0xFF),
                 title: Color::Rgb(0xF0, 0x00, 0xFF),
                 dim: Color::Rgb(0x72, 0x00, 0xA8),
@@ -75,95 +100,191 @@ impl Skin {
                 text: Color::Rgb(0xF2, 0xE9, 0xFF),
                 user: Color::Rgb(0xF2, 0xE9, 0xFF),
             },
-            Self::Ember => Theme {
+            Self::Sable => Theme {
                 skin: self,
-                border: Color::Rgb(229, 83, 75),
-                title: Color::Rgb(255, 130, 100),
-                dim: Color::Rgb(120, 45, 45),
-                hot: Color::Rgb(255, 110, 80),
-                label: Color::Rgb(240, 120, 90),
-                gold: Color::Rgb(255, 195, 80),
-                response: Color::Rgb(229, 83, 75),
-                session_label: Color::Rgb(255, 150, 110),
-                session_border: Color::Rgb(120, 45, 45),
-                accent: Color::Rgb(229, 83, 75),
-                accent_alt: Color::Rgb(240, 165, 80),
-                heading: Color::Rgb(255, 130, 100),
-                bar_bg: Color::Rgb(54, 20, 20),
-                bar_fg: Color::Rgb(255, 232, 224),
-                code_fg: Color::Rgb(245, 222, 210),
-                code_bg: Color::Rgb(38, 22, 22),
-                kw: Color::Rgb(255, 110, 95),
-                ty: Color::Rgb(255, 200, 110),
-                str_col: Color::Rgb(185, 215, 130),
-                num: Color::Rgb(255, 160, 90),
-                comment: Color::Rgb(135, 100, 95),
-                ok: Color::Rgb(120, 215, 140),
-                err: Color::Rgb(255, 95, 95),
-                warn: Color::Rgb(250, 190, 80),
-                muted: Color::Rgb(140, 115, 110),
-                text: Color::Reset,
-                user: Color::White,
+                bg: Color::Rgb(0x0D, 0x09, 0x06),
+                border: Color::Rgb(0x6E, 0x56, 0x36),
+                title: Color::Rgb(0xC9, 0xAE, 0x7E),
+                dim: Color::Rgb(0x6A, 0x5B, 0x48),
+                hot: Color::Rgb(0xF7, 0xF1, 0xE3),
+                label: Color::Rgb(0xC9, 0xAE, 0x7E),
+                gold: Color::Rgb(0xC9, 0xAE, 0x7E),
+                response: Color::Rgb(0xEF, 0xE6, 0xD2),
+                session_label: Color::Rgb(0xE8, 0xDC, 0xC2),
+                session_border: Color::Rgb(0x3A, 0x2C, 0x1A),
+                accent: Color::Rgb(0xE8, 0xDC, 0xC2),
+                accent_alt: Color::Rgb(0xC9, 0xAE, 0x7E),
+                heading: Color::Rgb(0xC9, 0xAE, 0x7E),
+                bar_bg: Color::Rgb(0x0D, 0x09, 0x06),
+                bar_fg: Color::Rgb(0xE3, 0xD9, 0xC6),
+                code_fg: Color::Rgb(0xE3, 0xD9, 0xC6),
+                code_bg: Color::Rgb(0x1A, 0x13, 0x0C),
+                kw: Color::Rgb(0xE8, 0xDC, 0xC2),
+                ty: Color::Rgb(0x8F, 0xB0, 0x7E),
+                str_col: Color::Rgb(0xC9, 0xAE, 0x7E),
+                num: Color::Rgb(0xD9, 0xA4, 0x5A),
+                comment: Color::Rgb(0x6A, 0x5B, 0x48),
+                ok: Color::Rgb(0x8F, 0xB0, 0x7E),
+                err: Color::Rgb(0xC9, 0x7E, 0x6A),
+                warn: Color::Rgb(0xD9, 0xA4, 0x5A),
+                muted: Color::Rgb(0x9C, 0x8C, 0x74),
+                text: Color::Rgb(0xE3, 0xD9, 0xC6),
+                user: Color::Rgb(0xE3, 0xD9, 0xC6),
             },
-            Self::Matrix => Theme {
+            Self::Slate => Theme {
                 skin: self,
-                border: Color::Rgb(40, 190, 95),
-                title: Color::Rgb(120, 255, 165),
-                dim: Color::Rgb(25, 105, 55),
-                hot: Color::Rgb(80, 255, 150),
-                label: Color::Rgb(60, 230, 120),
-                gold: Color::Rgb(230, 240, 110),
-                response: Color::Rgb(40, 190, 95),
-                session_label: Color::Rgb(120, 255, 165),
-                session_border: Color::Rgb(25, 105, 55),
-                accent: Color::Rgb(60, 230, 120),
-                accent_alt: Color::Rgb(40, 175, 95),
-                heading: Color::Rgb(120, 255, 165),
-                bar_bg: Color::Rgb(12, 38, 22),
-                bar_fg: Color::Rgb(185, 255, 205),
-                code_fg: Color::Rgb(170, 240, 185),
-                code_bg: Color::Rgb(12, 24, 16),
-                kw: Color::Rgb(110, 255, 150),
-                ty: Color::Rgb(210, 255, 140),
-                str_col: Color::Rgb(120, 220, 200),
-                num: Color::Rgb(240, 220, 110),
-                comment: Color::Rgb(70, 125, 85),
-                ok: Color::Rgb(95, 255, 140),
-                err: Color::Rgb(255, 95, 95),
-                warn: Color::Rgb(240, 220, 95),
-                muted: Color::Rgb(65, 115, 80),
-                text: Color::Reset,
-                user: Color::Rgb(215, 255, 225),
+                bg: Color::Rgb(0x0B, 0x0E, 0x12),
+                border: Color::Rgb(0x3E, 0x4E, 0x60),
+                title: Color::Rgb(0x7F, 0xA6, 0xC9),
+                dim: Color::Rgb(0x5A, 0x66, 0x72),
+                hot: Color::Rgb(0xE8, 0xF1, 0xFA),
+                label: Color::Rgb(0x7F, 0xA6, 0xC9),
+                gold: Color::Rgb(0xC9, 0xB3, 0x7F),
+                response: Color::Rgb(0xB8, 0xD4, 0xEC),
+                session_label: Color::Rgb(0x9C, 0xC3, 0xE5),
+                session_border: Color::Rgb(0x24, 0x30, 0x3E),
+                accent: Color::Rgb(0x9C, 0xC3, 0xE5),
+                accent_alt: Color::Rgb(0x7F, 0xA6, 0xC9),
+                heading: Color::Rgb(0x7F, 0xA6, 0xC9),
+                bar_bg: Color::Rgb(0x0B, 0x0E, 0x12),
+                bar_fg: Color::Rgb(0xD8, 0xDE, 0xE6),
+                code_fg: Color::Rgb(0xD8, 0xDE, 0xE6),
+                code_bg: Color::Rgb(0x14, 0x1A, 0x22),
+                kw: Color::Rgb(0x9C, 0xC3, 0xE5),
+                ty: Color::Rgb(0x7F, 0xBF, 0x8F),
+                str_col: Color::Rgb(0xC9, 0xB3, 0x7F),
+                num: Color::Rgb(0xD9, 0xA6, 0x5A),
+                comment: Color::Rgb(0x5A, 0x66, 0x72),
+                ok: Color::Rgb(0x7F, 0xBF, 0x8F),
+                err: Color::Rgb(0xC9, 0x7A, 0x7A),
+                warn: Color::Rgb(0xD9, 0xA6, 0x5A),
+                muted: Color::Rgb(0x8A, 0x94, 0xA0),
+                text: Color::Rgb(0xD8, 0xDE, 0xE6),
+                user: Color::Rgb(0xD8, 0xDE, 0xE6),
             },
-            Self::Mono => Theme {
+            Self::Amber => Theme {
                 skin: self,
-                border: Color::Gray,
-                title: Color::White,
-                dim: Color::DarkGray,
-                hot: Color::White,
-                label: Color::Gray,
-                gold: Color::White,
-                response: Color::Gray,
-                session_label: Color::White,
-                session_border: Color::DarkGray,
-                accent: Color::White,
-                accent_alt: Color::Gray,
-                heading: Color::White,
-                bar_bg: Color::DarkGray,
-                bar_fg: Color::White,
-                code_fg: Color::White,
-                code_bg: Color::Black,
-                kw: Color::White,
-                ty: Color::Gray,
-                str_col: Color::Gray,
-                num: Color::White,
-                comment: Color::DarkGray,
-                ok: Color::White,
-                err: Color::White,
-                warn: Color::Gray,
-                muted: Color::DarkGray,
-                text: Color::Reset,
-                user: Color::White,
+                bg: Color::Rgb(0x0C, 0x08, 0x00),
+                border: Color::Rgb(0x7A, 0x5A, 0x1E),
+                title: Color::Rgb(0xE8, 0xA3, 0x3D),
+                dim: Color::Rgb(0x7A, 0x62, 0x38),
+                hot: Color::Rgb(0xFF, 0xE3, 0xB0),
+                label: Color::Rgb(0xE8, 0xA3, 0x3D),
+                gold: Color::Rgb(0xFF, 0xD0, 0x8A),
+                response: Color::Rgb(0xFF, 0xD0, 0x8A),
+                session_label: Color::Rgb(0xFF, 0xB8, 0x4D),
+                session_border: Color::Rgb(0x3A, 0x2A, 0x0C),
+                accent: Color::Rgb(0xFF, 0xB8, 0x4D),
+                accent_alt: Color::Rgb(0xE8, 0xA3, 0x3D),
+                heading: Color::Rgb(0xE8, 0xA3, 0x3D),
+                bar_bg: Color::Rgb(0x0C, 0x08, 0x00),
+                bar_fg: Color::Rgb(0xEF, 0xD9, 0xB8),
+                code_fg: Color::Rgb(0xEF, 0xD9, 0xB8),
+                code_bg: Color::Rgb(0x1A, 0x12, 0x04),
+                kw: Color::Rgb(0xFF, 0xB8, 0x4D),
+                ty: Color::Rgb(0xBF, 0xC9, 0x7A),
+                str_col: Color::Rgb(0xFF, 0xD0, 0x8A),
+                num: Color::Rgb(0xFF, 0x9A, 0x3D),
+                comment: Color::Rgb(0x7A, 0x62, 0x38),
+                ok: Color::Rgb(0xBF, 0xC9, 0x7A),
+                err: Color::Rgb(0xE8, 0x6A, 0x4D),
+                warn: Color::Rgb(0xFF, 0x9A, 0x3D),
+                muted: Color::Rgb(0xA8, 0x8C, 0x5C),
+                text: Color::Rgb(0xEF, 0xD9, 0xB8),
+                user: Color::Rgb(0xEF, 0xD9, 0xB8),
+            },
+            Self::Mint => Theme {
+                skin: self,
+                bg: Color::Rgb(0x07, 0x0B, 0x08),
+                border: Color::Rgb(0x2E, 0x5A, 0x3E),
+                title: Color::Rgb(0x6F, 0xCF, 0x97),
+                dim: Color::Rgb(0x4E, 0x62, 0x56),
+                hot: Color::Rgb(0xC8, 0xF5, 0xDC),
+                label: Color::Rgb(0x6F, 0xCF, 0x97),
+                gold: Color::Rgb(0xC9, 0xC9, 0x8A),
+                response: Color::Rgb(0xA8, 0xEF, 0xC6),
+                session_label: Color::Rgb(0x8F, 0xE6, 0xB4),
+                session_border: Color::Rgb(0x1A, 0x33, 0x24),
+                accent: Color::Rgb(0x8F, 0xE6, 0xB4),
+                accent_alt: Color::Rgb(0x6F, 0xCF, 0x97),
+                heading: Color::Rgb(0x6F, 0xCF, 0x97),
+                bar_bg: Color::Rgb(0x07, 0x0B, 0x08),
+                bar_fg: Color::Rgb(0xD6, 0xE4, 0xDA),
+                code_fg: Color::Rgb(0xD6, 0xE4, 0xDA),
+                code_bg: Color::Rgb(0x0E, 0x18, 0x12),
+                kw: Color::Rgb(0x8F, 0xE6, 0xB4),
+                ty: Color::Rgb(0x7F, 0xC9, 0xE6),
+                str_col: Color::Rgb(0xC9, 0xC9, 0x8A),
+                num: Color::Rgb(0xD9, 0xC9, 0x6A),
+                comment: Color::Rgb(0x4E, 0x62, 0x56),
+                ok: Color::Rgb(0x8F, 0xE6, 0xB4),
+                err: Color::Rgb(0xE0, 0x8A, 0x7A),
+                warn: Color::Rgb(0xD9, 0xC9, 0x6A),
+                muted: Color::Rgb(0x86, 0xA0, 0x92),
+                text: Color::Rgb(0xD6, 0xE4, 0xDA),
+                user: Color::Rgb(0xD6, 0xE4, 0xDA),
+            },
+            Self::Graphite => Theme {
+                skin: self,
+                bg: Color::Rgb(0x0A, 0x0A, 0x0A),
+                border: Color::Rgb(0x4A, 0x4A, 0x4A),
+                title: Color::Rgb(0xCF, 0xCF, 0xCF),
+                dim: Color::Rgb(0x5C, 0x5C, 0x5C),
+                hot: Color::Rgb(0xFF, 0xFF, 0xFF),
+                label: Color::Rgb(0xB8, 0xB8, 0xB8),
+                gold: Color::Rgb(0xB8, 0xB8, 0xB8),
+                response: Color::Rgb(0xE4, 0xE4, 0xE4),
+                session_label: Color::Rgb(0xF0, 0xF0, 0xF0),
+                session_border: Color::Rgb(0x2A, 0x2A, 0x2A),
+                accent: Color::Rgb(0xF0, 0xF0, 0xF0),
+                accent_alt: Color::Rgb(0xCF, 0xCF, 0xCF),
+                heading: Color::Rgb(0xCF, 0xCF, 0xCF),
+                bar_bg: Color::Rgb(0x0A, 0x0A, 0x0A),
+                bar_fg: Color::Rgb(0xD4, 0xD4, 0xD4),
+                code_fg: Color::Rgb(0xD4, 0xD4, 0xD4),
+                code_bg: Color::Rgb(0x16, 0x16, 0x16),
+                kw: Color::Rgb(0xF0, 0xF0, 0xF0),
+                ty: Color::Rgb(0xCF, 0xCF, 0xCF),
+                str_col: Color::Rgb(0xB8, 0xB8, 0xB8),
+                num: Color::Rgb(0xA8, 0xA8, 0xA8),
+                comment: Color::Rgb(0x5C, 0x5C, 0x5C),
+                ok: Color::Rgb(0xE8, 0xE8, 0xE8),
+                err: Color::Rgb(0xFF, 0xFF, 0xFF),
+                warn: Color::Rgb(0xA8, 0xA8, 0xA8),
+                muted: Color::Rgb(0x8C, 0x8C, 0x8C),
+                text: Color::Rgb(0xD4, 0xD4, 0xD4),
+                user: Color::Rgb(0xD4, 0xD4, 0xD4),
+            },
+            Self::Paper => Theme {
+                skin: self,
+                bg: Color::Rgb(0xEF, 0xEA, 0xE0),
+                border: Color::Rgb(0x8A, 0x82, 0x72),
+                title: Color::Rgb(0x4A, 0x42, 0x38),
+                dim: Color::Rgb(0x8A, 0x82, 0x72),
+                hot: Color::Rgb(0x1A, 0x17, 0x12),
+                label: Color::Rgb(0x4A, 0x42, 0x38),
+                gold: Color::Rgb(0x7A, 0x62, 0x32),
+                response: Color::Rgb(0x3A, 0x34, 0x2C),
+                session_label: Color::Rgb(0x2E, 0x5A, 0x7A),
+                session_border: Color::Rgb(0xB8, 0xB0, 0xA0),
+                accent: Color::Rgb(0x2E, 0x5A, 0x7A),
+                accent_alt: Color::Rgb(0x4A, 0x42, 0x38),
+                heading: Color::Rgb(0x4A, 0x42, 0x38),
+                bar_bg: Color::Rgb(0xEF, 0xEA, 0xE0),
+                bar_fg: Color::Rgb(0x2A, 0x26, 0x22),
+                code_fg: Color::Rgb(0x2A, 0x26, 0x22),
+                code_bg: Color::Rgb(0xE4, 0xDD, 0xD0),
+                kw: Color::Rgb(0x2E, 0x5A, 0x7A),
+                ty: Color::Rgb(0x3A, 0x6A, 0x42),
+                str_col: Color::Rgb(0x7A, 0x62, 0x32),
+                num: Color::Rgb(0x8A, 0x5A, 0x2A),
+                comment: Color::Rgb(0x8A, 0x82, 0x72),
+                ok: Color::Rgb(0x3A, 0x6A, 0x42),
+                err: Color::Rgb(0x8A, 0x3A, 0x32),
+                warn: Color::Rgb(0x8A, 0x5A, 0x2A),
+                muted: Color::Rgb(0x5C, 0x56, 0x4C),
+                text: Color::Rgb(0x2A, 0x26, 0x22),
+                user: Color::Rgb(0x2A, 0x26, 0x22),
             },
         }
     }
@@ -172,6 +293,7 @@ impl Skin {
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub skin: Skin,
+    pub bg: Color,
     pub border: Color,
     pub title: Color,
     pub dim: Color,
@@ -687,13 +809,26 @@ fn main() {}
     #[test]
     fn skin_parse_and_cycle_includes_matrix() {
         assert_eq!(Skin::parse("neural"), Some(Skin::Neural));
-        assert_eq!(Skin::parse("ember"), Some(Skin::Ember));
-        assert_eq!(Skin::parse("matrix"), Some(Skin::Matrix));
-        assert_eq!(Skin::parse("mono"), Some(Skin::Mono));
+        assert_eq!(Skin::parse("sable"), Some(Skin::Sable));
+        assert_eq!(Skin::parse("slate"), Some(Skin::Slate));
+        assert_eq!(Skin::parse("amber"), Some(Skin::Amber));
+        assert_eq!(Skin::parse("ember"), Some(Skin::Amber));
+        assert_eq!(Skin::parse("mint"), Some(Skin::Mint));
+        assert_eq!(Skin::parse("matrix"), Some(Skin::Mint));
+        assert_eq!(Skin::parse("graphite"), Some(Skin::Graphite));
+        assert_eq!(Skin::parse("mono"), Some(Skin::Graphite));
+        assert_eq!(Skin::parse("paper"), Some(Skin::Paper));
         assert_eq!(Skin::parse("unknown"), None);
-        assert_eq!(Skin::Neural.next(), Skin::Ember);
-        assert_eq!(Skin::Ember.next(), Skin::Matrix);
-        assert_eq!(Skin::Matrix.next(), Skin::Mono);
-        assert_eq!(Skin::Mono.next(), Skin::Neural);
+        assert_eq!(Skin::Neural.next(), Skin::Sable);
+        assert_eq!(Skin::Sable.next(), Skin::Slate);
+        assert_eq!(Skin::Slate.next(), Skin::Amber);
+        assert_eq!(Skin::Amber.next(), Skin::Mint);
+        assert_eq!(Skin::Mint.next(), Skin::Graphite);
+        assert_eq!(Skin::Graphite.next(), Skin::Paper);
+        assert_eq!(Skin::Paper.next(), Skin::Neural);
+        assert_eq!(Skin::Neural.prev(), Skin::Paper);
+        assert_eq!(Skin::Paper.prev(), Skin::Graphite);
+        assert_eq!(Skin::Neural.theme().bg, Color::Reset);
+        assert_eq!(Skin::Paper.theme().bg, Color::Rgb(0xEF, 0xEA, 0xE0));
     }
 }
