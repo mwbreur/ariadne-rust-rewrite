@@ -2422,6 +2422,16 @@ fn entry_copy_text(entry: &Entry) -> Option<String> {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + text.len() * 2);
+    out.extend_from_slice(&[0xFF, 0xFE]);
+    for u in text.encode_utf16() {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out
+}
+
 fn copy_to_clipboard(text: &str) -> Result<(), String> {
     #[cfg(windows)]
     let candidates: &[(&str, &[&str])] = &[("clip", &[])];
@@ -2440,6 +2450,9 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
             .spawn()
         {
             if let Some(mut stdin) = child.stdin.take() {
+                #[cfg(windows)]
+                let _ = stdin.write_all(&encode_utf16le_with_bom(text));
+                #[cfg(not(windows))]
                 let _ = stdin.write_all(text.as_bytes());
             }
             if child.wait().is_ok_and(|s| s.success()) {
@@ -3725,5 +3738,19 @@ mod tests {
         save_history(&hist_file, &["line1\nline2".to_owned()]);
         assert_eq!(load_history(&hist_file), vec!["line1 line2"]);
         let _ = std::fs::remove_file(&hist_file);
+    }
+
+    #[test]
+    fn encodes_utf16le_with_bom_for_windows_clipboard() {
+        let sample = "✅ → — ⚠️";
+        let bytes = encode_utf16le_with_bom(sample);
+        assert_eq!(&bytes[..2], &[0xFF, 0xFE]);
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        assert_eq!(String::from_utf16(&units).unwrap(), sample);
     }
 }
