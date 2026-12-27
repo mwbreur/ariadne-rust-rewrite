@@ -30,6 +30,7 @@ It combines:
 - Runtime-discovered Model Context Protocol (MCP) tools and native coding, patch, shell, vision, web, skills, cron, MazeMaker, and `desktopd` tools.
 - An append-oriented `TapeWindow` designed for inference-prefix reuse, explicit epochs, KV watermarks, and `/rebase`.
 - External long-term memory through MazeMaker (auto-recall, redacted background turn soak, revisioned `/plan` ledger).
+- Cron scheduling with local output/session records and per-job model/base-URL overrides. The scheduler is a **partial upstream port**: provider routing, pre-run scripts, skills injection, `[SILENT]`, tick/turn arbitration, and per-job watchdog semantics are not yet implemented; see the [cron parity rows](docs/PARITY_MATRIX.md#5-tools-persistence-cron-gateway--security).
 - A concurrent `ratatui` TUI matching the upstream look and feel, with 7 skins and clickable copy icons.
 - An embedded **Web Mission Control** UI launchable in one step via `ariadne web` or `/web`.
 
