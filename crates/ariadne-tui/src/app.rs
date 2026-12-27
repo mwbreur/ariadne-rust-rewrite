@@ -10,9 +10,9 @@ use ariadne_cron::JobStore;
 use ariadne_desktop::{DesktopClient, TcpProxyClient};
 use ariadne_know::Catalogue;
 use ariadne_tools::{
-    MazeClient, McpClient, ToolEntry, ToolRegistry, desktop_tool_entries_with_client,
-    fs_tool_entries, maze_tool_entries, mcp_tool_entries, patch_tool_entries, shell_tool_entries,
-    vision_tool_entries, web_tool_entries,
+    MazeClient, McpClient, ToolEntry, ToolGate, ToolRegistry, WebsitePolicy,
+    desktop_tool_entries_with_client, fs_tool_entries, maze_tool_entries, mcp_tool_entries,
+    patch_tool_entries, shell_tool_entries, vision_tool_entries, web_tool_entries_with_policy,
 };
 use serde_json::{Value, json};
 
@@ -25,6 +25,7 @@ pub struct RuntimeInfo {
     pub catalogue: Arc<Catalogue>,
     pub mcp_tools: usize,
     pub cron_jobs: usize,
+    pub read_only: bool,
 }
 
 /// Construct a `DesktopClient` from config, returning `None` if no transport is configured
@@ -308,7 +309,11 @@ pub fn build_registry(home: &AriadneHome, cfg: &Config) -> (Arc<ToolRegistry>, R
     for entry in vision_tool_entries() {
         reg.register(entry);
     }
-    for entry in web_tool_entries() {
+    let policy = WebsitePolicy {
+        allow_domains: cfg.web.allow_domains.clone(),
+        deny_domains: cfg.web.deny_domains.clone(),
+    };
+    for entry in web_tool_entries_with_policy(policy) {
         reg.register(entry);
     }
 
@@ -372,6 +377,12 @@ pub fn build_registry(home: &AriadneHome, cfg: &Config) -> (Arc<ToolRegistry>, R
         }
     }
 
+    let gate = ToolGate {
+        disabled: cfg.tools.disabled.iter().cloned().collect(),
+        read_only: cfg.tools.read_only,
+    };
+    reg.apply_gate(&gate);
+
     let info = RuntimeInfo {
         desktop_ready,
         maze_ready,
@@ -379,6 +390,7 @@ pub fn build_registry(home: &AriadneHome, cfg: &Config) -> (Arc<ToolRegistry>, R
         catalogue,
         mcp_tools,
         cron_jobs,
+        read_only: cfg.tools.read_only,
     };
     (Arc::new(reg), info)
 }
@@ -398,6 +410,11 @@ pub fn build_agent(home: &AriadneHome, cfg: &Config) -> Result<(Agent, RuntimeIn
         child_registry,
         Arc::clone(&interrupt),
     ));
+    let gate = ToolGate {
+        disabled: cfg.tools.disabled.iter().cloned().collect(),
+        read_only: cfg.tools.read_only,
+    };
+    parent_reg.apply_gate(&gate);
 
     let llm = OpenAiClient::new(
         &cfg.model.base_url,

@@ -25,6 +25,8 @@ pub struct SkillCard {
     pub name: String,
     pub description: String,
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub triggers: Vec<String>,
     pub dir: PathBuf,
     pub skill_md: PathBuf,
     pub body: String,
@@ -214,10 +216,21 @@ impl Catalogue {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let triggers: Vec<String> = fm
+                        .get("triggers")
+                        .map(|s| {
+                            s.split(',')
+                                .map(str::trim)
+                                .filter(|t| !t.is_empty())
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     cards.push(SkillCard {
                         name,
                         description,
                         tags,
+                        triggers,
                         dir: dir.clone(),
                         skill_md: path,
                         body: body.trim().to_owned(),
@@ -333,6 +346,57 @@ impl Catalogue {
         hits
     }
 
+    /// Route skills for a prompt combining BM25F, case-insensitive trigger
+    /// substring matches (`+5.0` per matched trigger), and learned priors.
+    pub fn route(
+        &self,
+        prompt: &str,
+        limit: usize,
+        priors: &BTreeMap<String, f64>,
+    ) -> Vec<SearchHit> {
+        if self.cards.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let lower_prompt = prompt.to_lowercase();
+        let mut scores: BTreeMap<String, f64> = self
+            .search_with_priors(prompt, self.cards.len(), priors)
+            .into_iter()
+            .map(|h| (h.name, h.score))
+            .collect();
+
+        for card in &self.cards {
+            let mut bonus = 0.0;
+            for trig in &card.triggers {
+                let needle = trig.trim().to_lowercase();
+                if !needle.is_empty() && lower_prompt.contains(&needle) {
+                    bonus += 5.0;
+                }
+            }
+            if bonus > 0.0 {
+                let scale = priors
+                    .get(&card.name)
+                    .map_or(1.0, |&p| 1.0 + p.clamp(-0.5, 2.0));
+                *scores.entry(card.name.clone()).or_insert(0.0) += bonus * scale;
+            }
+        }
+
+        let mut hits: Vec<SearchHit> = scores
+            .into_iter()
+            .filter_map(|(name, score)| {
+                let c = self.find(&name)?;
+                Some(SearchHit {
+                    name: c.name.clone(),
+                    description: c.description.clone(),
+                    tags: c.tags.clone(),
+                    score,
+                })
+            })
+            .collect();
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
+        hits.truncate(limit);
+        hits
+    }
+
     /// Read a skill's `SKILL.md` or a strictly contained nested file inside `skill.dir`.
     pub fn view(&self, name: &str, rel_file: Option<&str>) -> Result<String, String> {
         let card = self
@@ -402,6 +466,7 @@ mod tests {
                 name: "general".to_owned(),
                 description: "notes".to_owned(),
                 tags: vec![],
+                triggers: vec![],
                 dir: PathBuf::from("."),
                 skill_md: PathBuf::from("SKILL.md"),
                 body: "mentions docker once in body".to_owned(),
@@ -410,6 +475,7 @@ mod tests {
                 name: "docker-deploy".to_owned(),
                 description: "Deploy containers".to_owned(),
                 tags: vec!["docker".to_owned(), "podman".to_owned()],
+                triggers: vec![],
                 dir: PathBuf::from("."),
                 skill_md: PathBuf::from("SKILL.md"),
                 body: "Steps for containers.".to_owned(),
@@ -429,6 +495,7 @@ mod tests {
                 name: "alpha".to_owned(),
                 description: "rust helper".to_owned(),
                 tags: vec![],
+                triggers: vec![],
                 dir: PathBuf::from("."),
                 skill_md: PathBuf::from("SKILL.md"),
                 body: "rust tips".to_owned(),
@@ -437,6 +504,7 @@ mod tests {
                 name: "beta".to_owned(),
                 description: "rust helper".to_owned(),
                 tags: vec![],
+                triggers: vec![],
                 dir: PathBuf::from("."),
                 skill_md: PathBuf::from("SKILL.md"),
                 body: "rust tips".to_owned(),
@@ -472,5 +540,33 @@ mod tests {
         assert!(cat.view("demo-skill", Some("bad\0.txt")).is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn route_matches_triggers_and_ranks_above_plain_bm25f() {
+        let cards = vec![
+            SkillCard {
+                name: "plain-podman".to_owned(),
+                description: "podman podman notes".to_owned(),
+                tags: vec!["podman".to_owned()],
+                triggers: vec![],
+                dir: PathBuf::from("."),
+                skill_md: PathBuf::from("SKILL.md"),
+                body: "podman guide".to_owned(),
+            },
+            SkillCard {
+                name: "desktop-ops".to_owned(),
+                description: "Control isolated GUI".to_owned(),
+                tags: vec![],
+                triggers: vec!["restart desktopd".to_owned()],
+                dir: PathBuf::from("."),
+                skill_md: PathBuf::from("SKILL.md"),
+                body: "Use podman to restart.".to_owned(),
+            },
+        ];
+        let cat = Catalogue::from_cards(cards);
+        let hits = cat.route("please restart desktopd podman", 5, &BTreeMap::new());
+        assert_eq!(hits[0].name, "desktop-ops");
+        assert!(hits[0].score > hits[1].score);
     }
 }

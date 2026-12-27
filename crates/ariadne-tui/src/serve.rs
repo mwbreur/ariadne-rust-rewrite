@@ -12,7 +12,8 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ariadne_agent::{AgentEvent, RunOutcome};
-use ariadne_core::{AriadneHome, Config};
+use ariadne_core::{AriadneHome, Config, Logbook};
+use ariadne_gateway::DeviceStore;
 use serde_json::{Value, json};
 
 use crate::app::{build_agent, build_registry};
@@ -135,15 +136,31 @@ fn write_json(stream: &mut TcpStream, status: &str, body: &Value) {
     let _ = stream.flush();
 }
 
-fn is_authorized(req: &ParsedRequest, api_key: &str) -> bool {
-    if api_key.is_empty() {
+fn is_authorized(req: &ParsedRequest, api_key: &str, store: &DeviceStore) -> bool {
+    let token = req
+        .auth
+        .as_deref()
+        .and_then(|h| h.strip_prefix("Bearer "));
+    if !api_key.is_empty()
+        && let Some(tok) = token
+        && constant_time_eq(tok.as_bytes(), api_key.as_bytes())
+    {
         return true;
     }
-    let expected = format!("Bearer {api_key}");
-    match req.auth.as_deref() {
-        Some(got) => constant_time_eq(got.as_bytes(), expected.as_bytes()),
-        None => false,
+    if let Some(tok) = token
+        && store.verify_token(tok).ok().flatten().is_some()
+    {
+        return true;
     }
+    if api_key.is_empty()
+        && store
+            .list()
+            .map(|v| v.iter().all(|d| d.revoked))
+            .unwrap_or(true)
+    {
+        return true;
+    }
+    false
 }
 
 fn extract_prompt(body: &Value) -> Option<String> {
@@ -173,6 +190,8 @@ fn handle_conn(
     home: Arc<AriadneHome>,
     cfg: Arc<Config>,
     api_key: Arc<String>,
+    devices: Arc<DeviceStore>,
+    logbook: Arc<Logbook>,
 ) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
@@ -198,12 +217,14 @@ fn handle_conn(
                 "skills": info.catalogue.len(),
                 "maze_ready": info.maze_ready,
                 "desktop_ready": info.desktop_ready,
+                "read_only": info.read_only,
             }),
         );
         return;
     }
 
-    if !is_authorized(&req, &api_key) {
+    if !is_authorized(&req, &api_key, &devices) {
+        logbook.warn("serve", &format!("401 unauthorized {} {}", req.method, req.path));
         write_json(
             &mut stream,
             "401 Unauthorized",
@@ -256,6 +277,10 @@ fn handle_conn(
                 }
             };
             let stream_mode = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+            logbook.info(
+                "serve",
+                &format!("POST /v1/chat/completions stream={stream_mode} prompt_bytes={}", prompt.len()),
+            );
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -348,20 +373,33 @@ pub fn run_serve(home: &AriadneHome, cfg: &Config, bind_addr: &str, api_key: &st
     let home = Arc::new(home.clone());
     let cfg = Arc::new(cfg.clone());
     let key = Arc::new(api_key.to_owned());
+    let devices = Arc::new(DeviceStore::new(home.gateway()));
+    let logbook = Arc::new(Logbook::default_at(&home.logs()));
     let live = Arc::new(AtomicUsize::new(0));
+    logbook.info("serve", &format!("started on http://{actual} model={}", cfg.model.name));
 
     // Background cron ticker (checks due jobs every 30s).
     let cron_home = Arc::clone(&home);
     let cron_cfg = Arc::clone(&cfg);
+    let cron_log = Arc::clone(&logbook);
     let _cron_thread = thread::Builder::new().spawn(move || loop {
         thread::sleep(Duration::from_secs(30));
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::app::run_due_cron_jobs(&cron_home, &cron_cfg)
         }));
         match res {
-            Ok(Ok(n)) if n > 0 => eprintln!("ariadne --serve: executed {n} due cron job(s)"),
-            Ok(Err(e)) => eprintln!("ariadne --serve: cron error: {e}"),
-            Err(_) => eprintln!("ariadne --serve: cron ticker caught panic"),
+            Ok(Ok(n)) if n > 0 => {
+                cron_log.info("cron", &format!("executed {n} due cron job(s)"));
+                eprintln!("ariadne --serve: executed {n} due cron job(s)");
+            }
+            Ok(Err(e)) => {
+                cron_log.error("cron", &format!("cron error: {e}"));
+                eprintln!("ariadne --serve: cron error: {e}");
+            }
+            Err(_) => {
+                cron_log.error("cron", "cron ticker caught panic");
+                eprintln!("ariadne --serve: cron ticker caught panic");
+            }
             _ => {}
         }
     });
@@ -378,10 +416,12 @@ pub fn run_serve(home: &AriadneHome, cfg: &Config, bind_addr: &str, api_key: &st
         let home_c = Arc::clone(&home);
         let cfg_c = Arc::clone(&cfg);
         let key_c = Arc::clone(&key);
+        let dev_c = Arc::clone(&devices);
+        let log_c = Arc::clone(&logbook);
         let live_c = Arc::clone(&live);
         let spawned = thread::Builder::new().spawn(move || {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                handle_conn(stream, home_c, cfg_c, key_c);
+                handle_conn(stream, home_c, cfg_c, key_c, dev_c, log_c);
             }));
             live_c.fetch_sub(1, Ordering::AcqRel);
         });
@@ -409,9 +449,14 @@ mod tests {
         let mut cfg = Config::default();
         cfg.memory.mazemaker_url.clear();
         cfg.desktop.enabled = false;
-        let home = Arc::new(AriadneHome::new(std::env::temp_dir().join("ariadne-serve-test-home")));
+        let home = Arc::new(AriadneHome::new(std::env::temp_dir().join(format!(
+            "ariadne-serve-test-home-{}",
+            std::process::id()
+        ))));
         let cfg = Arc::new(cfg);
         let key = Arc::new("secret-token".to_owned());
+        let devices = Arc::new(DeviceStore::new(home.gateway()));
+        let logbook = Arc::new(Logbook::default_at(&home.logs()));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -419,7 +464,14 @@ mod tests {
         let server = thread::spawn(move || {
             for _ in 0..3 {
                 let (s, _) = listener.accept().unwrap();
-                handle_conn(s, Arc::clone(&home), Arc::clone(&cfg), Arc::clone(&key));
+                handle_conn(
+                    s,
+                    Arc::clone(&home),
+                    Arc::clone(&cfg),
+                    Arc::clone(&key),
+                    Arc::clone(&devices),
+                    Arc::clone(&logbook),
+                );
             }
         });
 
@@ -459,5 +511,34 @@ mod tests {
         let end = format_sse_chunk("id-1", "m", None, Some("stop"));
         let ve: Value = serde_json::from_str(end.trim_start_matches("data: ").trim()).unwrap();
         assert_eq!(ve["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn paired_device_token_authenticates_and_revoked_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "ariadne-serve-gw-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DeviceStore::new(&dir);
+        let (dev, token) = store.pair("demo-phone").unwrap();
+
+        let mk_req = |auth: Option<String>| ParsedRequest {
+            method: "GET".to_owned(),
+            path: "/v1/models".to_owned(),
+            auth,
+            body: Vec::new(),
+        };
+
+        // Active paired device disables open dev mode even when api_key is empty.
+        assert!(!is_authorized(&mk_req(None), "", &store));
+        assert!(!is_authorized(&mk_req(Some("Bearer wrong".to_owned())), "", &store));
+        assert!(is_authorized(&mk_req(Some(format!("Bearer {token}"))), "", &store));
+
+        store.revoke(&dev.id).unwrap();
+        assert!(!is_authorized(&mk_req(Some(format!("Bearer {token}"))), "fallback-key", &store));
+        assert!(is_authorized(&mk_req(Some("Bearer fallback-key".to_owned())), "fallback-key", &store));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

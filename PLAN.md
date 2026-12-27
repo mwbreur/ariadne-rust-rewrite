@@ -116,16 +116,16 @@ Planned future crates (added when their milestone begins):
 - [x] Executable `desktop_*` tool handlers (`ToolRegistry::execute`, JSON schemas, PNG binary channel → `[[IMAGE ...]]` marker)
 
 ### Phase 2 — Parity with C++ Ariadne (Target: 2.5–4 months)
-- [ ] `ariadne-context`: prefix-stable epochs, KV watermarks, MazeMaker pod integration
-- [ ] `ariadne-tools`: MCP client (HTTP/SSE + header CTL sanitization + schema cache), `url_safety`, `website_policy`, `delegate_task`
-- [ ] `ariadne-know`: BM25F skill/memory catalogue, router, triggers, tripwires
-- [ ] `ariadne-learn`: multi-instance safe ledger using OS file locks (`fs4`), atomic writes, explicit error propagation (fixing C++ `23b7bf6`'s ignored `record()` return value)
-- [ ] `ariadne-net`: `--serve` OpenAI-compatible endpoint, device gateway (constant-time auth), cron scheduler
+- [x] `ariadne-agent`: prefix-stable epochs (`epoch()`), KV watermarks (`set_watermark_pct()`), runtime model hot-switch (`set_model()`), and MazeMaker pod auto-recall integration
+- [x] `ariadne-tools`: MCP client (Streamable HTTP + header CTL sanitization + `tools/list`), `WebsitePolicy` (`web.allow_domains` / `web.deny_domains`), `ToolGate` (`tools.disabled` + `--read-only`), `delegate_task`
+- [x] `ariadne-know`: BM25F skill/memory catalogue, triggers/tripwires (`route()`), prior-boosted `search_with_priors()`
+- [x] `ariadne-learn`: multi-instance safe ledger using OS file locks (`fs2`), rotating CRC32C segments, atomic `snapshot.json`, explicit error propagation (fixing C++ `23b7bf6`'s ignored `record()` return value)
+- [x] `ariadne-net` / `ariadne-tui`: `--serve` OpenAI-compatible endpoint with `ariadne-gateway` device token auth (constant-time, revocation-enforced), rotating `Logbook`, cron scheduler ticker, and TUI `/cron`, `/gateway`, `/model`, live Inspector telemetry
 
 ### Phase 3 — Hardening & Tests (Target: 4–6 months)
 - [ ] Behavioral parity tests against `ITERFORM/Ariadne` fixtures
-- [ ] Cross-platform CI matrix (`x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc`)
-- [ ] Multi-instance shared-ledger soak tests
+- [x] Cross-platform CI matrix (`x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc`)
+- [x] Multi-instance shared-ledger concurrency soak test
 - [ ] Optional `#[cfg(unix)]` `limbo` integration if needed (otherwise keep external)
 
 ---

@@ -15,6 +15,8 @@ use ariadne_core::{
     AriadneHome, Config, Message, Session, derive_title, list_sessions, load_session,
     new_session_id, now_unix, save_session,
 };
+use ariadne_cron::JobStore;
+use ariadne_gateway::DeviceStore;
 use ariadne_know::Catalogue;
 use ariadne_learn::{Ledger, RecordKind};
 use ariadne_tools::{MazeClient, write_file_atomic};
@@ -42,10 +44,13 @@ const SLASH_COMMANDS: &[&str] = &[
     "/clear",
     "/compact",
     "/copy",
+    "/cron",
     "/exit",
+    "/gateway",
     "/help",
     "/learn",
     "/maze",
+    "/model",
     "/new",
     "/pin",
     "/quit",
@@ -92,6 +97,7 @@ fn save_history(path: &Path, items: &[String]) {
 enum UiCmd {
     Send(String),
     Restore(Vec<Message>),
+    SetModel(String),
     Compact,
     Reset,
     Quit,
@@ -99,7 +105,7 @@ enum UiCmd {
 
 enum WorkerMsg {
     Event(AgentEvent),
-    Done(RunOutcome, Vec<Message>),
+    Done(RunOutcome, Vec<Message>, i64),
     Compacted { before: i64, after: i64, changed: bool },
 }
 
@@ -285,6 +291,9 @@ enum SlashCmd {
     Resume(String),
     Copy,
     Save(String),
+    Cron(Option<String>),
+    Gateway(Option<String>),
+    Model(Option<String>),
     ToggleReasoning,
     Skin(Option<String>),
     Maze(String),
@@ -313,6 +322,9 @@ fn parse_slash(raw: &str) -> Option<SlashCmd> {
         "/resume" => arg.map(|id| SlashCmd::Resume(id.to_owned())),
         "/copy" => Some(SlashCmd::Copy),
         "/save" => arg.map(|p| SlashCmd::Save(p.to_owned())),
+        "/cron" => Some(SlashCmd::Cron(arg.map(str::to_owned))),
+        "/gateway" => Some(SlashCmd::Gateway(arg.map(str::to_owned))),
+        "/model" => Some(SlashCmd::Model(arg.map(str::to_owned))),
         "/reasoning" => Some(SlashCmd::ToggleReasoning),
         "/skin" => Some(SlashCmd::Skin(arg.map(str::to_owned))),
         "/maze" => arg.map(|q| SlashCmd::Maze(q.to_owned())),
@@ -372,11 +384,18 @@ struct TuiState {
     ledger: Option<Ledger>,
     session_id: String,
     session_created: u64,
+    est_tokens: i64,
+    read_only: bool,
+    mcp_tools: usize,
+    cron_jobs: usize,
     sessions_dir: std::path::PathBuf,
+    cron_dir: std::path::PathBuf,
+    gateway_dir: std::path::PathBuf,
     history_path: std::path::PathBuf,
 }
 
 impl TuiState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         model: String,
         base_url: String,
@@ -384,6 +403,8 @@ impl TuiState {
         tool_list: Vec<String>,
         ledger: Option<Ledger>,
         sessions_dir: std::path::PathBuf,
+        cron_dir: std::path::PathBuf,
+        gateway_dir: std::path::PathBuf,
         history_path: std::path::PathBuf,
         resumed: Option<&Session>,
     ) -> Self {
@@ -451,7 +472,13 @@ impl TuiState {
             ledger,
             session_id,
             session_created,
+            est_tokens: 0,
+            read_only: info.read_only,
+            mcp_tools: info.mcp_tools,
+            cron_jobs: info.cron_jobs,
             sessions_dir,
+            cron_dir,
+            gateway_dir,
             history_path,
         }
     }
@@ -800,6 +827,32 @@ impl TuiState {
             Span::styled("  skills  ", Style::default().fg(th.muted)),
             Span::styled(format!("{}", self.catalogue.len()), Style::default().fg(th.text)),
         ]));
+        let short_sid = if self.session_id.len() > 8 {
+            &self.session_id[self.session_id.len() - 8..]
+        } else {
+            &self.session_id
+        };
+        lines.push(Line::from(vec![
+            Span::styled("  session ", Style::default().fg(th.muted)),
+            Span::styled(short_sid.to_owned(), Style::default().fg(th.text)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("  tokens  ", Style::default().fg(th.muted)),
+            Span::styled(format!("~{}", self.est_tokens), Style::default().fg(th.text)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("  cron/mcp", Style::default().fg(th.muted)),
+            Span::styled(
+                format!(" {} / {}", self.cron_jobs, self.mcp_tools),
+                Style::default().fg(th.text),
+            ),
+        ]));
+        if self.read_only {
+            lines.push(Line::from(vec![
+                Span::styled("  mode    ", Style::default().fg(th.muted)),
+                Span::styled("READ-ONLY", Style::default().fg(th.warn).add_modifier(Modifier::BOLD)),
+            ]));
+        }
         if let Some(ref ledger) = self.ledger {
             let st = ledger.stats();
             let pct = st
@@ -928,8 +981,9 @@ impl TuiState {
         } else {
             self.status_note.clone()
         };
+        let ro_tag = if self.read_only { " │ RO" } else { "" };
         let status_text = format!(
-            " ◈ ariadne v{VERSION} │ {} │ {} tools │ {maze_tag} {desktop_tag} │ {} │ {state_tag}",
+            " ◈ ariadne v{VERSION} │ {} │ {} tools{ro_tag} │ {maze_tag} {desktop_tag} │ {} │ {state_tag}",
             self.model,
             self.tool_list.len(),
             th.skin.name()
@@ -1176,10 +1230,14 @@ pub fn run_tui(home: &AriadneHome, cfg: &Config, resume_session: Option<Session>
                         let _ = ev_tx.send(WorkerMsg::Event(ev));
                     });
                     let snapshot = agent.transcript().to_vec();
-                    let _ = ev_tx.send(WorkerMsg::Done(outcome, snapshot));
+                    let est = agent.est_tokens();
+                    let _ = ev_tx.send(WorkerMsg::Done(outcome, snapshot, est));
                 }
                 UiCmd::Restore(messages) => {
                     agent.restore_transcript(messages);
+                }
+                UiCmd::SetModel(name) => {
+                    agent.set_model(name);
                 }
                 UiCmd::Compact => {
                     let (before, after, changed) = agent.compact();
@@ -1201,6 +1259,8 @@ pub fn run_tui(home: &AriadneHome, cfg: &Config, resume_session: Option<Session>
         tool_list,
         ledger,
         home.sessions(),
+        home.cron(),
+        home.gateway(),
         home.state().join("history.txt"),
         resume_session.as_ref(),
     );
@@ -1210,15 +1270,17 @@ pub fn run_tui(home: &AriadneHome, cfg: &Config, resume_session: Option<Session>
         while let Ok(msg) = ev_rx.try_recv() {
             match msg {
                 WorkerMsg::Event(ev) => state.apply_agent_event(ev),
-                WorkerMsg::Done(outcome, snapshot) => {
+                WorkerMsg::Done(outcome, snapshot, est) => {
                     state.busy = false;
                     state.busy_since = None;
+                    state.est_tokens = est;
                     if outcome == RunOutcome::MaxIterations {
                         state.status_note = "max iterations".to_owned();
                     }
                     state.persist_transcript(snapshot);
                 }
                 WorkerMsg::Compacted { before, after, changed } => {
+                    state.est_tokens = after;
                     if changed {
                         let note = format!("compacted tape: ~{before} -> ~{after} est tokens");
                         state.entries.push(Entry::Notice(note));
@@ -1340,9 +1402,132 @@ fn handle_key(
             if let Some(sc) = parse_slash(trimmed) {
                 match sc {
                     SlashCmd::Help => state.entries.push(Entry::Notice(
-                        "Commands: /help, /status, /tools, /compact, /skills [q], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|ember|matrix|mono] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /clear (/new), /quit"
+                        "Commands: /help, /status, /tools, /model [name], /compact, /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|ember|matrix|mono] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /clear (/new), /quit"
                             .to_owned(),
                     )),
+                    SlashCmd::Model(name) => match name {
+                        None => state.entries.push(Entry::Notice(format!("model: {}", state.model))),
+                        Some(m) => {
+                            state.model = m.clone();
+                            let _ = cmd_tx.send(UiCmd::SetModel(m.clone()));
+                            state.entries.push(Entry::Notice(format!("switched model to {m}")));
+                        }
+                    },
+                    SlashCmd::Cron(raw) => {
+                        let store = JobStore::new(&state.cron_dir);
+                        let args: Vec<&str> = raw
+                            .as_deref()
+                            .unwrap_or("list")
+                            .split_whitespace()
+                            .collect();
+                        match args.first().copied().unwrap_or("list") {
+                            "list" => match store.list(true) {
+                                Ok(jobs) => {
+                                    state.cron_jobs = jobs.len();
+                                    if jobs.is_empty() {
+                                        state.entries.push(Entry::Notice("no cron jobs".to_owned()));
+                                    } else {
+                                        let lines: Vec<String> = jobs
+                                            .iter()
+                                            .map(|j| {
+                                                let st = if j.enabled { "enabled" } else { "paused" };
+                                                format!("{} [{} {}] {}", j.id, st, j.schedule, j.name)
+                                            })
+                                            .collect();
+                                        state.entries.push(Entry::Notice(lines.join("\n")));
+                                    }
+                                }
+                                Err(e) => state.entries.push(Entry::Error(e.to_string())),
+                            },
+                            "pause" => match args.get(1) {
+                                Some(id) => match store.pause(id, None) {
+                                    Ok(Some(j)) => state.entries.push(Entry::Notice(format!("paused {}", j.id))),
+                                    Ok(None) => state.entries.push(Entry::Error(format!("cron job '{id}' not found"))),
+                                    Err(e) => state.entries.push(Entry::Error(e.to_string())),
+                                },
+                                None => state.entries.push(Entry::Error("usage: /cron pause <id>".to_owned())),
+                            },
+                            "resume" => match args.get(1) {
+                                Some(id) => match store.resume(id) {
+                                    Ok(Some(j)) => state.entries.push(Entry::Notice(format!("resumed {}", j.id))),
+                                    Ok(None) => state.entries.push(Entry::Error(format!("cron job '{id}' not found"))),
+                                    Err(e) => state.entries.push(Entry::Error(e.to_string())),
+                                },
+                                None => state.entries.push(Entry::Error("usage: /cron resume <id>".to_owned())),
+                            },
+                            "remove" => match args.get(1) {
+                                Some(id) => match store.remove(id) {
+                                    Ok(true) => {
+                                        state.cron_jobs = store.list(true).map(|v| v.len()).unwrap_or(0);
+                                        state.entries.push(Entry::Notice(format!("removed {id}")));
+                                    }
+                                    Ok(false) => state.entries.push(Entry::Error(format!("cron job '{id}' not found"))),
+                                    Err(e) => state.entries.push(Entry::Error(e.to_string())),
+                                },
+                                None => state.entries.push(Entry::Error("usage: /cron remove <id>".to_owned())),
+                            },
+                            other => state.entries.push(Entry::Error(format!(
+                                "unknown /cron subcommand '{other}' (use: list | pause <id> | resume <id> | remove <id>)"
+                            ))),
+                        }
+                    }
+                    SlashCmd::Gateway(raw) => {
+                        let store = DeviceStore::new(&state.gateway_dir);
+                        let trimmed = raw.as_deref().unwrap_or("devices").trim();
+                        let (verb, rest) = trimmed
+                            .split_once(char::is_whitespace)
+                            .map_or((trimmed, ""), |(v, r)| (v, r.trim()));
+                        match verb {
+                            "devices" | "list" => match store.list() {
+                                Ok(devs) if devs.is_empty() => {
+                                    state.entries.push(Entry::Notice("no paired devices".to_owned()));
+                                }
+                                Ok(devs) => {
+                                    let lines: Vec<String> = devs
+                                        .iter()
+                                        .map(|d| {
+                                            let st = if d.revoked { "revoked" } else { "active" };
+                                            format!("{} [{}] {}", d.id, st, d.name)
+                                        })
+                                        .collect();
+                                    state.entries.push(Entry::Notice(lines.join("\n")));
+                                }
+                                Err(e) => state.entries.push(Entry::Error(e.to_string())),
+                            },
+                            "pair" => {
+                                if rest.is_empty() {
+                                    state.entries.push(Entry::Error("usage: /gateway pair <name>".to_owned()));
+                                } else {
+                                    match store.pair(rest) {
+                                        Ok((dev, token)) => state.entries.push(Entry::Notice(format!(
+                                            "paired {} ({})\ntoken (shown once): {token}",
+                                            dev.id, dev.name
+                                        ))),
+                                        Err(e) => state.entries.push(Entry::Error(e.to_string())),
+                                    }
+                                }
+                            }
+                            "revoke" => {
+                                if rest.is_empty() {
+                                    state.entries.push(Entry::Error("usage: /gateway revoke <id>".to_owned()));
+                                } else {
+                                    match store.revoke(rest) {
+                                        Ok(Some(dev)) => state.entries.push(Entry::Notice(format!(
+                                            "revoked {} ({})",
+                                            dev.id, dev.name
+                                        ))),
+                                        Ok(None) => state.entries.push(Entry::Error(format!(
+                                            "device '{rest}' not found"
+                                        ))),
+                                        Err(e) => state.entries.push(Entry::Error(e.to_string())),
+                                    }
+                                }
+                            }
+                            other => state.entries.push(Entry::Error(format!(
+                                "unknown /gateway subcommand '{other}' (use: devices | pair <name> | revoke <id>)"
+                            ))),
+                        }
+                    }
                     SlashCmd::Compact => {
                         if state.busy {
                             state.entries.push(Entry::Notice(
@@ -1643,6 +1828,12 @@ mod tests {
         assert_eq!(parse_slash("/copy"), Some(SlashCmd::Copy));
         assert_eq!(parse_slash("/save out.md"), Some(SlashCmd::Save("out.md".to_owned())));
         assert_eq!(parse_slash("/save"), None);
+        assert_eq!(parse_slash("/cron"), Some(SlashCmd::Cron(None)));
+        assert_eq!(parse_slash("/cron list"), Some(SlashCmd::Cron(Some("list".to_owned()))));
+        assert_eq!(parse_slash("/gateway"), Some(SlashCmd::Gateway(None)));
+        assert_eq!(parse_slash("/gateway pair laptop"), Some(SlashCmd::Gateway(Some("pair laptop".to_owned()))));
+        assert_eq!(parse_slash("/model"), Some(SlashCmd::Model(None)));
+        assert_eq!(parse_slash("/model qwen4"), Some(SlashCmd::Model(Some("qwen4".to_owned()))));
         assert_eq!(parse_slash("/clear"), Some(SlashCmd::Clear));
         assert_eq!(parse_slash("/compact"), Some(SlashCmd::Compact));
         assert_eq!(parse_slash("/new"), Some(SlashCmd::Clear));
@@ -1689,6 +1880,7 @@ mod tests {
             catalogue: Arc::new(Catalogue::empty()),
             mcp_tools: 0,
             cron_jobs: 0,
+            read_only: false,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -1697,6 +1889,8 @@ mod tests {
             vec![],
             None,
             std::env::temp_dir().join("ariadne-tui-unit-sessions"),
+            std::env::temp_dir().join("ariadne-tui-unit-cron"),
+            std::env::temp_dir().join("ariadne-tui-unit-gateway"),
             std::env::temp_dir().join("ariadne-tui-unit-history.txt"),
             None,
         );

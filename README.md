@@ -6,7 +6,7 @@ This rewrite intentionally **reuses the existing pods and daemons** (`desktopd` 
 
 ## Status
 
-Working Phase 1 MVP (`0.1.0-dev`): interactive `ratatui` TUI (syntax-highlighted Markdown, 4 skins via `Ctrl+L`, live `Inspector` telemetry/pod sidebar via `Ctrl+B`, animated spinner, welcome card, input history, `/copy`, `/save`), built-in `--serve <ADDR>` OpenAI-compatible API, headless runner (`ask` / `-p` / piped stdin), OpenAI-compatible `/v1` SSE streaming client (`reqwest` + `rustls`), `Agent::run` loop with `TapeWindow` collapse recovery, coding/vision/web tools (`read_file`, `write_file`, `edit_file`, `list_dir`, `grep_files`, `run_terminal`, `view_image`, SSRF-guarded `web_fetch`), live MazeMaker MCP integration (`mazemaker_recall`, `mazemaker_remember`), and `desktopd` v1 protocol client + tool handlers.
+Working Phase 2 parity build (`0.1.0-dev`): interactive `ratatui` TUI (syntax-highlighted Markdown, 4 skins via `Ctrl+L`, live `Inspector` sidebar with session/token/cron/mcp/learn readouts via `Ctrl+B`, multi-line input, `/compact`, `/cron`, `/gateway`, `/model`, `/copy`, `/save`), built-in `--serve <ADDR>` OpenAI-compatible API with paired device auth and rotating `Logbook`, headless runner (`ask` / `-p` / piped stdin), OpenAI-compatible `/v1` SSE streaming client (`reqwest` + `rustls`), `Agent::run` loop with prefix-stable `TapeWindow` epochs & watermarks, `ToolGate` (`--read-only` / `tools.disabled`), coding/vision/web tools (`WebsitePolicy` + SSRF guard), live MazeMaker MCP integration, and `desktopd` v1 protocol client + tool handlers.
 
 See [PLAN.md](PLAN.md) for the roadmap and [CHANGELOG.md](CHANGELOG.md) for history.
 

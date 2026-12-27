@@ -50,6 +50,8 @@ pub trait LlmClient: Send {
     ) -> Result<Message, LlmError>;
 
     fn model(&self) -> &str;
+
+    fn set_model(&mut self, _model: String) {}
 }
 
 pub fn build_request_body(model: &str, messages: &[Message], tools: &[Value]) -> Value {
@@ -219,6 +221,10 @@ impl OpenAiClient {
 impl LlmClient for OpenAiClient {
     fn model(&self) -> &str {
         &self.model
+    }
+
+    fn set_model(&mut self, model: String) {
+        self.model = model;
     }
 
     fn chat(

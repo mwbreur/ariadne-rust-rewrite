@@ -39,3 +39,13 @@ learn:
 #       timeout_ms: 30000
 #       headers:
 #         Authorization: "Bearer ${DOCS_TOKEN}"
+
+# Optional web_fetch domain policy (deny takes precedence over allow):
+# web:
+#   allow_domains: ["example.com", "rust-lang.org"]
+#   deny_domains: []
+
+# Optional tool gate (read_only blocks mutating fs/shell/cron/maze/desktop tools):
+# tools:
+#   disabled: []
+#   read_only: false

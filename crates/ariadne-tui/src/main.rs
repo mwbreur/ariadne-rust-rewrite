@@ -31,6 +31,7 @@ struct CliOverrides {
     resume: Option<String>,
     desktop: bool,
     no_vision: bool,
+    read_only: bool,
 }
 
 enum Command {
@@ -80,6 +81,7 @@ fn print_help() {
          \t--serve ADDR      Run OpenAI-compatible HTTP API on ADDR (supports stream:true SSE)\n\
          \t--serve-key KEY   Optional Bearer token required by --serve\n\
          \t--desktop         Enable desktopd tools (requires READY health check)\n\
+         \t--read-only       Disable mutating tools (fs/shell/cron/maze/desktop)\n\
          \t--no-vision       Disable image parts on the wire\n\
          \t-h, --help        Show help\n\
          \t-V, --version     Show version"
@@ -110,6 +112,7 @@ fn parse_args() -> (CliOverrides, Command) {
                 cmd = Some(Command::Serve(need_value("--serve", &mut args)));
             }
             "--desktop" => ov.desktop = true,
+            "--read-only" => ov.read_only = true,
             "--no-vision" => ov.no_vision = true,
             "-h" | "--help" | "help" => return (ov, Command::Help),
             "-V" | "--version" | "version" => return (ov, Command::Version),
@@ -169,6 +172,9 @@ fn load_config(home: &AriadneHome, ov: &CliOverrides) -> Config {
     if ov.desktop {
         cfg.desktop.enabled = true;
     }
+    if ov.read_only {
+        cfg.tools.read_only = true;
+    }
     if ov.no_vision {
         cfg.model.vision = false;
     }
@@ -197,13 +203,14 @@ fn print_status(home: &AriadneHome, cfg: &Config) {
         cfg.model.name, cfg.model.base_url, cfg.model.vision
     );
     println!(
-        "tools:          {} active (skills={}, cron={}, mcp={}, maze_ready={}, desktop_ready={})",
+        "tools:          {} active (skills={}, cron={}, mcp={}, maze_ready={}, desktop_ready={}, read_only={})",
         reg.len() + 1, // +1 for delegate_task attached on parent Agent
         info.catalogue.len(),
         info.cron_jobs,
         info.mcp_tools,
         info.maze_ready,
-        info.desktop_ready
+        info.desktop_ready,
+        info.read_only
     );
     println!(
         "maze:           {} ({})",

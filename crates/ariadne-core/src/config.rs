@@ -24,6 +24,22 @@ pub struct Config {
     pub memory: MemoryConfig,
     pub learn: LearnConfig,
     pub mcp: McpConfig,
+    pub web: WebPolicyConfig,
+    pub tools: ToolsConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebPolicyConfig {
+    pub allow_domains: Vec<String>,
+    pub deny_domains: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolsConfig {
+    pub disabled: Vec<String>,
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,5 +337,24 @@ mcp:
         assert!(docs.enabled);
         assert_eq!(docs.timeout_ms, 30_000);
         assert_eq!(docs.headers["Authorization"], "Bearer ${DOCS_TOKEN}");
+    }
+
+    #[test]
+    fn parses_web_policy_and_tools_config() {
+        let cfg = Config::from_yaml_str(
+            r#"
+web:
+  allow_domains: ["example.com", "rust-lang.org"]
+  deny_domains: ["evil.example.com"]
+tools:
+  disabled: ["run_terminal"]
+  read_only: true
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.web.allow_domains, vec!["example.com", "rust-lang.org"]);
+        assert_eq!(cfg.web.deny_domains, vec!["evil.example.com"]);
+        assert_eq!(cfg.tools.disabled, vec!["run_terminal"]);
+        assert!(cfg.tools.read_only);
     }
 }

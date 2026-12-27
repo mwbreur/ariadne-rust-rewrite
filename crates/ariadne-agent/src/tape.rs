@@ -72,16 +72,38 @@ pub fn parse_window_refusal(what: &str) -> Option<(i64, i64)> {
 
 /// Owns a transcript and collapses older non-user steps directly when a
 /// server window refusal is hit (ported from `dd::agent::TapeWindow`).
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct TapeWindow {
     items: Vec<Message>,
     prompt_seen: i64,
     window: i64,
+    epoch: u64,
+    watermark_pct: u8,
+}
+
+impl Default for TapeWindow {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            prompt_seen: 0,
+            window: 0,
+            epoch: 0,
+            watermark_pct: 85,
+        }
+    }
 }
 
 impl TapeWindow {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn set_watermark_pct(&mut self, pct: u8) {
+        self.watermark_pct = pct.clamp(50, 98);
     }
 
     pub fn push(&mut self, m: Message) {
@@ -94,12 +116,14 @@ impl TapeWindow {
         let keep = usize::from(self.items.first().is_some_and(|m| m.role == "system"));
         self.items.truncate(keep);
         self.prompt_seen = 0;
+        self.epoch += 1;
     }
 
     /// Replace the full transcript (used when resuming a saved session).
     pub fn replace(&mut self, items: Vec<Message>) {
         self.items = items;
         self.prompt_seen = 0;
+        self.epoch += 1;
     }
 
     pub fn payload(&self) -> &[Message] {
@@ -146,7 +170,8 @@ impl TapeWindow {
 
     fn limit(&self) -> i64 {
         if self.window > 0 {
-            (self.window - 1024).max(0)
+            ((self.window * self.watermark_pct as i64) / 100)
+                .min((self.window - 1024).max(0))
         } else {
             0
         }
@@ -219,6 +244,7 @@ impl TapeWindow {
             next.push(m.clone());
         }
         self.items = next;
+        self.epoch += 1;
         true
     }
 
@@ -280,5 +306,25 @@ mod tests {
         assert_eq!(tw.payload()[0].role, "system");
         assert!(tw.payload()[1].content.contains("The session ran 2 steps (tools: read_file)"));
         assert_eq!(tw.payload().last().unwrap().content, "final");
+    }
+
+    #[test]
+    fn epoch_increments_on_collapse_and_watermark_limits_window() {
+        let mut tw = TapeWindow::new();
+        assert_eq!(tw.epoch(), 0);
+        tw.push(Message::system("sys"));
+        tw.push(Message::user("goal"));
+        tw.push(Message::assistant("a1"));
+        tw.push(Message::assistant("a2"));
+        assert!(tw.adjust());
+        assert_eq!(tw.epoch(), 1);
+        tw.reset_to_head();
+        assert_eq!(tw.epoch(), 2);
+
+        tw.on_refusal("the prompt has 10000 tokens, the context holds 10000");
+        tw.set_watermark_pct(75);
+        assert_eq!(tw.limit(), 7500);
+        tw.set_watermark_pct(95);
+        assert_eq!(tw.limit(), 8976);
     }
 }

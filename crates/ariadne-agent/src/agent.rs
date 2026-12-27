@@ -148,6 +148,21 @@ impl Agent {
         self.llm.model()
     }
 
+    /// Hot-switch the active model name without resetting the conversation.
+    pub fn set_model(&mut self, model: String) {
+        self.llm.set_model(model);
+    }
+
+    /// Rough token estimate for the current tape window.
+    pub fn est_tokens(&self) -> i64 {
+        self.tape.estimate()
+    }
+
+    /// Prefix stability epoch (increments on reset, resume, or collapse).
+    pub fn epoch(&self) -> u64 {
+        self.tape.epoch()
+    }
+
     /// Start a new conversation, keeping the system prompt.
     pub fn reset(&mut self) {
         self.tape.reset_to_head();

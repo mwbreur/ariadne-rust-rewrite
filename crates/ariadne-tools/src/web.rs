@@ -18,6 +18,40 @@ use crate::ToolEntry;
 pub const DEFAULT_WEB_MAX_BYTES: usize = 32 * 1024;
 pub const HARD_WEB_MAX_BYTES: usize = 128 * 1024;
 
+/// Optional domain allowlist/denylist enforced before fetching any URL.
+/// `deny_domains` takes precedence over `allow_domains`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebsitePolicy {
+    pub allow_domains: Vec<String>,
+    pub deny_domains: Vec<String>,
+}
+
+fn normalize_domain(raw: &str) -> String {
+    raw.trim().trim_matches('.').to_ascii_lowercase()
+}
+
+fn host_matches_pattern(host: &str, pattern: &str) -> bool {
+    let p = normalize_domain(pattern);
+    if p.is_empty() {
+        return false;
+    }
+    host == p || host.ends_with(&format!(".{p}"))
+}
+
+impl WebsitePolicy {
+    pub fn check_host(&self, raw_host: &str) -> Result<(), String> {
+        let host = normalize_domain(raw_host);
+        if self.deny_domains.iter().any(|p| host_matches_pattern(&host, p)) {
+            return Err(format!("domain '{host}' is denied by website policy"));
+        }
+        let has_allow = self.allow_domains.iter().any(|p| !normalize_domain(p).is_empty());
+        if has_allow && !self.allow_domains.iter().any(|p| host_matches_pattern(&host, p)) {
+            return Err(format!("domain '{host}' is not in website policy allow_domains"));
+        }
+        Ok(())
+    }
+}
+
 fn is_forbidden_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => {
@@ -211,6 +245,16 @@ pub fn html_to_text(html: &str) -> String {
 }
 
 pub fn fetch_url(url: &str, max_bytes: usize) -> Result<Value, String> {
+    fetch_url_with_policy(url, max_bytes, &WebsitePolicy::default())
+}
+
+pub fn fetch_url_with_policy(
+    url: &str,
+    max_bytes: usize,
+    policy: &WebsitePolicy,
+) -> Result<Value, String> {
+    let (_scheme, host, _port) = parse_url_authority(url)?;
+    policy.check_host(&host)?;
     is_safe_url(url)?;
     let cap = max_bytes.clamp(256, HARD_WEB_MAX_BYTES);
     let client = reqwest::blocking::Client::builder()
@@ -262,6 +306,10 @@ pub fn fetch_url(url: &str, max_bytes: usize) -> Result<Value, String> {
 }
 
 pub fn web_tool_entries() -> Vec<ToolEntry> {
+    web_tool_entries_with_policy(WebsitePolicy::default())
+}
+
+pub fn web_tool_entries_with_policy(policy: WebsitePolicy) -> Vec<ToolEntry> {
     vec![ToolEntry {
         name: "web_fetch".to_owned(),
         toolset: "web".to_owned(),
@@ -274,7 +322,7 @@ pub fn web_tool_entries() -> Vec<ToolEntry> {
             },
             "required": ["url"]
         }),
-        handler: Some(Arc::new(|args: &Value| {
+        handler: Some(Arc::new(move |args: &Value| {
             let url = args
                 .get("url")
                 .and_then(Value::as_str)
@@ -283,7 +331,7 @@ pub fn web_tool_entries() -> Vec<ToolEntry> {
                 .get("max_bytes")
                 .and_then(Value::as_u64)
                 .unwrap_or(DEFAULT_WEB_MAX_BYTES as u64) as usize;
-            Ok(fetch_url(url, max_bytes)?.to_string())
+            Ok(fetch_url_with_policy(url, max_bytes, &policy)?.to_string())
         })),
     }]
 }
@@ -323,5 +371,26 @@ mod tests {
         assert!(text.contains("World test"));
         assert!(!text.contains("alert(1)"));
         assert!(!text.contains("body{}"));
+    }
+
+    #[test]
+    fn website_policy_enforces_allow_deny_and_subdomains() {
+        let p = WebsitePolicy {
+            allow_domains: vec!["example.com".to_owned()],
+            deny_domains: vec!["admin.example.com".to_owned()],
+        };
+        assert!(p.check_host("example.com").is_ok());
+        assert!(p.check_host("docs.example.com").is_ok());
+        assert!(p.check_host("admin.example.com").is_err());
+        assert!(p.check_host("sub.admin.example.com").is_err());
+        assert!(p.check_host("other.org").is_err());
+        assert!(p.check_host("notexample.com").is_err());
+
+        let open = WebsitePolicy {
+            allow_domains: vec![],
+            deny_domains: vec!["blocked.test".to_owned()],
+        };
+        assert!(open.check_host("anything.org").is_ok());
+        assert!(open.check_host("blocked.test").is_err());
     }
 }

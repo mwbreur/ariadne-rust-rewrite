@@ -12,7 +12,7 @@ pub mod shell;
 pub mod vision;
 pub mod web;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
@@ -28,7 +28,45 @@ pub use mcp::{McpClient, McpToolSpec, expand_env_vars, mcp_tool_entries, validat
 pub use patch_apply::{apply_patch_text, patch_tool_entries};
 pub use shell::{is_secret_env_name, run_shell, shell_danger, shell_tool_entries};
 pub use vision::{VISION_MAX_BYTES, load_image_marker, sniff_mime, vision_tool_entries};
-pub use web::{DEFAULT_WEB_MAX_BYTES, fetch_url, html_to_text, is_safe_url, web_tool_entries};
+pub use web::{
+    DEFAULT_WEB_MAX_BYTES, WebsitePolicy, fetch_url, fetch_url_with_policy, html_to_text,
+    is_safe_url, web_tool_entries, web_tool_entries_with_policy,
+};
+
+/// Declarative filter applied to `ToolRegistry` (e.g. `tools.disabled` and `--read-only`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolGate {
+    pub disabled: BTreeSet<String>,
+    pub read_only: bool,
+}
+
+impl ToolGate {
+    pub fn is_mutating_tool(name: &str) -> bool {
+        matches!(
+            name,
+            "write_file"
+                | "edit_file"
+                | "apply_patch"
+                | "run_terminal"
+                | "cron_create"
+                | "cron_pause"
+                | "cron_resume"
+                | "cron_remove"
+                | "mazemaker_remember"
+                | "desktop_click"
+                | "desktop_type"
+                | "desktop_hotkey"
+                | "desktop_scroll"
+                | "desktop_clipboard_set"
+                | "desktop_focus_window"
+                | "desktop_launch"
+        )
+    }
+
+    pub fn is_allowed(&self, name: &str) -> bool {
+        !self.disabled.contains(name) && !(self.read_only && Self::is_mutating_tool(name))
+    }
+}
 
 pub type ToolHandler = Arc<dyn Fn(&Value) -> Result<String, String> + Send + Sync>;
 
@@ -82,6 +120,11 @@ impl ToolRegistry {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Remove any registered tools disallowed by `gate`.
+    pub fn apply_gate(&mut self, gate: &ToolGate) {
+        self.entries.retain(|name, _| gate.is_allowed(name));
     }
 
     /// OpenAI `tools` array for every executable entry.
@@ -192,5 +235,27 @@ mod tests {
         let out = reg.execute("boom", "{}");
         assert!(!out.ok);
         assert!(out.output.contains("panicked"));
+    }
+
+    #[test]
+    fn tool_gate_filters_disabled_and_mutating_tools() {
+        let mut reg = ToolRegistry::new();
+        for name in ["read_file", "write_file", "run_terminal", "list_dir"] {
+            reg.register(ToolEntry {
+                name: name.to_owned(),
+                toolset: "test".to_owned(),
+                description: name.to_owned(),
+                parameters: json!({"type": "object"}),
+                handler: Some(Arc::new(|_: &Value| Ok("ok".to_owned()))),
+            });
+        }
+        let mut disabled = BTreeSet::new();
+        disabled.insert("list_dir".to_owned());
+        let gate = ToolGate {
+            disabled,
+            read_only: true,
+        };
+        reg.apply_gate(&gate);
+        assert_eq!(reg.names(), vec!["read_file"]);
     }
 }

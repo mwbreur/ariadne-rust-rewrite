@@ -732,4 +732,36 @@ mod tests {
         assert!((priors["bad"] - (-0.8)).abs() < 1e-9);
         assert!((priors["even"] - 0.0).abs() < 1e-9);
     }
+
+    #[test]
+    fn multi_thread_soak_converges_without_corruption() {
+        let dir = temp_ledger_dir("soak");
+        let ledger = Ledger::open_shared_with_segment_bytes(&dir, 512).unwrap();
+        let handles: Vec<_> = (0..4)
+            .map(|t| {
+                let l = ledger.clone();
+                std::thread::spawn(move || {
+                    for i in 0..25 {
+                        l.record(RecordKind::ToolOutcome {
+                            name: format!("tool_{t}"),
+                            ok: i % 5 != 0,
+                            duration_ms: i as u64,
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let seq = ledger.compact_snapshot().unwrap();
+        assert_eq!(seq, 100);
+        let ro = Ledger::load_readonly(&dir).unwrap();
+        assert_eq!(ro.records, 100);
+        assert_eq!(ro.torn_bytes, 0);
+        assert!(list_segments(&dir).len() > 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

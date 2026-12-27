@@ -2,14 +2,16 @@
 
 pub mod config;
 pub mod home;
+pub mod logbook;
 pub mod message;
 pub mod session;
 
 pub use config::{
     AgentConfig, Config, ConfigError, DesktopConfig, LearnConfig, McpConfig, McpServerConfig,
-    MemoryConfig, ModelConfig, RetryConfig, expand_tilde,
+    MemoryConfig, ModelConfig, RetryConfig, ToolsConfig, WebPolicyConfig, expand_tilde,
 };
 pub use home::AriadneHome;
+pub use logbook::Logbook;
 pub use message::{
     ImageRef, Message, ToolCall, collapse_system_messages, drop_image_parts, extract_tool_images,
 };
