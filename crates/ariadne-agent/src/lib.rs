@@ -5,7 +5,10 @@ pub mod llm;
 pub mod sse;
 pub mod tape;
 
-pub use agent::{Agent, AgentEvent, AgentOptions, RunOutcome, TOOL_OUTPUT_CAP_BYTES, default_system_prompt};
+pub use agent::{
+    Agent, AgentEvent, AgentOptions, ApprovalHook, RunOutcome, TOOL_OUTPUT_CAP_BYTES,
+    default_system_prompt,
+};
 pub use llm::{
     LlmClient, LlmError, LlmEvent, OpenAiClient, build_request_body, is_retryable_status,
     parse_completion, parse_retry_after, probe_models_endpoint,

@@ -33,6 +33,7 @@ struct CliOverrides {
     desktop: bool,
     no_vision: bool,
     read_only: bool,
+    confirm: bool,
 }
 
 enum Command {
@@ -42,6 +43,7 @@ enum Command {
     Tui,
     Ask(String),
     Serve(String),
+    Init { force: bool },
     Status,
     Doctor,
     Logs(usize),
@@ -66,6 +68,7 @@ fn print_help() {
          \task <PROMPT>    Run one turn headlessly (streams to stdout)\n\
          \t-p <PROMPT>     Alias for `ask`\n\
          \tstatus          Show resolved runtime home, config, and pod defaults\n\
+         \tinit [--force]  Scaffold starter config.yaml and example skill in home\n\
          \tdoctor          Probe live LLM, MazeMaker, desktopd, and local stores with latencies\n\
          \tlogs [N]        Show last N lines from <home>/logs/ariadne.log (default 40)\n\
          \ttools           List registered tool schemas (fs, shell, vision, web, skills, cron, maze, desktop v{PROTOCOL_VERSION})\n\
@@ -87,6 +90,7 @@ fn print_help() {
          \t--serve-key KEY   Optional Bearer token required by --serve\n\
          \t--desktop         Enable desktopd tools (requires READY health check)\n\
          \t--read-only       Disable mutating tools (fs/shell/cron/maze/desktop)\n\
+         \t--confirm         Prompt [y/N] in the TUI before running mutating tools\n\
          \t--no-vision       Disable image parts on the wire\n\
          \t-h, --help        Show help\n\
          \t-V, --version     Show version"
@@ -118,11 +122,16 @@ fn parse_args() -> (CliOverrides, Command) {
             }
             "--desktop" => ov.desktop = true,
             "--read-only" => ov.read_only = true,
+            "--confirm" => ov.confirm = true,
             "--no-vision" => ov.no_vision = true,
             "-h" | "--help" | "help" => return (ov, Command::Help),
             "-V" | "--version" | "version" => return (ov, Command::Version),
             "tui" if cmd.is_none() => cmd = Some(Command::Tui),
             "status" if cmd.is_none() => cmd = Some(Command::Status),
+            "init" if cmd.is_none() => {
+                let force = args.any(|a| a == "--force");
+                return (ov, Command::Init { force });
+            }
             "doctor" if cmd.is_none() => cmd = Some(Command::Doctor),
             "logs" if cmd.is_none() => {
                 let n = args
@@ -557,6 +566,49 @@ fn print_gateway(home: &AriadneHome, subargs: &[String]) -> i32 {
     }
 }
 
+fn run_init(home: &AriadneHome, force: bool) -> i32 {
+    if let Err(e) = std::fs::create_dir_all(home.root()) {
+        eprintln!("ariadne init: failed creating {}: {e}", home.root().display());
+        return 1;
+    }
+    let cfg_path = home.config_file();
+    if cfg_path.exists() && !force {
+        println!("config exists (use --force to overwrite): {}", cfg_path.display());
+    } else {
+        let starter = include_str!("../../../examples/config.yaml");
+        if let Err(e) = std::fs::write(&cfg_path, starter) {
+            eprintln!("ariadne init: failed writing {}: {e}", cfg_path.display());
+            return 1;
+        }
+        println!("wrote {}", cfg_path.display());
+    }
+
+    let skill_dir = home.skills().join("ariadne-ops");
+    let skill_path = skill_dir.join("SKILL.md");
+    if skill_path.exists() && !force {
+        println!("starter skill exists: {}", skill_path.display());
+    } else {
+        if let Err(e) = std::fs::create_dir_all(&skill_dir) {
+            eprintln!("ariadne init: failed creating {}: {e}", skill_dir.display());
+            return 1;
+        }
+        let body = "\
+---\n\
+name: ariadne-ops\n\
+description: Diagnose Ariadne pods (LLM, MazeMaker, desktopd) and local stores\n\
+tags: [ops, doctor, health, pods]\n\
+triggers: [doctor, health, pods]\n\
+---\n\
+Use `run_terminal` with `ariadne doctor` to probe live pod latencies and inspect local store counts.\n";
+        if let Err(e) = std::fs::write(&skill_path, body) {
+            eprintln!("ariadne init: failed writing {}: {e}", skill_path.display());
+            return 1;
+        }
+        println!("wrote {}", skill_path.display());
+    }
+    0
+}
+
 fn print_logs(home: &AriadneHome, max_lines: usize) -> i32 {
     let lb = Logbook::default_at(&home.logs());
     let lines = lb.tail(max_lines);
@@ -740,6 +792,7 @@ fn main() {
             print_status(&home, &cfg);
             0
         }
+        Command::Init { force } => run_init(&home, force),
         Command::Doctor => {
             let cfg = load_config(&home, &ov);
             run_doctor(&home, &cfg)
@@ -779,7 +832,7 @@ fn main() {
                     std::process::exit(1);
                 }
             });
-            tui::run_tui(&home, &cfg, resumed)
+            tui::run_tui(&home, &cfg, resumed, ov.confirm)
         }
         Command::Default => {
             let cfg = load_config(&home, &ov);
@@ -802,7 +855,7 @@ fn main() {
                         std::process::exit(1);
                     }
                 });
-                tui::run_tui(&home, &cfg, resumed)
+                tui::run_tui(&home, &cfg, resumed, ov.confirm)
             }
         }
     };

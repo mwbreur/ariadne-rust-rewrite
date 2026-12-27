@@ -52,6 +52,7 @@ impl Default for AgentOptions {
 }
 
 pub type RecallHook = Box<dyn Fn(&str) -> Option<String> + Send>;
+pub type ApprovalHook = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 pub struct Agent {
     llm: Box<dyn LlmClient>,
@@ -60,6 +61,7 @@ pub struct Agent {
     opts: AgentOptions,
     interrupt: Arc<AtomicBool>,
     recall_hook: Option<RecallHook>,
+    approval_hook: Option<ApprovalHook>,
 }
 
 fn cap_text(s: &mut String, cap: usize) {
@@ -100,12 +102,18 @@ impl Agent {
             opts,
             interrupt: Arc::new(AtomicBool::new(false)),
             recall_hook: None,
+            approval_hook: None,
         }
     }
 
     /// Attach an optional turn-start memory recall hook (e.g. MazeMaker).
     pub fn set_recall_hook(&mut self, hook: RecallHook) {
         self.recall_hook = Some(hook);
+    }
+
+    /// Attach an optional pre-execution approval hook `(tool_name, args_json) -> allow`.
+    pub fn set_approval_hook(&mut self, hook: ApprovalHook) {
+        self.approval_hook = Some(hook);
     }
 
     /// Share an external interrupt flag (e.g. parent agent's `Esc` / `Ctrl+C` flag).
@@ -280,6 +288,19 @@ impl Agent {
                     name: tc.name.clone(),
                     arguments: tc.arguments.clone(),
                 });
+                if let Some(hook) = &self.approval_hook
+                    && !hook(&tc.name, &tc.arguments)
+                {
+                    let denied = r#"{"error":"denied by user"}"#.to_owned();
+                    sink(AgentEvent::ToolResult {
+                        id: tc.id.clone(),
+                        name: tc.name,
+                        ok: false,
+                        output: denied.clone(),
+                    });
+                    self.tape.push(Message::tool(tc.id, denied));
+                    continue;
+                }
                 let outcome = self.tools.execute(&tc.name, &tc.arguments);
                 let mut msg = Message::tool(tc.id.clone(), outcome.output);
                 extract_tool_images(&mut msg);
@@ -530,5 +551,26 @@ mod tests {
         assert!(after <= before);
         assert_eq!(agent.transcript()[0].role, "system");
         assert_eq!(agent.transcript().last().unwrap().content, "done");
+    }
+
+    #[test]
+    fn approval_hook_can_deny_tool_execution() {
+        let llm = FakeLlm::boxed(vec![
+            Ok(call("echo", r#"{"text":"secret"}"#)),
+            Ok(Message::assistant("ok")),
+        ]);
+        let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
+        agent.set_approval_hook(Arc::new(|name, _| name != "echo"));
+
+        let mut results = Vec::new();
+        let outcome = agent.run("go", &mut |ev| {
+            if let AgentEvent::ToolResult { ok, output, .. } = ev {
+                results.push((ok, output));
+            }
+        });
+        assert_eq!(outcome, RunOutcome::Finished);
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].0);
+        assert!(results[0].1.contains("denied by user"));
     }
 }

@@ -19,7 +19,7 @@ use ariadne_cron::JobStore;
 use ariadne_gateway::DeviceStore;
 use ariadne_know::Catalogue;
 use ariadne_learn::{Ledger, RecordKind};
-use ariadne_tools::{MazeClient, write_file_atomic};
+use ariadne_tools::{MazeClient, ToolGate, write_file_atomic};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -43,6 +43,7 @@ const MAX_HISTORY_ENTRIES: usize = 200;
 const SLASH_COMMANDS: &[&str] = &[
     "/clear",
     "/compact",
+    "/confirm",
     "/copy",
     "/cron",
     "/exit",
@@ -103,10 +104,17 @@ enum UiCmd {
     Quit,
 }
 
+struct PendingApproval {
+    name: String,
+    args: String,
+    reply: mpsc::Sender<bool>,
+}
+
 enum WorkerMsg {
     Event(AgentEvent),
     Done(RunOutcome, Vec<Message>, i64),
     Compacted { before: i64, after: i64, changed: bool },
+    ApprovalRequest { name: String, args: String, reply: mpsc::Sender<bool> },
 }
 
 enum Entry {
@@ -281,6 +289,7 @@ enum SlashCmd {
     Help,
     Clear,
     Compact,
+    Confirm,
     Tools,
     Status,
     Sidebar,
@@ -312,6 +321,7 @@ fn parse_slash(raw: &str) -> Option<SlashCmd> {
         "/help" => Some(SlashCmd::Help),
         "/clear" | "/new" => Some(SlashCmd::Clear),
         "/compact" => Some(SlashCmd::Compact),
+        "/confirm" => Some(SlashCmd::Confirm),
         "/tools" => Some(SlashCmd::Tools),
         "/status" => Some(SlashCmd::Status),
         "/sidebar" => Some(SlashCmd::Sidebar),
@@ -386,6 +396,8 @@ struct TuiState {
     session_created: u64,
     est_tokens: i64,
     read_only: bool,
+    confirm_mode: bool,
+    pending_approval: Option<PendingApproval>,
     mcp_tools: usize,
     cron_jobs: usize,
     sessions_dir: std::path::PathBuf,
@@ -407,6 +419,7 @@ impl TuiState {
         gateway_dir: std::path::PathBuf,
         history_path: std::path::PathBuf,
         resumed: Option<&Session>,
+        confirm_mode: bool,
     ) -> Self {
         let cwd = std::env::current_dir()
             .map(|p| p.display().to_string())
@@ -476,6 +489,8 @@ impl TuiState {
             session_created,
             est_tokens: 0,
             read_only: info.read_only,
+            confirm_mode,
+            pending_approval: None,
             mcp_tools: info.mcp_tools,
             cron_jobs: info.cron_jobs,
             sessions_dir,
@@ -984,8 +999,9 @@ impl TuiState {
             self.status_note.clone()
         };
         let ro_tag = if self.read_only { " │ RO" } else { "" };
+        let confirm_tag = if self.confirm_mode { " │ CONFIRM" } else { "" };
         let status_text = format!(
-            " ◈ ariadne v{VERSION} │ {} │ {} tools{ro_tag} │ {maze_tag} {desktop_tag} │ {} │ {state_tag}",
+            " ◈ ariadne v{VERSION} │ {} │ {} tools{ro_tag}{confirm_tag} │ {maze_tag} {desktop_tag} │ {} │ {state_tag}",
             self.model,
             self.tool_list.len(),
             th.skin.name()
@@ -1045,13 +1061,27 @@ impl TuiState {
         }
 
         // 3. Input box
-        let input_title = if self.busy {
+        let (input_title, input_border) = if let Some(ref req) = self.pending_approval {
+            (
+                format!(
+                    " Confirm mutating tool '{}' [y/N]: {} ",
+                    req.name,
+                    clip_chars(&req.args, 60)
+                ),
+                th.warn,
+            )
+        } else if self.busy {
             let spin = SPINNER[(self.spinner_tick / 3) % SPINNER.len()];
-            format!(" {spin} Working — Esc / Ctrl+C to interrupt ")
+            (
+                format!(" {spin} Working — Esc / Ctrl+C to interrupt "),
+                th.warn,
+            )
         } else {
-            " Prompt (Enter send · Shift+Enter newline · /compact · /help) ".to_owned()
+            (
+                " Prompt (Enter send · Shift+Enter newline · /compact · /help) ".to_owned(),
+                th.accent,
+            )
         };
-        let input_border = if self.busy { th.warn } else { th.accent };
         let input_inner_w = chunks[2].width.saturating_sub(2) as usize;
         let input_inner_h = chunks[2].height.saturating_sub(2) as usize;
         let (cursor_line, cursor_col) = self.input.cursor_line_col();
@@ -1193,7 +1223,12 @@ fn clip_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
-pub fn run_tui(home: &AriadneHome, cfg: &Config, resume_session: Option<Session>) -> i32 {
+pub fn run_tui(
+    home: &AriadneHome,
+    cfg: &Config,
+    resume_session: Option<Session>,
+    confirm: bool,
+) -> i32 {
     let (mut agent, info) = match build_agent(home, cfg) {
         Ok(v) => v,
         Err(e) => {
@@ -1211,6 +1246,7 @@ pub fn run_tui(home: &AriadneHome, cfg: &Config, resume_session: Option<Session>
     };
 
     let interrupt: Arc<AtomicBool> = agent.interrupt_handle();
+    let confirm_flag = Arc::new(AtomicBool::new(confirm));
     let model = agent.model().to_owned();
     let tool_list: Vec<String> = agent
         .tools()
@@ -1221,6 +1257,32 @@ pub fn run_tui(home: &AriadneHome, cfg: &Config, resume_session: Option<Session>
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<UiCmd>();
     let (ev_tx, ev_rx) = mpsc::channel::<WorkerMsg>();
+
+    {
+        let hook_confirm = Arc::clone(&confirm_flag);
+        let hook_interrupt = Arc::clone(&interrupt);
+        let hook_tx = ev_tx.clone();
+        agent.set_approval_hook(Arc::new(move |name, args| {
+            if !hook_confirm.load(Ordering::Relaxed) || !ToolGate::is_mutating_tool(name) {
+                return true;
+            }
+            if hook_interrupt.load(Ordering::SeqCst) {
+                return false;
+            }
+            let (tx, rx) = mpsc::channel::<bool>();
+            if hook_tx
+                .send(WorkerMsg::ApprovalRequest {
+                    name: name.to_owned(),
+                    args: args.to_owned(),
+                    reply: tx,
+                })
+                .is_err()
+            {
+                return false;
+            }
+            rx.recv().unwrap_or(false)
+        }));
+    }
 
     let worker = thread::spawn(move || {
         while let Ok(cmd) = cmd_rx.recv() {
@@ -1263,6 +1325,7 @@ pub fn run_tui(home: &AriadneHome, cfg: &Config, resume_session: Option<Session>
         home.gateway(),
         home.state().join("history.txt"),
         resume_session.as_ref(),
+        confirm,
     );
     let mut should_quit = false;
 
@@ -1290,6 +1353,10 @@ pub fn run_tui(home: &AriadneHome, cfg: &Config, resume_session: Option<Session>
                             "nothing to compact (~{before} est tokens)"
                         )));
                     }
+                }
+                WorkerMsg::ApprovalRequest { name, args, reply } => {
+                    state.pending_approval = Some(PendingApproval { name, args, reply });
+                    state.status_note = "awaiting approval [y/N]".to_owned();
                 }
             }
         }
@@ -1320,13 +1387,24 @@ pub fn run_tui(home: &AriadneHome, cfg: &Config, resume_session: Option<Session>
                     continue;
                 }
                 let term_w = term.terminal.size().map(|s| s.width).unwrap_or(120);
-                handle_key(key, &mut state, term_w, &cmd_tx, &interrupt, &mut should_quit);
+                handle_key(
+                    key,
+                    &mut state,
+                    term_w,
+                    &cmd_tx,
+                    &interrupt,
+                    &confirm_flag,
+                    &mut should_quit,
+                );
             }
             _ => {}
         }
     }
 
     interrupt.store(true, Ordering::SeqCst);
+    if let Some(pending) = state.pending_approval.take() {
+        let _ = pending.reply.send(false);
+    }
     let _ = cmd_tx.send(UiCmd::Quit);
     drop(term);
     let _ = worker.join();
@@ -1339,8 +1417,26 @@ fn handle_key(
     term_width: u16,
     cmd_tx: &mpsc::Sender<UiCmd>,
     interrupt: &AtomicBool,
+    confirm_flag: &AtomicBool,
     should_quit: &mut bool,
 ) {
+    if let Some(pending) = state.pending_approval.take() {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                let _ = pending.reply.send(true);
+                state.status_note = format!("approved {}", pending.name);
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Enter => {
+                let _ = pending.reply.send(false);
+                state.status_note = format!("denied {}", pending.name);
+            }
+            _ => {
+                state.pending_approval = Some(pending);
+            }
+        }
+        return;
+    }
+
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -1402,9 +1498,17 @@ fn handle_key(
             if let Some(sc) = parse_slash(trimmed) {
                 match sc {
                     SlashCmd::Help => state.entries.push(Entry::Notice(
-                        "Commands: /help, /status, /tools, /model [name], /compact, /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|ember|matrix|mono] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /clear (/new), /quit"
+                        "Commands: /help, /status, /tools, /model [name], /confirm, /compact, /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|ember|matrix|mono] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /clear (/new), /quit"
                             .to_owned(),
                     )),
+                    SlashCmd::Confirm => {
+                        state.confirm_mode = !state.confirm_mode;
+                        confirm_flag.store(state.confirm_mode, Ordering::Relaxed);
+                        state.entries.push(Entry::Notice(format!(
+                            "mutating tool confirmation: {}",
+                            if state.confirm_mode { "on" } else { "off" }
+                        )));
+                    }
                     SlashCmd::Model(name) => match name {
                         None => state.entries.push(Entry::Notice(format!("model: {}", state.model))),
                         Some(m) => {
@@ -1836,6 +1940,7 @@ mod tests {
         assert_eq!(parse_slash("/model qwen4"), Some(SlashCmd::Model(Some("qwen4".to_owned()))));
         assert_eq!(parse_slash("/clear"), Some(SlashCmd::Clear));
         assert_eq!(parse_slash("/compact"), Some(SlashCmd::Compact));
+        assert_eq!(parse_slash("/confirm"), Some(SlashCmd::Confirm));
         assert_eq!(parse_slash("/new"), Some(SlashCmd::Clear));
         assert_eq!(parse_slash("/tools"), Some(SlashCmd::Tools));
         assert_eq!(parse_slash("/reasoning"), Some(SlashCmd::ToggleReasoning));
@@ -1893,6 +1998,7 @@ mod tests {
             std::env::temp_dir().join("ariadne-tui-unit-gateway"),
             std::env::temp_dir().join("ariadne-tui-unit-history.txt"),
             None,
+            false,
         );
         st.entries.push(Entry::User("hi".to_owned()));
         st.entries.push(Entry::Assistant("hello!".to_owned()));
