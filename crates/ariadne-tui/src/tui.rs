@@ -971,11 +971,6 @@ impl TuiState {
                 Span::styled(clip_chars(&v, 22), vs),
             ])
         };
-        let short_sid = if self.session_id.len() > 8 {
-            &self.session_id[self.session_id.len() - 8..]
-        } else {
-            &self.session_id
-        };
         let session_lines = vec![
             s_row("model", self.model.clone(), val),
             s_row("server", server.to_owned(), val),
@@ -990,12 +985,12 @@ impl TuiState {
             ),
             s_row(
                 "turn",
-                format!("{} ok / {} err", self.tool_ok, self.tool_err),
+                format!("{} / 64 calls", self.tool_ok + self.tool_err),
                 val,
             ),
             s_row(
                 "session",
-                format!("{} · {}t · {}c", short_sid, self.turns_completed, self.calls_total),
+                format!("{} turns · {} calls", self.turns_completed, self.calls_total),
                 val,
             ),
             s_row(
