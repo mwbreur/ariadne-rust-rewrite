@@ -153,6 +153,15 @@ impl Agent {
         self.tape.reset_to_head();
     }
 
+    /// Manually compact older non-user steps in the tape window.
+    /// Returns `(before_estimate, after_estimate, changed)`.
+    pub fn compact(&mut self) -> (i64, i64, bool) {
+        let before = self.tape.estimate();
+        let changed = self.tape.force_compact();
+        let after = self.tape.estimate();
+        (before, after, changed)
+    }
+
     fn interrupted(&self) -> bool {
         self.interrupt.load(Ordering::SeqCst)
     }
@@ -489,5 +498,22 @@ mod tests {
             .with_interrupt(Arc::clone(&flag));
         assert_eq!(child.run_subagent("task", &mut |_| {}), RunOutcome::Interrupted);
         assert!(flag.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn compact_collapses_older_steps_and_reports_estimates() {
+        let llm = FakeLlm::boxed(vec![
+            Ok(call("echo", r#"{"text":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#)),
+            Ok(Message::assistant("done")),
+        ]);
+        let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
+        assert_eq!(agent.run("go", &mut |_| {}), RunOutcome::Finished);
+
+        let (before, after, changed) = agent.compact();
+        assert!(changed);
+        assert!(before > 0);
+        assert!(after <= before);
+        assert_eq!(agent.transcript()[0].role, "system");
+        assert_eq!(agent.transcript().last().unwrap().content, "done");
     }
 }

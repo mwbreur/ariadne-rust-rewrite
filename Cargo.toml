@@ -8,6 +8,7 @@ members = [
     "crates/ariadne-learn",
     "crates/ariadne-know",
     "crates/ariadne-cron",
+    "crates/ariadne-gateway",
     "crates/ariadne-tui",
 ]
 
@@ -21,6 +22,7 @@ authors = ["ITERFORM"]
 base64 = "0.22"
 crc32c = "0.6"
 fs2 = "0.4"
+getrandom = "0.2"
 pulldown-cmark = { version = "0.13", default-features = false }
 ratatui = "0.29"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
@@ -38,6 +40,7 @@ ariadne-tools = { path = "crates/ariadne-tools" }
 ariadne-learn = { path = "crates/ariadne-learn" }
 ariadne-know = { path = "crates/ariadne-know" }
 ariadne-cron = { path = "crates/ariadne-cron" }
+ariadne-gateway = { path = "crates/ariadne-gateway" }
 
 [profile.release]
 lto = "thin"

@@ -40,6 +40,7 @@ const SIDEBAR_AUTO_MIN_WIDTH: u16 = 115;
 const MAX_HISTORY_ENTRIES: usize = 200;
 const SLASH_COMMANDS: &[&str] = &[
     "/clear",
+    "/compact",
     "/copy",
     "/exit",
     "/help",
@@ -80,13 +81,18 @@ fn save_history(path: &Path, items: &[String]) {
         let _ = std::fs::create_dir_all(parent);
     }
     let start = items.len().saturating_sub(MAX_HISTORY_ENTRIES);
-    let body = items[start..].join("\n");
+    let body = items[start..]
+        .iter()
+        .map(|s| s.replace(['\r', '\n'], " "))
+        .collect::<Vec<_>>()
+        .join("\n");
     let _ = write_file_atomic(path, &body);
 }
 
 enum UiCmd {
     Send(String),
     Restore(Vec<Message>),
+    Compact,
     Reset,
     Quit,
 }
@@ -94,6 +100,7 @@ enum UiCmd {
 enum WorkerMsg {
     Event(AgentEvent),
     Done(RunOutcome, Vec<Message>),
+    Compacted { before: i64, after: i64, changed: bool },
 }
 
 enum Entry {
@@ -226,6 +233,19 @@ impl InputState {
         self.cursor = self.text.len();
     }
 
+    fn line_count(&self) -> usize {
+        self.text.split('\n').count().max(1)
+    }
+
+    fn cursor_line_col(&self) -> (usize, usize) {
+        let before = &self.text[..self.cursor];
+        let line = before.bytes().filter(|&b| b == b'\n').count();
+        let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+        let col = UnicodeWidthStr::width(&before[line_start..]);
+        (line, col)
+    }
+
+    #[cfg(test)]
     fn display_cursor_col(&self) -> usize {
         UnicodeWidthStr::width(&self.text[..self.cursor])
     }
@@ -254,6 +274,7 @@ impl InputState {
 enum SlashCmd {
     Help,
     Clear,
+    Compact,
     Tools,
     Status,
     Sidebar,
@@ -281,6 +302,7 @@ fn parse_slash(raw: &str) -> Option<SlashCmd> {
     match head {
         "/help" => Some(SlashCmd::Help),
         "/clear" | "/new" => Some(SlashCmd::Clear),
+        "/compact" => Some(SlashCmd::Compact),
         "/tools" => Some(SlashCmd::Tools),
         "/status" => Some(SlashCmd::Status),
         "/sidebar" => Some(SlashCmd::Sidebar),
@@ -885,10 +907,11 @@ impl TuiState {
     fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
         let th = self.theme;
         let area = frame.area();
+        let input_height = (self.input.line_count() as u16 + 2).clamp(3, 6);
         let chunks = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(3),
-            Constraint::Length(3),
+            Constraint::Length(input_height),
         ])
         .split(area);
 
@@ -972,11 +995,13 @@ impl TuiState {
             let spin = SPINNER[(self.spinner_tick / 3) % SPINNER.len()];
             format!(" {spin} Working — Esc / Ctrl+C to interrupt ")
         } else {
-            " Prompt (Enter send · Ctrl+L skin · Ctrl+B sidebar · /help) ".to_owned()
+            " Prompt (Enter send · Shift+Enter newline · /compact · /help) ".to_owned()
         };
         let input_border = if self.busy { th.warn } else { th.accent };
         let input_inner_w = chunks[2].width.saturating_sub(2) as usize;
-        let cursor_col = self.input.display_cursor_col();
+        let input_inner_h = chunks[2].height.saturating_sub(2) as usize;
+        let (cursor_line, cursor_col) = self.input.cursor_line_col();
+        let v_scroll = cursor_line.saturating_sub(input_inner_h.saturating_sub(1)) as u16;
         let h_scroll = cursor_col.saturating_sub(input_inner_w.saturating_sub(1)) as u16;
         let input = Paragraph::new(self.input.text.as_str())
             .block(
@@ -985,11 +1010,11 @@ impl TuiState {
                     .border_style(Style::default().fg(input_border))
                     .title(Span::styled(input_title, Style::default().fg(input_border))),
             )
-            .scroll((0, h_scroll));
+            .scroll((v_scroll, h_scroll));
         frame.render_widget(input, chunks[2]);
 
         let cursor_x = chunks[2].x + 1 + (cursor_col as u16).saturating_sub(h_scroll);
-        let cursor_y = chunks[2].y + 1;
+        let cursor_y = chunks[2].y + 1 + (cursor_line as u16).saturating_sub(v_scroll);
         frame.set_cursor_position(Position::new(cursor_x, cursor_y));
     }
 }
@@ -1156,6 +1181,10 @@ pub fn run_tui(home: &AriadneHome, cfg: &Config, resume_session: Option<Session>
                 UiCmd::Restore(messages) => {
                     agent.restore_transcript(messages);
                 }
+                UiCmd::Compact => {
+                    let (before, after, changed) = agent.compact();
+                    let _ = ev_tx.send(WorkerMsg::Compacted { before, after, changed });
+                }
                 UiCmd::Reset => {
                     agent.reset();
                 }
@@ -1188,6 +1217,17 @@ pub fn run_tui(home: &AriadneHome, cfg: &Config, resume_session: Option<Session>
                         state.status_note = "max iterations".to_owned();
                     }
                     state.persist_transcript(snapshot);
+                }
+                WorkerMsg::Compacted { before, after, changed } => {
+                    if changed {
+                        let note = format!("compacted tape: ~{before} -> ~{after} est tokens");
+                        state.entries.push(Entry::Notice(note));
+                        state.status_note = format!("compacted (~{after} tok)");
+                    } else {
+                        state.entries.push(Entry::Notice(format!(
+                            "nothing to compact (~{before} est tokens)"
+                        )));
+                    }
                 }
             }
         }
@@ -1241,6 +1281,7 @@ fn handle_key(
 ) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
 
     match key.code {
         KeyCode::Char('c') if ctrl => {
@@ -1288,6 +1329,7 @@ fn handle_key(
         KeyCode::End => state.input.move_end(),
         KeyCode::Backspace => state.input.backspace(),
         KeyCode::Delete => state.input.delete(),
+        KeyCode::Enter if shift || alt => state.input.insert_char('\n'),
         KeyCode::Enter => {
             let text = state.input.take();
             save_history(&state.history_path, &state.input.history);
@@ -1298,9 +1340,18 @@ fn handle_key(
             if let Some(sc) = parse_slash(trimmed) {
                 match sc {
                     SlashCmd::Help => state.entries.push(Entry::Notice(
-                        "Commands: /help, /status, /tools, /skills [q], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|ember|matrix|mono] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /clear (/new), /quit"
+                        "Commands: /help, /status, /tools, /compact, /skills [q], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|ember|matrix|mono] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /clear (/new), /quit"
                             .to_owned(),
                     )),
+                    SlashCmd::Compact => {
+                        if state.busy {
+                            state.entries.push(Entry::Notice(
+                                "Wait for the current turn to finish before running /compact.".to_owned(),
+                            ));
+                        } else {
+                            let _ = cmd_tx.send(UiCmd::Compact);
+                        }
+                    }
                     SlashCmd::Sessions => {
                         let list = list_sessions(&state.sessions_dir);
                         if list.is_empty() {
@@ -1593,6 +1644,7 @@ mod tests {
         assert_eq!(parse_slash("/save out.md"), Some(SlashCmd::Save("out.md".to_owned())));
         assert_eq!(parse_slash("/save"), None);
         assert_eq!(parse_slash("/clear"), Some(SlashCmd::Clear));
+        assert_eq!(parse_slash("/compact"), Some(SlashCmd::Compact));
         assert_eq!(parse_slash("/new"), Some(SlashCmd::Clear));
         assert_eq!(parse_slash("/tools"), Some(SlashCmd::Tools));
         assert_eq!(parse_slash("/reasoning"), Some(SlashCmd::ToggleReasoning));
@@ -1654,5 +1706,27 @@ mod tests {
         assert!(md.contains("## User\n\nhi"));
         assert!(md.contains("## Ariadne\n\nhello!"));
         assert_eq!(st.last_assistant_text(), Some("hello!"));
+    }
+
+    #[test]
+    fn multiline_cursor_line_col_and_history_flattening() {
+        let mut input = InputState::default();
+        for c in "hi\na中\nz".chars() {
+            input.insert_char(c);
+        }
+        assert_eq!(input.line_count(), 3);
+        assert_eq!(input.cursor_line_col(), (2, 1));
+        input.move_left(); // before 'z'
+        assert_eq!(input.cursor_line_col(), (2, 0));
+        input.move_left(); // end of "a中"
+        assert_eq!(input.cursor_line_col(), (1, 3));
+        input.move_left(); // before '中'
+        assert_eq!(input.cursor_line_col(), (1, 1));
+
+        let hist_file =
+            std::env::temp_dir().join(format!("ariadne-hist-ml-{}.txt", std::process::id()));
+        save_history(&hist_file, &["line1\nline2".to_owned()]);
+        assert_eq!(load_history(&hist_file), vec!["line1 line2"]);
+        let _ = std::fs::remove_file(&hist_file);
     }
 }

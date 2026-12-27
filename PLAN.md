@@ -106,10 +106,11 @@ Planned future crates (added when their milestone begins):
   - [x] MazeMaker MCP client (`mazemaker_recall`, `mazemaker_remember`) with `/health` probe and CTL-safe `Mcp-Session-Id`
 - [x] Interactive `ratatui` + `crossterm` TUI (syntax-highlighted Markdown, 4 skins via `Ctrl+L`, live `Inspector` sidebar via `Ctrl+B`, animated spinner, welcome card, tool summary cards, input history, `/copy`, `/save`, `/learn`, `/pin`, reasoning toggle, scrolling, interrupt, `/maze`, `/status`)
 - [x] Built-in OpenAI-compatible `--serve <ADDR>` HTTP API (`/health`, `/v1/models`, `/v1/chat/completions` with `stream: true` SSE, constant-time Bearer auth)
-- [x] `ariadne-learn`: cross-platform multi-instance safe shared ledger (`fs2` file locks, CRC32C-framed journal, atomic `snapshot.json` compaction, torn-tail recovery, explicit `merge_into_main()` error propagation, live TUI/CLI stats & `ariadne learn compact`)
-- [x] `ariadne-know`: BM25F local skills catalogue (`SKILL.md` frontmatter parser, prior-boosted `search_with_priors()`, strict path-contained `view()`, `skills_search`/`skills_view` tools, `/skills` TUI command, `ariadne skills` CLI)
+- [x] `ariadne-learn`: cross-platform multi-instance safe shared ledger (`fs2` file locks, CRC32C-framed multi-segment journal rotation `seg-NNNNNNNN.jnl`, Bayesian-shrunk `Stats::priors()`, atomic `snapshot.json` compaction, torn-tail recovery, explicit `merge_into_main()` error propagation, live TUI/CLI stats & `ariadne learn compact`)
+- [x] `ariadne-know`: BM25F local skills catalogue (`SKILL.md` frontmatter parser, prior-boosted `search_with_priors()` wired into `skills_search`, strict path-contained `view()`, `/skills` TUI command, `ariadne skills` CLI)
 - [x] `ariadne-cron`: cross-platform `fs2`-locked atomic job store, schedule parser (`hourly`, `every:<secs>`, `daily:HH:MM`, `once:<unix>`), `cron_*` tools, live runner (`ariadne cron run` + 30s ticker in `--serve`), and `ariadne cron` CLI
-- [x] TUI persistent prompt history (`<home>/state/history.txt`) and `Tab` slash-command autocomplete
+- [x] `ariadne-gateway`: cross-platform `fs2`-locked device registry and pairing crate (CSPRNG tokens via `getrandom`, SHA-256 hash-only storage, constant-time token verification, overflow-safe timestamp skew check, `ariadne gateway` CLI)
+- [x] TUI persistent prompt history (`<home>/state/history.txt`), `Tab` slash-command autocomplete, `/compact` manual tape compaction, and multi-line input (`Shift+Enter` / `Alt+Enter`)
 - [x] Cross-platform GitHub Actions CI matrix (`ubuntu-latest` + `windows-latest`, no macOS)
 - [x] Live `UnixSocketClient` (Linux) + `TcpProxyClient` (Windows & remote hosts) in `ariadne-desktop`
 - [x] Executable `desktop_*` tool handlers (`ToolRegistry::execute`, JSON schemas, PNG binary channel → `[[IMAGE ...]]` marker)

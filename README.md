@@ -18,8 +18,9 @@ See [PLAN.md](PLAN.md) for the roadmap and [CHANGELOG.md](CHANGELOG.md) for hist
 | `ariadne-desktop` | `desktopd` v1 binary framing, JSON envelopes, error codes, action verification states, Unix & TCP clients |
 | `ariadne-agent` | `TapeWindow` + refusal parser, SSE accumulator, `OpenAiClient`, and shared `Agent` loop |
 | `ariadne-cron` | Cross-platform `fs2`-locked cron job store, schedule parser, and `cron_*` tools |
-| `ariadne-know` | Local `SKILL.md` catalogue with BM25F search and strict path-contained `view()` |
-| `ariadne-learn` | Cross-platform multi-instance safe shared learning ledger (`fs2` file locks + CRC32C journal) |
+| `ariadne-gateway` | Cross-platform `fs2`-locked device registry, CSPRNG pairing, constant-time verification |
+| `ariadne-know` | Local `SKILL.md` catalogue with BM25F search (prior-boosted) and strict path-contained `view()` |
+| `ariadne-learn` | Cross-platform multi-instance safe shared learning ledger (`fs2` file locks + rotating CRC32C journal + priors) |
 | `ariadne-tools` | `ToolRegistry` (`execute`, `openai_tools`), `fs`/`apply_patch`/`shell`/`vision`/`web`/`maze` tools, and executable `desktop_*` handlers |
 | `ariadne-tui` | Binary crate producing the **`ariadne`** executable (interactive TUI + headless CLI) |
 

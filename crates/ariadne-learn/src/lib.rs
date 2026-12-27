@@ -17,7 +17,9 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+#[cfg(test)]
 const SEGMENT_FILE: &str = "seg-00000001.jnl";
+const DEFAULT_MAX_SEGMENT_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
 const SNAPSHOT_FILE: &str = "snapshot.json";
 const LOCK_FILE: &str = "LOCK";
 const PENDING_MERGE_FILE: &str = "PENDING_MERGE";
@@ -175,6 +177,19 @@ impl Stats {
         }
         Some(((self.tool_ok * 100) / self.tool_calls) as u32)
     }
+
+    /// Bayesian-shrunk per-tool priors mapped to `[-1.0, 1.0]` using Beta(1, 1) smoothing.
+    ///
+    /// `0/0 -> 0.0`, `all ok -> approaches +1.0`, `all fail -> approaches -1.0`.
+    pub fn priors(&self) -> BTreeMap<String, f64> {
+        self.by_tool
+            .iter()
+            .map(|(name, ts)| {
+                let p = (ts.ok as f64 + 1.0) / (ts.calls as f64 + 2.0);
+                (name.clone(), (p - 0.5) * 2.0)
+            })
+            .collect()
+    }
 }
 
 /// Cross-platform RAII exclusive file lock backed by `fs2`.
@@ -228,54 +243,91 @@ struct ReplayResult {
     torn_bytes: u64,
 }
 
-/// Replay all valid CRC32C-checked frames from `<dir>/seg-00000001.jnl`.
+fn segment_path(dir: &Path, idx: u64) -> PathBuf {
+    dir.join(format!("seg-{idx:08}.jnl"))
+}
+
+fn parse_segment_index(file_name: &str) -> Option<u64> {
+    let rest = file_name.strip_prefix("seg-")?.strip_suffix(".jnl")?;
+    if rest.len() != 8 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<u64>().ok().filter(|&n| n >= 1)
+}
+
+fn list_segments(dir: &Path) -> Vec<(u64, PathBuf)> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        if let Some(s) = name.to_str()
+            && let Some(idx) = parse_segment_index(s)
+        {
+            out.push((idx, entry.path()));
+        }
+    }
+    out.sort_by_key(|(idx, _)| *idx);
+    out
+}
+
+/// Replay all valid CRC32C-checked frames across `seg-NNNNNNNN.jnl` in ascending order.
 /// Stops cleanly at any truncated or CRC-mismatched tail frame and records `torn_bytes`.
 fn replay_dir(dir: &Path, after_seq: u64) -> Result<ReplayResult, LearnError> {
-    let seg_path = dir.join(SEGMENT_FILE);
-    if !seg_path.exists() {
+    let segments = list_segments(dir);
+    if segments.is_empty() {
         return Ok(ReplayResult::default());
     }
-    let mut file = File::open(&seg_path).map_err(|source| LearnError::Io {
-        path: seg_path.display().to_string(),
-        source,
-    })?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|source| LearnError::Io {
-        path: seg_path.display().to_string(),
-        source,
-    })?;
 
     let mut out = ReplayResult::default();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        if bytes.len() - pos < HEADER_BYTES {
-            out.torn_bytes += (bytes.len() - pos) as u64;
-            break;
+    'segments: for (_idx, seg_path) in segments {
+        let mut file = File::open(&seg_path).map_err(|source| LearnError::Io {
+            path: seg_path.display().to_string(),
+            source,
+        })?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(|source| LearnError::Io {
+            path: seg_path.display().to_string(),
+            source,
+        })?;
+
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            if bytes.len() - pos < HEADER_BYTES {
+                out.torn_bytes += (bytes.len() - pos) as u64;
+                break 'segments;
+            }
+            let len =
+                u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                    as usize;
+            let expected_crc = u32::from_le_bytes([
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ]);
+            if len > MAX_FRAME_BYTES || bytes.len() - pos - HEADER_BYTES < len {
+                out.torn_bytes += (bytes.len() - pos) as u64;
+                break 'segments;
+            }
+            let payload = &bytes[pos + HEADER_BYTES..pos + HEADER_BYTES + len];
+            if crc32c::crc32c(payload) != expected_crc {
+                out.torn_bytes += (bytes.len() - pos) as u64;
+                break 'segments;
+            }
+            let Ok(rec) = serde_json::from_slice::<Record>(payload) else {
+                out.torn_bytes += (bytes.len() - pos) as u64;
+                break 'segments;
+            };
+            if rec.seq > out.last_seq {
+                out.last_seq = rec.seq;
+            }
+            if rec.seq > after_seq {
+                out.records.push(rec);
+            }
+            pos += HEADER_BYTES + len;
         }
-        let len = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
-            as usize;
-        let expected_crc =
-            u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]);
-        if len > MAX_FRAME_BYTES || bytes.len() - pos - HEADER_BYTES < len {
-            out.torn_bytes += (bytes.len() - pos) as u64;
-            break;
-        }
-        let payload = &bytes[pos + HEADER_BYTES..pos + HEADER_BYTES + len];
-        if crc32c::crc32c(payload) != expected_crc {
-            out.torn_bytes += (bytes.len() - pos) as u64;
-            break;
-        }
-        let Ok(rec) = serde_json::from_slice::<Record>(payload) else {
-            out.torn_bytes += (bytes.len() - pos) as u64;
-            break;
-        };
-        if rec.seq > out.last_seq {
-            out.last_seq = rec.seq;
-        }
-        if rec.seq > after_seq {
-            out.records.push(rec);
-        }
-        pos += HEADER_BYTES + len;
     }
     Ok(out)
 }
@@ -290,11 +342,19 @@ struct InnerState {
 #[derive(Clone)]
 pub struct Ledger {
     dir: PathBuf,
+    max_segment_bytes: u64,
     state: Arc<RwLock<InnerState>>,
 }
 
 impl Ledger {
     pub fn open_shared(dir: impl Into<PathBuf>) -> Result<Self, LearnError> {
+        Self::open_shared_with_segment_bytes(dir, DEFAULT_MAX_SEGMENT_BYTES)
+    }
+
+    pub fn open_shared_with_segment_bytes(
+        dir: impl Into<PathBuf>,
+        max_segment_bytes: u64,
+    ) -> Result<Self, LearnError> {
         let dir = dir.into();
         fs::create_dir_all(&dir).map_err(|source| LearnError::Io {
             path: dir.display().to_string(),
@@ -309,6 +369,7 @@ impl Ledger {
         Self::catch_up_inner(&dir, &mut st)?;
         Ok(Self {
             dir,
+            max_segment_bytes: max_segment_bytes.max(1),
             state: Arc::new(RwLock::new(st)),
         })
     }
@@ -330,7 +391,17 @@ impl Ledger {
         let payload = serde_json::to_vec(&rec)?;
         let frame = encode_frame(&payload)?;
 
-        let seg_path = self.dir.join(SEGMENT_FILE);
+        let seg_path = match list_segments(&self.dir).last() {
+            Some((idx, path)) => {
+                let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                if len >= self.max_segment_bytes {
+                    segment_path(&self.dir, idx + 1)
+                } else {
+                    path.clone()
+                }
+            }
+            None => segment_path(&self.dir, 1),
+        };
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -605,5 +676,60 @@ mod tests {
         assert_eq!(Ledger::load_readonly(&dir).unwrap(), a.stats());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotates_segments_and_replays_in_order() {
+        let dir = temp_ledger_dir("rotate");
+        let ledger = Ledger::open_shared_with_segment_bytes(&dir, 128).unwrap();
+        for i in 0..5 {
+            ledger
+                .record(RecordKind::Pin {
+                    note: format!("entry number {i} with padding to force rotation"),
+                })
+                .unwrap();
+        }
+        let segs = list_segments(&dir);
+        assert!(segs.len() >= 3, "expected >=3 segments, got {}", segs.len());
+
+        let ro = Ledger::load_readonly(&dir).unwrap();
+        assert_eq!(ro.records, 5);
+        assert_eq!(ro.pins, 5);
+        assert_eq!(ro.torn_bytes, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computes_shrunk_priors() {
+        let mut st = Stats::default();
+        st.by_tool.insert(
+            "good".to_owned(),
+            ToolStats {
+                calls: 8,
+                ok: 8,
+                total_ms: 80,
+            },
+        );
+        st.by_tool.insert(
+            "bad".to_owned(),
+            ToolStats {
+                calls: 8,
+                ok: 0,
+                total_ms: 80,
+            },
+        );
+        st.by_tool.insert(
+            "even".to_owned(),
+            ToolStats {
+                calls: 4,
+                ok: 2,
+                total_ms: 40,
+            },
+        );
+        let priors = st.priors();
+        assert!((priors["good"] - 0.8).abs() < 1e-9);
+        assert!((priors["bad"] - (-0.8)).abs() < 1e-9);
+        assert!((priors["even"] - 0.0).abs() < 1e-9);
     }
 }

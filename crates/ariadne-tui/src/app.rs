@@ -53,7 +53,10 @@ pub fn make_desktop_client(cfg: &Config) -> Option<Arc<dyn DesktopClient>> {
     }
 }
 
-fn skills_tool_entries(cat: Arc<Catalogue>) -> Vec<ToolEntry> {
+fn skills_tool_entries(
+    cat: Arc<Catalogue>,
+    ledger: Option<ariadne_learn::Ledger>,
+) -> Vec<ToolEntry> {
     let s_cat = Arc::clone(&cat);
     let v_cat = cat;
     vec![
@@ -79,7 +82,12 @@ fn skills_tool_entries(cat: Arc<Catalogue>) -> Vec<ToolEntry> {
                     .and_then(Value::as_u64)
                     .unwrap_or(5)
                     .clamp(1, 20) as usize;
-                let hits = s_cat.search(query, limit);
+                let hits = if let Some(ref l) = ledger {
+                    let priors = l.stats().priors();
+                    s_cat.search_with_priors(query, limit, &priors)
+                } else {
+                    s_cat.search(query, limit)
+                };
                 Ok(json!({ "query": query, "count": hits.len(), "hits": hits }).to_string())
             })),
         },
@@ -305,7 +313,12 @@ pub fn build_registry(home: &AriadneHome, cfg: &Config) -> (Arc<ToolRegistry>, R
     }
 
     let catalogue = Arc::new(Catalogue::load_dir(&home.skills()));
-    for entry in skills_tool_entries(Arc::clone(&catalogue)) {
+    let learn_ledger = if cfg.learn.enabled {
+        ariadne_learn::Ledger::open_shared(home.learn()).ok()
+    } else {
+        None
+    };
+    for entry in skills_tool_entries(Arc::clone(&catalogue), learn_ledger) {
         reg.register(entry);
     }
 

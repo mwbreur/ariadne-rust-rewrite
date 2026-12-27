@@ -229,6 +229,11 @@ impl TapeWindow {
         }
         self.adjust()
     }
+
+    /// Manually collapse older non-user steps regardless of server window limit.
+    pub fn force_compact(&mut self) -> bool {
+        self.adjust()
+    }
 }
 
 #[cfg(test)]

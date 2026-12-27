@@ -64,6 +64,10 @@ impl AriadneHome {
     pub fn cron(&self) -> PathBuf {
         self.root.join("cron")
     }
+
+    pub fn gateway(&self) -> PathBuf {
+        self.root.join("gateway")
+    }
 }
 
 #[cfg(test)]

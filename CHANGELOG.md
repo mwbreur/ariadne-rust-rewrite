@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `drop_image_parts()` for non-vision endpoints with omission markers.
   - `AriadneHome` directory layout helper (`--home` / `DD_HOME`).
   - YAML `Config` loader (`serde_yaml_ng`) aligned with `examples/config.yaml` (`load`, `load_or_default`, `from_yaml_str`), including `model.vision`, `agent.system_prompt`, `desktop.tcp_addr`, `memory.auto_recall`, `Config::apply_env_overrides()`, and `expand_tilde()`.
-  - Atomic JSON session persistence (`session.rs`): `save_session`, `load_session`, `list_sessions`, `validate_session_id`, `derive_title`, and `AriadneHome::sessions()`.
+  - Atomic JSON session persistence (`session.rs`): `save_session`, `load_session`, `list_sessions`, `validate_session_id`, `derive_title`, `AriadneHome::sessions()`, and `AriadneHome::gateway()`.
 - `ariadne-desktop`:
   - `desktopd` protocol v1 constants (`PROTOCOL_VERSION = 1`, 1 MiB metadata cap, 8 MiB binary cap).
   - Bounded little-endian frame encoder and incremental `FrameReader` (validates lengths before allocation).
@@ -26,16 +26,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - One-request-per-connection transports: `UnixSocketClient` (`#[cfg(unix)]`) and cross-platform `TcpProxyClient` (for SSH-forwarded/remote `desktopd`).
   - Default socket path helper (`~/.local/share/ariadne-desktop/run/desktop.sock` on Linux).
 - `ariadne-agent`:
-  - `TapeWindow` (with `reset_to_head()`) and `parse_window_refusal()` ported from upstream `ITERFORM/Ariadne` (`tape_window.hpp`/`tape_window.cpp`), with collapse-note merging and `estimate()`.
+  - `TapeWindow` (with `reset_to_head()` and `force_compact()`) and `parse_window_refusal()` ported from upstream `ITERFORM/Ariadne` (`tape_window.hpp`/`tape_window.cpp`), with collapse-note merging and `estimate()`.
   - `StreamAccumulator` (`sse.rs`) folding OpenAI SSE chunks into assistant messages, reasoning traces, and fragmented tool calls.
   - `OpenAiClient` (`llm.rs`) using `reqwest` (`rustls-tls`) with pre-first-token retry ladder, `Retry-After` support, non-streaming JSON fallback, and interrupt handling.
-  - `Agent` (`agent.rs`) loop shared by TUI and headless mode, with `extract_tool_images()`, `drop_image_parts()`, `restore_transcript()`, turn-start `recall_hook` (`MemoryRecalled`), window-refusal collapse recovery, and panic/output bounds.
+  - `Agent` (`agent.rs`) loop shared by TUI and headless mode, with `extract_tool_images()`, `drop_image_parts()`, `restore_transcript()`, `compact()`, turn-start `recall_hook` (`MemoryRecalled`), window-refusal collapse recovery, and panic/output bounds.
 - `ariadne-cron`:
   - Cross-platform `fs2`-locked atomic job store (`jobs.json`, `LOCK`, `outputs/<id>/`), strict `job_id` validation, schedule parser (`hourly`, `every:<secs>`, `daily:HH:MM`, `once:<unix>`), `cron_*` tools, live execution (`ariadne cron run` + 30s background ticker in `--serve`), and `ariadne cron` CLI.
+- `ariadne-gateway`:
+  - Cross-platform `fs2`-locked atomic device registry (`devices.json`, `LOCK`), CSPRNG token pairing (`getrandom`), SHA-256 hash-only storage, constant-time `verify_token()`, overflow-safe `verify_timestamp_skew()`, and device revocation.
 - `ariadne-know`:
-  - Local `SKILL.md` catalogue with BOM-safe YAML frontmatter parser, BM25F ranking (`name`/`tags`/`description`/`body` weights), prior-boosted `search_with_priors()`, and strictly path-contained `view()`.
+  - Local `SKILL.md` catalogue with BOM-safe YAML frontmatter parser, BM25F ranking (`name`/`tags`/`description`/`body` weights), prior-boosted `search_with_priors()` wired into `skills_search` using `ariadne-learn` priors, and strictly path-contained `view()`.
 - `ariadne-learn`:
-  - Cross-platform multi-instance safe shared `Ledger` (`fs2` exclusive file lock on `LOCK`, CRC32C-framed append-only journal `seg-00000001.jnl`, atomic `snapshot.json` compaction via `compact_snapshot()` / `ariadne learn compact`, torn-tail recovery, explicit error propagation in `merge_into_main()` before removing `PENDING_MERGE`, always-fresh stats after `catch_up()`).
+  - Cross-platform multi-instance safe shared `Ledger` (`fs2` exclusive file lock on `LOCK`, CRC32C-framed multi-segment journal rotation `seg-NNNNNNNN.jnl` with configurable `open_shared_with_segment_bytes()`, Beta(1,1)-shrunk `Stats::priors()`, atomic `snapshot.json` compaction via `compact_snapshot()` / `ariadne learn compact`, torn-tail recovery, explicit error propagation in `merge_into_main()` before removing `PENDING_MERGE`, always-fresh stats after `catch_up()`).
 - `ariadne-tools`:
   - `ToolEntry`, `ToolRegistry` (`openai_tools()`, panic-contained `execute()`), and JSON schemas for all tools.
   - Executable `desktop_*` tool handlers (`desktop_tools.rs`) forwarding to `desktopd` with null-stripping and PNG binary → `[[IMAGE ...]]` conversion.
@@ -44,8 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Full `ariadne` executable: interactive `ratatui` TUI with syntax-highlighted Markdown (`markdown.rs`: Rust/C++/JS/TS/Python/Shell/YAML/TOML/JSON), 4 switchable skins (`neural`, `ember`, `matrix`, `mono`, cycle with `Ctrl+L`), live `Inspector` sidebar (Telemetry, `learn` stats, Pods, Recent Tools, Keys; toggle with `Ctrl+B` / `/sidebar`), welcome card with live pod status, animated spinner + elapsed timer, compact tool summary cards, input history (`↑`/`↓`), scrollback, UTF-8 safe input, reasoning toggle (`Ctrl+R`), interrupt (`Esc`/`Ctrl+C`), clipboard `/copy`, transcript export `/save <path>`, `/learn`, `/pin <note>`, `/help`, `/status`, `/tools`, `/skin`, `/maze`, `/reasoning`, `/clear`, and `/quit`.
   - Built-in OpenAI-compatible `--serve <ADDR>` HTTP server (`serve.rs`) with `/health`, `/v1/models`, `/v1/chat/completions` (supporting `stream: true` SSE), connection cap, and constant-time Bearer auth (`--serve-key`).
   - Subagent delegation (`delegate_task`) sharing the parent's `AtomicBool` interrupt flag with non-nesting child registry.
-  - Persistent TUI prompt history (`<home>/state/history.txt`) and `Tab` slash-command autocomplete.
-  - Headless mode (`ask` / `-p` / piped stdin), CLI overrides (`--home`, `--base-url`, `--model`, `--api-key`, `--resume`, `--desktop`, `--no-vision`), `status`, `tools`, `learn`, `skills`, `cron`, `sessions`, and `desktop-health`.
+  - Persistent TUI prompt history (`<home>/state/history.txt`, flattened single-line), `Tab` slash-command autocomplete, `/compact` manual tape compaction, and multi-line input (`Shift+Enter` / `Alt+Enter`) with dynamic height and vertical scrolling.
+  - Headless mode (`ask` / `-p` / piped stdin), CLI overrides (`--home`, `--base-url`, `--model`, `--api-key`, `--resume`, `--desktop`, `--no-vision`), `status`, `tools`, `learn`, `skills`, `cron`, `gateway`, `sessions`, and `desktop-health`.
 - `.github/workflows/ci.yml`: Windows + Linux CI matrix (`cargo test --workspace` + release `ariadne` build).
 - `examples/config.yaml`: starter configuration template (updated with `model.vision` and `desktop.tcp_addr`).
 - Unit tests across all workspace crates.

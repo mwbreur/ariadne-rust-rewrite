@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use ariadne_core::{AriadneHome, Config, list_sessions, load_session};
 use ariadne_cron::JobStore;
 use ariadne_desktop::{MAX_BINARY_BYTES, MAX_METADATA_BYTES, PROTOCOL_VERSION, default_socket_path};
+use ariadne_gateway::DeviceStore;
 use ariadne_know::Catalogue;
 use ariadne_learn::Ledger;
 use ariadne_tools::{
@@ -44,6 +45,7 @@ enum Command {
     Learn(Vec<String>),
     Skills(Vec<String>),
     Cron(Vec<String>),
+    Gateway(Vec<String>),
     Sessions,
     DesktopHealth,
 }
@@ -64,6 +66,7 @@ fn print_help() {
          \tlearn [...]     status | compact\n\
          \tskills [...]    list | search <query> | view <name> [file]\n\
          \tcron [...]      list | add <name> <schedule> <prompt> | pause <id> | resume <id> | remove <id> | run\n\
+         \tgateway [...]   devices | pair <name> | revoke <id>\n\
          \tsessions        List saved sessions (newest first)\n\
          \tdesktop-health  Ping the configured desktopd pod (Unix socket or tcp_addr)\n\
          \thelp            Show this help message\n\
@@ -121,6 +124,9 @@ fn parse_args() -> (CliOverrides, Command) {
             }
             "cron" if cmd.is_none() => {
                 return (ov, Command::Cron(args.collect()));
+            }
+            "gateway" if cmd.is_none() => {
+                return (ov, Command::Gateway(args.collect()));
             }
             "sessions" if cmd.is_none() => cmd = Some(Command::Sessions),
             "desktop-health" if cmd.is_none() => cmd = Some(Command::DesktopHealth),
@@ -446,6 +452,72 @@ fn print_cron(home: &AriadneHome, cfg: &Config, subargs: &[String]) -> i32 {
     }
 }
 
+fn print_gateway(home: &AriadneHome, subargs: &[String]) -> i32 {
+    let store = DeviceStore::new(home.gateway());
+    let action = subargs.first().map(String::as_str).unwrap_or("devices");
+    match action {
+        "devices" | "list" => match store.list() {
+            Ok(devices) if devices.is_empty() => {
+                println!("no paired devices in {}", store.dir().display());
+                0
+            }
+            Ok(devices) => {
+                for d in devices {
+                    let st = if d.revoked { "revoked" } else { "active" };
+                    println!("{:<22} {:<8} {:>10}  {}", d.id, st, d.paired_unix, d.name);
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("ariadne gateway devices: {e}");
+                1
+            }
+        },
+        "pair" => {
+            let name = subargs[1..].join(" ");
+            if name.trim().is_empty() {
+                eprintln!("usage: ariadne gateway pair <name>");
+                return 2;
+            }
+            match store.pair(&name) {
+                Ok((dev, token)) => {
+                    println!("paired {} ({})", dev.id, dev.name);
+                    println!("token (shown once): {token}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("ariadne gateway pair: {e}");
+                    1
+                }
+            }
+        }
+        "revoke" => {
+            let Some(id) = subargs.get(1) else {
+                eprintln!("usage: ariadne gateway revoke <id>");
+                return 2;
+            };
+            match store.revoke(id) {
+                Ok(Some(dev)) => {
+                    println!("revoked {} ({})", dev.id, dev.name);
+                    0
+                }
+                Ok(None) => {
+                    eprintln!("ariadne gateway revoke: not found '{id}'");
+                    1
+                }
+                Err(e) => {
+                    eprintln!("ariadne gateway revoke: {e}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("ariadne gateway: unknown subcommand '{other}' (use: devices | pair | revoke)");
+            2
+        }
+    }
+}
+
 fn print_sessions(home: &AriadneHome) -> i32 {
     let dir = home.sessions();
     let list = list_sessions(&dir);
@@ -547,6 +619,7 @@ fn main() {
             let cfg = load_config(&home, &ov);
             print_cron(&home, &cfg, subargs)
         }
+        Command::Gateway(ref subargs) => print_gateway(&home, subargs),
         Command::Sessions => print_sessions(&home),
         Command::DesktopHealth => {
             let cfg = load_config(&home, &ov);
