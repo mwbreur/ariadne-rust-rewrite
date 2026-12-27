@@ -5,6 +5,17 @@ All notable changes to `ariadne-rust-rewrite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.4] - 2026-12-27
+
+### Added
+- **Versioned release filenames & Windows PE metadata**: GitHub Releases now publish `ariadne-vX.Y.Z-windows-x86_64.exe`, `ariadne-vX.Y.Z-linux-x86_64`, and `ariadne-vX.Y.Z-macos-aarch64` with matching checksums; Windows `.exe` embeds `ProductName`, `FileDescription`, and `Cargo.toml` version info.
+- **Evidence-based parity matrix**: published [`docs/PARITY_MATRIX.md`](docs/PARITY_MATRIX.md) against upstream `ITERFORM/Ariadne@23b7bf6` and reconciled `PLAN.md` and `README.md`.
+- **Cron routing & run session bookkeeping**: added per-job `model` / `base_url` overrides (`JobStore::create_with_routing`, `cron_create`, `ariadne cron add --model/--base-url`) and persisted cron run session rows (`cron-<job_id>-<unix>.json`).
+- **Expanded parity, protocol & fault-injection tests**: added `cli_and_config_contract_parity`, `sse_protocol_fragmentation_malformed_eof_and_cancellation_parity`, `persistence_fault_injection_and_concurrency_parity`, and `cross_platform_path_and_process_parity` in `crates/ariadne-tui/tests/parity.rs` (151 total workspace tests).
+
+### Fixed
+- **Linux & macOS Clippy**: guarded `theme_border_rgb` with `#[cfg(any(windows, test))]` and added `clippy -D warnings` + `cargo test --workspace` gates directly to `.github/workflows/release.yml` (resolves issues `#1`, `#2`, `#3`).
+
 ## [1.3.3] - 2026-12-27
 
 ### Added

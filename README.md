@@ -17,7 +17,7 @@
 
 ---
 
-**Quick links:** [`docs/SETUP.md`](docs/SETUP.md) · [`PLAN.md`](PLAN.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`docs/PODS.md`](docs/PODS.md)
+**Quick links:** [`docs/SETUP.md`](docs/SETUP.md) · [`docs/PARITY_MATRIX.md`](docs/PARITY_MATRIX.md) · [`PLAN.md`](PLAN.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`docs/PODS.md`](docs/PODS.md)
 
 ## What is Ariadne (Rust)?
 
@@ -93,9 +93,9 @@ flowchart TB
 
 Download the latest binary from [GitHub Releases](https://github.com/mwbreur/ariadne-rust-rewrite/releases):
 
-- **Windows:** `ariadne-windows-x86_64.exe` (with embedded Ariadne icon)
-- **Linux:** `ariadne-linux-x86_64` (`chmod +x ariadne-linux-x86_64`)
-- **macOS (best-effort):** `ariadne-macos-aarch64`
+- **Windows:** `ariadne-vX.Y.Z-windows-x86_64.exe` (with embedded Ariadne icon & version info)
+- **Linux:** `ariadne-vX.Y.Z-linux-x86_64` (`chmod +x ariadne-vX.Y.Z-linux-x86_64`)
+- **macOS (best-effort):** `ariadne-vX.Y.Z-macos-aarch64`
 
 ### Build from Source
 

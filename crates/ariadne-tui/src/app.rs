@@ -229,7 +229,9 @@ fn cron_tool_entries(store: Arc<JobStore>) -> Vec<ToolEntry> {
                 "properties": {
                     "name": {"type": "string"},
                     "schedule": {"type": "string", "description": "hourly | every:<secs> | daily:HH:MM | once:<unix>"},
-                    "prompt": {"type": "string"}
+                    "prompt": {"type": "string"},
+                    "model": {"type": "string", "description": "Optional per-job model override"},
+                    "base_url": {"type": "string", "description": "Optional per-job OpenAI /v1 base_url override"}
                 },
                 "required": ["name", "schedule", "prompt"]
             }),
@@ -237,7 +239,11 @@ fn cron_tool_entries(store: Arc<JobStore>) -> Vec<ToolEntry> {
                 let name = args.get("name").and_then(Value::as_str).ok_or("missing 'name'")?;
                 let schedule = args.get("schedule").and_then(Value::as_str).ok_or("missing 'schedule'")?;
                 let prompt = args.get("prompt").and_then(Value::as_str).ok_or("missing 'prompt'")?;
-                let job = s_create.create(name, schedule, prompt).map_err(|e| e.to_string())?;
+                let model = args.get("model").and_then(Value::as_str).map(str::to_owned);
+                let base_url = args.get("base_url").and_then(Value::as_str).map(str::to_owned);
+                let job = s_create
+                    .create_with_routing(name, schedule, prompt, model, base_url)
+                    .map_err(|e| e.to_string())?;
                 Ok(serde_json::to_string(&job).unwrap_or_default())
             })),
         },
@@ -522,8 +528,20 @@ pub fn run_due_cron_jobs(home: &AriadneHome, cfg: &Config) -> Result<usize, Stri
         let mut output = String::new();
         let mut err_msg: Option<String> = None;
         let mut iterations = 0u32;
+        let mut job_cfg = cfg.clone();
+        if let Some(ref m) = job.model
+            && !m.trim().is_empty()
+        {
+            job_cfg.model.name = m.clone();
+        }
+        if let Some(ref u) = job.base_url
+            && !u.trim().is_empty()
+        {
+            job_cfg.model.base_url = u.clone();
+        }
+        let mut transcript = vec![ariadne_core::Message::user(job.prompt.clone())];
 
-        let ok = match build_agent(home, cfg) {
+        let ok = match build_agent(home, &job_cfg) {
             Ok((mut agent, _)) => {
                 let outcome = agent.run(&job.prompt, &mut |ev| match ev {
                     AgentEvent::TurnStarted { iteration } => iterations = iteration as u32,
@@ -531,6 +549,7 @@ pub fn run_due_cron_jobs(home: &AriadneHome, cfg: &Config) -> Result<usize, Stri
                     AgentEvent::Error(e) => err_msg = Some(e),
                     _ => {}
                 });
+                transcript = agent.transcript().to_vec();
                 outcome == RunOutcome::Finished
             }
             Err(e) => {
@@ -548,8 +567,18 @@ pub fn run_due_cron_jobs(home: &AriadneHome, cfg: &Config) -> Result<usize, Stri
         } else {
             output
         };
+        let finished_unix = ariadne_cron::now_unix();
         let _ = store.save_job_output(&job.id, &saved_body);
-        let _ = store.mark_run(&job.id, ok, err_msg, ariadne_cron::now_unix());
+        let _ = store.mark_run(&job.id, ok, err_msg, finished_unix);
+        let session = ariadne_core::Session {
+            id: format!("cron-{}-{finished_unix}", job.id),
+            created_unix: now,
+            updated_unix: finished_unix,
+            model: job_cfg.model.name.clone(),
+            title: format!("[cron] {}", job.name),
+            messages: transcript,
+        };
+        let _ = ariadne_core::save_session(&home.sessions(), &session);
         if let Some(ref l) = ledger {
             let _ = l.record(ariadne_learn::RecordKind::TurnEnd {
                 iterations,

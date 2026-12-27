@@ -19,29 +19,46 @@ jobs:
         include:
           - os: ubuntu-latest
             bin: target/release/ariadne
+            suffix: linux-x86_64
             artifact: ariadne-linux-x86_64
           - os: windows-latest
             bin: target/release/ariadne.exe
+            suffix: windows-x86_64.exe
             artifact: ariadne-windows-x86_64.exe
 
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
 
       - name: Build release binary
         run: cargo build --release --bin ariadne
 
-      - name: Stage artifact
+      - name: Stage versioned artifact
         shell: bash
         run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME}"
+          else
+            VER="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          fi
           mkdir -p dist
-          cp "${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
+          OUT="dist/ariadne-${VER}-${{ matrix.suffix }}"
+          cp "${{ matrix.bin }}" "${OUT}"
+          echo "Staged ${OUT}"
 
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}
+          path: dist/ariadne-*
 
   publish:
     needs: build
@@ -62,7 +79,6 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/ariadne-linux-x86_64
-            dist/ariadne-windows-x86_64.exe
+            dist/ariadne-*
             dist/SHA256SUMS.txt
           generate_release_notes: true

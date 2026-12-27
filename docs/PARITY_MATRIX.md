@@ -1,0 +1,100 @@
+# Upstream Parity Matrix (`ITERFORM/Ariadne@23b7bf6`)
+
+This matrix maps every user-facing subsystem, CLI/slash command, config key, tool, persistence store, and external integration in upstream C++20 `ITERFORM/Ariadne` (**baseline commit `23b7bf6`**) to its current status and evidence in `ariadne-rust-rewrite`.
+
+**Status legend:**
+- **Equivalent** — matches upstream contract and covered by automated test(s).
+- **Improved** — matches upstream contract and fixes a known upstream bug or adds stronger cross-platform/security guarantees.
+- **Partial** — core workflow works, with explicit documented limitations noted.
+- **Intentionally Excluded** — outside this host-side rewrite's product boundary (external pod or platform out of scope).
+- **Missing** — genuine upstream feature not yet ported (tracked gap, not claimed as complete).
+
+---
+
+## 1. Agent Runtime & Context Engine
+
+| Upstream Feature (`23b7bf6`) | Status | Type | Rust Source | Test Evidence |
+|---|---|---|---|---|
+| Single `Agent::run` loop across TUI / headless / `--serve` | Equivalent | — | `crates/ariadne-agent/src/agent.rs` | `agent::tests::runs_tool_round_trip_to_final_answer` |
+| System message head collapse (`collapse_system_messages`) | Equivalent | — | `crates/ariadne-core/src/message.rs` | `parity::wire_message_and_image_invariants` |
+| Multimodal image extraction & non-vision stripping | Equivalent | — | `crates/ariadne-core/src/message.rs` | `message::tests::extracts_and_drops_image_markers`, `parity::wire_message_and_image_invariants` |
+| `TapeWindow` refusal parsing, epochs, watermarks, `/compact` | Equivalent | — | `crates/ariadne-agent/src/tape.rs` | `tape::tests::*`, `parity::tape_window_refusal_epoch_and_watermark_parity` |
+| Watermark / explicit `/rebase` with epoch advancement | Equivalent | — | `crates/ariadne-agent/src/tape.rs`, `agent.rs` | `tape::tests::rebase_preserves_system_note_and_latest_exchange`, `agent::tests::agent_rebase_updates_epoch_and_preserves_window` |
+| Mid-turn steering + automatic prompt queue | Equivalent | — | `crates/ariadne-agent/src/agent.rs`, `crates/ariadne-tui/src/tui.rs` | `agent::tests::steer_hook_injects_user_prompts_between_tool_rounds`, `tui::tests::prompt_entered_while_busy_queues_and_esc_clears` |
+| Turn-start auto-recall hook (`memory.auto_recall`) | Equivalent | — | `crates/ariadne-agent/src/agent.rs`, `crates/ariadne-tui/src/app.rs` | `agent::tests::recall_hook_prepends_memory_context_and_emits_event` |
+| Background turn soak (`memory.auto_soak`, `DD_NO_SOAK`) | Equivalent | — | `crates/ariadne-agent/src/agent.rs`, `crates/ariadne-tui/src/app.rs` | `agent::tests::soak_hook_fires_only_for_substantive_finished_replies` |
+| Tool output secret redaction (`redact.hpp`) | Equivalent | — | `crates/ariadne-agent/src/agent.rs` | `agent::tests::redacts_secrets_and_pem_blocks_without_touching_normal_text` |
+
+---
+
+## 2. Inference Transport & `/props`
+
+| Upstream Feature (`23b7bf6`) | Status | Type | Rust Source | Test Evidence |
+|---|---|---|---|---|
+| OpenAI `/v1/chat/completions` SSE streaming + JSON fallback | Equivalent | — | `crates/ariadne-agent/src/llm.rs`, `sse.rs` | `sse::tests::*`, `llm::tests::parses_non_streaming_completion_with_tool_calls`, `parity::sse_protocol_fragmentation_malformed_eof_and_cancellation_parity` |
+| Pre-first-token retry ladder, `Retry-After` cap (300s) & total budget (240s) | Equivalent | — | `crates/ariadne-agent/src/llm.rs` | `llm::tests::helpers_classify_statuses_and_retry_after`, `llm::tests::retries_429_then_streams_over_real_http` |
+| Instant `Esc` / `Ctrl+C` interrupt during prefill & SSE streaming | Equivalent | — | `crates/ariadne-agent/src/llm.rs` | `llm::tests::interrupts_stalled_prefill_promptly` |
+| `/props` probing (auto vision gating + `n_ctx` window sizing) | Equivalent | — | `crates/ariadne-agent/src/llm.rs`, `crates/ariadne-tui/src/app.rs` | `llm::tests::parses_server_props_and_applies_request_options` |
+| Reasoning effort ladder (`off`–`ultra`), OpenRouter attribution, `model.extra` | Equivalent | — | `crates/ariadne-agent/src/llm.rs`, `crates/ariadne-core/src/config.rs` | `config::tests::parses_model_effort_attribution_extra_and_retry_total`, `llm::tests::parses_server_props_and_applies_request_options` |
+| API key CTL header validation | Equivalent | — | `crates/ariadne-agent/src/llm.rs` | `llm::tests::rejects_control_characters_in_api_key` |
+| Live `/slots` + `/metrics` polling panel | Missing | Minor gap | — | Not yet ported |
+
+---
+
+## 3. TUI, Slash Commands & Web Mission Control
+
+| Upstream Feature (`23b7bf6`) | Status | Type | Rust Source | Test Evidence |
+|---|---|---|---|---|
+| Tabs (`ARIADNE` / `C++` / `AGENTS` / `OPTIONS`), 7 exact skins, `F5` help | Equivalent | — | `crates/ariadne-tui/src/tui.rs`, `markdown.rs` | `tui::tests::tab_bar_switches_via_f_keys_and_options_toggles`, `markdown::tests::skin_parse_and_cycle_includes_matrix` |
+| Boxed chat/thought/tool/memory/error cards + `❐` copy + Markdown tables | Improved | Windows UTF-16LE clipboard | `crates/ariadne-tui/src/tui.rs`, `markdown.rs` | `markdown::tests::renders_aligned_markdown_tables`, `tui::tests::encodes_utf16le_with_bom_for_windows_clipboard`, `tui::tests::formats_mazemaker_recall_json_cleanly` |
+| Window title + `OSC 11` skin background sync + Win11 DWM titlebar/icon | Improved | Cross-platform polish | `crates/ariadne-tui/src/tui.rs` | `tui::tests::theme_window_rgb_and_colorref_match_skin` |
+| Slash commands: `/help`, `/clear`/`/new`, `/compact`, `/context`, `/confirm`, `/copy`, `/cron`, `/doctor`, `/effort`, `/exit`/`/quit`, `/gateway`, `/interrupt`, `/learn`, `/maze`, `/mcp`, `/model`, `/pin`, `/plan`, `/reasoning`, `/rebase`, `/resume`, `/retry`, `/save`, `/sessions`, `/sidebar`, `/skills`, `/skin`, `/status`, `/tab`, `/tools`, `/turns`, `/verbose`, `/web` | Equivalent | — | `crates/ariadne-tui/src/tui.rs` | `tui::tests::parses_known_slash_commands`, `tui::tests::parses_plan_rebase_context_and_tab_slash_commands` |
+| `/log [level]` runtime log-level switcher | Missing | Minor gap | — | Not yet ported |
+| Dynamic `/<mcp-server>` shortcut & `/tools <name>` schema modal | Missing | Minor gap | — | Not yet ported |
+| Embedded Web Mission Control (`ariadne web`, `/web`, `--serve --open`) | Improved | Host addition | `crates/ariadne-tui/src/serve.rs`, `dashboard.html` | `serve::tests::*` |
+
+---
+
+## 4. CLI Commands & Config / Env Surface
+
+| Upstream Feature (`23b7bf6`) | Status | Type | Rust Source | Test Evidence |
+|---|---|---|---|---|
+| `tui`, `web [ADDR|PORT]`, `ask` / `-p` / stdin, `init`, `status`, `doctor`, `logs`, `tools`, `learn`, `skills`, `cron`, `gateway`, `sessions`, `desktop-health` | Equivalent | — | `crates/ariadne-tui/src/main.rs` | `parity::cli_and_config_contract_parity` |
+| `--home`, `--base-url`, `--model`, `--api-key`, `--resume`, `--serve`, `--open`, `--serve-key`, `--desktop`, `--read-only`, `--confirm`, `--no-vision` | Equivalent | — | `crates/ariadne-tui/src/main.rs` | `parity::cli_and_config_contract_parity` |
+| `config.yaml` + `DD_BASE_URL`, `DD_MODEL`, `DD_API_KEY`, `DD_WIRE_*`, `DD_MAX_TURNS`, `DD_REASONING_EFFORT`, `DD_NO_SOAK`, `DESKTOPD_SOCKET`, `DESKTOPD_TCP_ADDR` | Equivalent | — | `crates/ariadne-core/src/config.rs` | `config::tests::*`, `parity::cli_and_config_contract_parity` |
+| `ariadne limbo` stack lifecycle (`setup/start/stop/tune/bench/watch`) | Intentionally Excluded | Product boundary | External service (`ITERFORM/limbo`) | See `docs/PODS.md` and `docs/SETUP.md` |
+| `android/build.sh` & native OS installer | Intentionally Excluded | Product boundary | — | Host binary distributed via GitHub Releases |
+
+---
+
+## 5. Tools, Persistence, Cron, Gateway & Security
+
+| Upstream Feature (`23b7bf6`) | Status | Type | Rust Source | Test Evidence |
+|---|---|---|---|---|
+| `read_file`, `write_file`, `edit_file`, `list_dir`, `grep_files` (CRLF-safe, atomic) | Improved | Windows rename retry + CRLF preservation | `crates/ariadne-tools/src/fs_tools.rs` | `fs_tools::tests::*`, `parity::cross_platform_path_and_process_parity` |
+| `apply_patch` (all-or-nothing multi-file V4A) | Equivalent | — | `crates/ariadne-tools/src/patch_apply.rs` | `patch_apply::tests::*`, `parity::tools_security_and_patch_parity` |
+| `run_terminal` (secret env filtering, timeout, process-tree kill) | Equivalent | — | `crates/ariadne-tools/src/shell.rs` | `shell::tests::*`, `parity::cross_platform_path_and_process_parity` |
+| `view_image` (MIME sniff, 8 MiB cap, marker spoofing guard) | Equivalent | — | `crates/ariadne-tools/src/vision.rs` | `vision::tests::loads_png_marker_and_sanitizes_spoofed_path` |
+| `web_fetch` (canonicalized SSRF guard, `WebsitePolicy`, no redirects) | Improved | Fixes IPv4-mapped IPv6 bypass | `crates/ariadne-tools/src/web.rs` | `web::tests::*`, `parity::tools_security_and_patch_parity` |
+| MazeMaker tools (`recall`, `get`, `think`, `browse`, `remember`) | Equivalent | — | `crates/ariadne-tools/src/maze.rs` | `maze::tests::*` |
+| Generic Streamable HTTP MCP client (`tools/list`, CTL header filter, `isError`) | Equivalent | — | `crates/ariadne-tools/src/mcp.rs` | `mcp::tests::*` |
+| `delegate_task` bounded non-nesting subagent | Equivalent | — | `crates/ariadne-tui/src/app.rs` | `agent::tests::shared_interrupt_stops_subagent_without_clearing_flag` |
+| `desktop_*` tools + `desktopd` v1 framing (Unix socket + TCP proxy) | Equivalent | — | `crates/ariadne-desktop/`, `crates/ariadne-tools/src/desktop_tools.rs` | `desktop::tests::*`, `parity::desktopd_v1_framing_and_tool_parity` |
+| `ariadne-learn` (`fs2` lock, CRC32C journal rotation, snapshot, `merge_into_main`) | Improved | Fixes upstream ignored error & stale-stats bugs | `crates/ariadne-learn/src/lib.rs` | `parity::learn_ledger_upstream_bug_regression_parity`, `parity::persistence_fault_injection_and_concurrency_parity` |
+| `ariadne-know` (BM25F + priors + trigger routing + path-contained `view`) | Equivalent | — | `crates/ariadne-know/src/lib.rs` | `know::tests::*`, `parity::know_cron_gateway_and_logbook_end_to_end_parity` |
+| `ariadne-cron` CRUD CLI + `cron_*` tools + per-job `model`/`base_url` routing + run session rows | Equivalent | — | `crates/ariadne-cron/src/lib.rs`, `crates/ariadne-tui/src/app.rs`, `main.rs` | `cron::tests::routing_fields_roundtrip_and_default_cleanly`, `parity::cli_and_config_contract_parity`, `parity::persistence_fault_injection_and_concurrency_parity` |
+| Cron external platform delivery adapters (Telegram/Discord/email senders) | Intentionally Excluded | Product boundary | — | Outputs saved to `<home>/cron/outputs/<job_id>/` and `<home>/state/sessions/cron-*.json`; no silent no-op delivery claims |
+| `ariadne-gateway` device pairing (CSPRNG, SHA-256 hash, const-time eq, `NonceCache`) | Improved | Replay protection wired into `--serve` | `crates/ariadne-gateway/src/lib.rs`, `crates/ariadne-tui/src/serve.rs` | `gateway::tests::*`, `serve::tests::replay_headers_and_desktop_snapshot_guard_work` |
+| Rotating `Logbook` (PID per write, size rotation, `tail`) | Improved | Avoids stale cached PID across `fork()` | `crates/ariadne-core/src/logbook.rs` | `logbook::tests::rotates_log_files_when_max_bytes_exceeded` |
+
+---
+
+## 6. Manual-Only Verification
+
+These require live external pods or an interactive terminal emulator and are not mocked in CI:
+
+- Live `ITERFORM/limbo` `/v1` + `/props` + KV prefix reuse against GPU hardware (`ariadne doctor`).
+- Live MazeMaker pod (`mazemaker_health`, `recall`, `get`, `think`, `browse`, `remember`).
+- Live `ariadne-desktop` (`desktopd`) Podman pod over Unix socket or SSH TCP bridge (`ariadne desktop-health`, `desktop_snapshot` in Web Mission Control).
+- Visual inspection of Windows 11 `DwmSetWindowAttribute` dark/tinted titlebar and `WM_SETICON` on classic Console Host, plus `OSC 11` background sync in Windows Terminal / Linux / macOS terminals.
+- Real interactive clipboard paste / key-repeat / mouse-wheel UX in Windows Terminal and Linux terminals.

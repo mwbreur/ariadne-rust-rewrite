@@ -31,19 +31,25 @@ jobs:
       - name: Build release binary
         run: cargo build --release --bin ariadne
 
-      - name: Stage artifact and checksum
+      - name: Stage versioned artifact and checksum
         run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME}"
+          else
+            VER="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          fi
           mkdir -p dist
-          cp target/release/ariadne dist/ariadne-macos-aarch64
+          OUT="ariadne-${VER}-macos-aarch64"
+          cp target/release/ariadne "dist/${OUT}"
           cd dist
-          shasum -a 256 ariadne-macos-aarch64 > SHA256SUMS-macos.txt
+          shasum -a 256 "${OUT}" > SHA256SUMS-macos.txt
           cat SHA256SUMS-macos.txt
 
       - uses: actions/upload-artifact@v4
         with:
           name: ariadne-macos-aarch64
           path: |
-            dist/ariadne-macos-aarch64
+            dist/ariadne-*
             dist/SHA256SUMS-macos.txt
 
       - name: Attach macOS artifact to GitHub Release
@@ -51,6 +57,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/ariadne-macos-aarch64
+            dist/ariadne-*
             dist/SHA256SUMS-macos.txt
           generate_release_notes: false

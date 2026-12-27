@@ -605,6 +605,7 @@ fn theme_window_rgb(th: &Theme) -> (u8, u8, u8) {
     }
 }
 
+#[cfg(any(windows, test))]
 fn theme_border_rgb(th: &Theme) -> (u8, u8, u8) {
     if let Color::Rgb(r, g, b) = th.border {
         (r, g, b)

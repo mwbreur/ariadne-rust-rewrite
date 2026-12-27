@@ -51,6 +51,10 @@ pub struct Job {
     pub last_run_unix: Option<u64>,
     pub run_count: u64,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
 }
 
 pub fn now_unix() -> u64 {
@@ -261,12 +265,26 @@ impl JobStore {
     }
 
     pub fn create(&self, name: &str, schedule: &str, prompt: &str) -> Result<Job, CronError> {
+        self.create_with_routing(name, schedule, prompt, None, None)
+    }
+
+    pub fn create_with_routing(
+        &self,
+        name: &str,
+        schedule: &str,
+        prompt: &str,
+        model: Option<String>,
+        base_url: Option<String>,
+    ) -> Result<Job, CronError> {
         if name.trim().is_empty() {
             return Err(CronError::InvalidInput("job name must not be empty".to_owned()));
         }
         if prompt.trim().is_empty() {
             return Err(CronError::InvalidInput("job prompt must not be empty".to_owned()));
         }
+        let clean_opt = |v: Option<String>| {
+            v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+        };
         let now = now_unix();
         let next = compute_next_run(schedule, now)?;
         let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -282,6 +300,8 @@ impl JobStore {
             last_run_unix: None,
             run_count: 0,
             last_error: None,
+            model: clean_opt(model),
+            base_url: clean_opt(base_url),
         };
         self.ensure_dir()?;
         let _lk = FileLock::acquire(&self.dir.join(LOCK_FILE))?;
@@ -479,6 +499,29 @@ mod tests {
         assert!(validate_job_id("a\\b").is_err());
         assert!(validate_job_id("bad\0id").is_err());
         assert!(store.save_job_output("../escape", "x").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn routing_fields_roundtrip_and_default_cleanly() {
+        let dir = temp_dir("routing");
+        let store = JobStore::new(&dir);
+        let job = store
+            .create_with_routing(
+                "routed",
+                "hourly",
+                "summarize",
+                Some("qwen-coder".to_owned()),
+                Some("http://127.0.0.1:11434/v1".to_owned()),
+            )
+            .unwrap();
+        assert_eq!(job.model.as_deref(), Some("qwen-coder"));
+        assert_eq!(job.base_url.as_deref(), Some("http://127.0.0.1:11434/v1"));
+
+        let loaded = store.list(true).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].model.as_deref(), Some("qwen-coder"));
+        assert_eq!(loaded[0].base_url.as_deref(), Some("http://127.0.0.1:11434/v1"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2,8 +2,8 @@
 
 **Project:** `ariadne-rust-rewrite`  
 **Binary:** `ariadne`  
-**Target platforms:** Windows (x86_64) & Linux (x86_64) — TUI + headless + server  
-**Explicitly out of scope (for now):** macOS (may be revisited after v1 parity)  
+**Target platforms:** Windows (x86_64) & Linux (x86_64) primary; macOS (aarch64) best-effort via separate workflow (`.github/workflows/macos.yml`)  
+**Parity matrix:** [`docs/PARITY_MATRIX.md`](docs/PARITY_MATRIX.md) (evidence-based status vs `ITERFORM/Ariadne@23b7bf6`)  
 **Upstream reference:** `ITERFORM/Ariadne` (C++20, baseline commit `23b7bf6`)  
 **Desktop runtime contract:** `itsXactlY/ariadne-desktop` (`private/desktop`, `PLAN.md` & `docs/desktop/PROTOCOL.md`)
 
@@ -123,11 +123,13 @@ Planned future crates (added when their milestone begins):
 - [x] `ariadne-net` / `ariadne-tui`: `--serve` OpenAI-compatible endpoint with `ariadne-gateway` device token auth (constant-time, revocation-enforced), rotating `Logbook`, cron scheduler ticker, and TUI `/cron`, `/gateway`, `/model`, live Inspector telemetry
 
 ### Phase 3 — Hardening & Tests (Target: 4–6 months)
-- [x] Behavioral parity tests against `ITERFORM/Ariadne` fixtures (`crates/ariadne-tui/tests/parity.rs`)
-- [x] Cross-platform CI matrix (`x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc`, `cargo clippy --workspace --all-targets -- -D warnings`)
-- [x] Multi-instance shared-ledger concurrency soak test
+- [x] Evidence-based upstream parity matrix ([`docs/PARITY_MATRIX.md`](docs/PARITY_MATRIX.md)) separating host-side rewrite scope from external pods & minor gaps
+- [x] Behavioral, contract, protocol-fault, and persistence fault-injection parity tests (`crates/ariadne-tui/tests/parity.rs`)
+- [x] Cross-platform CI matrix (`x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, plus separate `macos.yml`; `clippy -D warnings` and `cargo test` gate releases)
+- [x] Multi-instance shared-ledger and cron concurrency soak tests
 - [x] Live diagnostics (`ariadne doctor`, `ariadne logs [N]`) and `.gitattributes` LF/CRLF hygiene
-- [ ] Optional `#[cfg(unix)]` `limbo` integration if needed (otherwise keep external)
+- [ ] Optional `#[cfg(unix)]` `limbo` stack management (currently intentionally external — see `docs/PODS.md`)
+- [ ] Optional cron external platform delivery adapters (currently persists outputs + session rows locally)
 
 ---
 

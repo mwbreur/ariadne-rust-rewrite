@@ -433,11 +433,33 @@ fn print_cron(home: &AriadneHome, cfg: &Config, subargs: &[String]) -> i32 {
         },
         "add" => {
             if subargs.len() < 4 {
-                eprintln!("usage: ariadne cron add <name> <schedule> <prompt...>");
+                eprintln!(
+                    "usage: ariadne cron add <name> <schedule> [--model NAME] [--base-url URL] <prompt...>"
+                );
                 return 2;
             }
-            let prompt = subargs[3..].join(" ");
-            match store.create(&subargs[1], &subargs[2], &prompt) {
+            let mut model: Option<String> = None;
+            let mut base_url: Option<String> = None;
+            let mut prompt_parts = Vec::new();
+            let mut i = 3usize;
+            while i < subargs.len() {
+                match subargs[i].as_str() {
+                    "--model" if i + 1 < subargs.len() => {
+                        model = Some(subargs[i + 1].clone());
+                        i += 2;
+                    }
+                    "--base-url" if i + 1 < subargs.len() => {
+                        base_url = Some(subargs[i + 1].clone());
+                        i += 2;
+                    }
+                    other => {
+                        prompt_parts.push(other);
+                        i += 1;
+                    }
+                }
+            }
+            let prompt = prompt_parts.join(" ");
+            match store.create_with_routing(&subargs[1], &subargs[2], &prompt, model, base_url) {
                 Ok(j) => {
                     println!("created {} ({})", j.id, j.schedule);
                     0
