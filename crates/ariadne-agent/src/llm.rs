@@ -354,22 +354,38 @@ impl LlmClient for OpenAiClient {
             }
             let call_t0 = Instant::now();
 
-            let resp = match req.send() {
-                Ok(r) => r,
-                Err(e) => {
-                    let wait = self.backoff(attempt);
-                    let reason = if e.is_connect() {
-                        "connection failed"
-                    } else if e.is_timeout() {
-                        "timed out"
-                    } else {
-                        "transport error"
-                    };
-                    if (e.is_connect() || e.is_timeout()) && self.may_retry(attempt, attempts, started, wait) {
-                        self.pause(attempt, wait, format!("{reason}: {e}"), interrupt, on_event)?;
-                        continue;
+            let (send_tx, send_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = send_tx.send(req.send());
+            });
+            let resp = loop {
+                if interrupt.load(Ordering::Relaxed) {
+                    return Err(interrupted_empty());
+                }
+                match send_rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Ok(r)) => break r,
+                    Ok(Err(e)) => {
+                        let wait = self.backoff(attempt);
+                        let reason = if e.is_connect() {
+                            "connection failed"
+                        } else if e.is_timeout() {
+                            "timed out"
+                        } else {
+                            "transport error"
+                        };
+                        if (e.is_connect() || e.is_timeout()) && self.may_retry(attempt, attempts, started, wait) {
+                            self.pause(attempt, wait, format!("{reason}: {e}"), interrupt, on_event)?;
+                            continue;
+                        }
+                        return Err(LlmError::Transport(format!("{reason} ({}): {e}", self.endpoint())));
                     }
-                    return Err(LlmError::Transport(format!("{reason} ({}): {e}", self.endpoint())));
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(LlmError::Transport(format!(
+                            "transport error ({}): request thread exited",
+                            self.endpoint()
+                        )));
+                    }
                 }
             };
 
@@ -419,18 +435,33 @@ impl LlmClient for OpenAiClient {
             }
 
             let mut acc = StreamAccumulator::new();
-            let mut reader = BufReader::new(resp);
-            let mut line = String::new();
             let mut cut: Option<String> = None;
             let mut first_tok_at: Option<Instant> = None;
+            let (line_tx, line_rx) = std::sync::mpsc::channel::<Result<String, String>>();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(resp);
+                loop {
+                    let mut buf = String::new();
+                    match reader.read_line(&mut buf) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if line_tx.send(Ok(buf)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = line_tx.send(Err(e.to_string()));
+                            break;
+                        }
+                    }
+                }
+            });
             loop {
                 if interrupt.load(Ordering::Relaxed) {
                     return Err(LlmError::Interrupted { partial: Box::new(acc.into_message()) });
                 }
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
+                match line_rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Ok(line)) => {
                         for d in acc.feed_line(&line) {
                             if first_tok_at.is_none() {
                                 first_tok_at = Some(Instant::now());
@@ -441,10 +472,12 @@ impl LlmClient for OpenAiClient {
                             break;
                         }
                     }
-                    Err(e) => {
-                        cut = Some(e.to_string());
+                    Ok(Err(e)) => {
+                        cut = Some(e);
                         break;
                     }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
 
@@ -643,5 +676,29 @@ mod tests {
     #[test]
     fn rejects_control_characters_in_api_key() {
         assert!(OpenAiClient::new("http://x/v1", "m", "bad\nkey", retry_fast()).is_err());
+    }
+
+    #[test]
+    fn interrupts_stalled_prefill_promptly() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (_s, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_secs(3));
+        });
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let flag_bg = std::sync::Arc::clone(&flag);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            flag_bg.store(true, Ordering::SeqCst);
+        });
+        let client = OpenAiClient::new(&format!("http://{addr}/v1"), "m", "", retry_fast()).unwrap();
+        let t0 = Instant::now();
+        let err = client
+            .chat(&[Message::user("hi")], &[], &flag, &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(err, LlmError::Interrupted { .. }), "got: {err:?}");
+        assert!(t0.elapsed() < Duration::from_millis(1500));
+        let _ = server;
     }
 }

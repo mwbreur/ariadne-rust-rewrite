@@ -5,6 +5,15 @@ All notable changes to `ariadne-rust-rewrite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-27
+
+### Added
+- Read-only MazeMaker tools `mazemaker_get` (single/batch full-body lookup), `mazemaker_think` (spreading-activation graph traversal), and `mazemaker_browse` (label-prefix listing) matching the live MazeMaker MCP server schemas, with TUI card summaries and `ariadne tools` entries.
+
+### Fixed
+- Instant `Esc` / `Ctrl+C` interruption (≤50ms) during LLM prefill, SSE streaming (`llm.rs`), and `run_terminal` shell commands (`shell.rs` + shared interrupt handle in `app.rs`, killing the process tree immediately), plus immediate `interrupting...` status-bar feedback in `tui.rs`.
+- Windows polish: UTF-16LE BOM clipboard encoding (`clip.exe`), UTF-8 `cmd.exe` (`chcp 65001` + `PYTHONUTF8`), bracketed multi-line paste (`\r\n`/`\r` → `\n`), key repeat on held keys, native `GetLocalTime` chat timestamps, CRLF matching/preservation in `edit_file` and `apply_patch`, transient `fs::rename` retry for Defender/indexer locks, and unquoted UTF-8 paths in `/api/git`.
+
 ## [1.1.0] - 2026-12-27
 
 ### Added

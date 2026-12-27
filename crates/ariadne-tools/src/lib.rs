@@ -26,7 +26,10 @@ pub use fs_tools::{
 pub use maze::{MazeClient, maze_tool_entries, parse_mcp_response, sanitize_session_id};
 pub use mcp::{McpClient, McpToolSpec, expand_env_vars, mcp_tool_entries, validate_header};
 pub use patch_apply::{apply_patch_text, patch_tool_entries};
-pub use shell::{is_secret_env_name, run_shell, shell_danger, shell_tool_entries};
+pub use shell::{
+    is_secret_env_name, run_shell, run_shell_interruptible, shell_danger, shell_tool_entries,
+    shell_tool_entries_with_interrupt,
+};
 pub use vision::{VISION_MAX_BYTES, load_image_marker, sniff_mime, vision_tool_entries};
 pub use web::{
     DEFAULT_WEB_MAX_BYTES, WebsitePolicy, fetch_url, fetch_url_with_policy, html_to_text,

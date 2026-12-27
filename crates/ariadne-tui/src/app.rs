@@ -12,7 +12,8 @@ use ariadne_know::Catalogue;
 use ariadne_tools::{
     MazeClient, McpClient, ToolEntry, ToolGate, ToolRegistry, WebsitePolicy,
     desktop_tool_entries_with_client, fs_tool_entries, maze_tool_entries, mcp_tool_entries,
-    patch_tool_entries, shell_tool_entries, vision_tool_entries, web_tool_entries_with_policy,
+    patch_tool_entries, shell_tool_entries_with_interrupt, vision_tool_entries,
+    web_tool_entries_with_policy,
 };
 use serde_json::{Value, json};
 
@@ -296,6 +297,14 @@ fn cron_tool_entries(store: Arc<JobStore>) -> Vec<ToolEntry> {
 /// Build the shared `ToolRegistry`. Optional pod toolsets (`desktop_*`, `mazemaker_*`,
 /// and `mcp.servers.*`) are registered only when enabled/configured and reachable.
 pub fn build_registry(home: &AriadneHome, cfg: &Config) -> (Arc<ToolRegistry>, RuntimeInfo) {
+    build_registry_with_interrupt(home, cfg, Arc::new(AtomicBool::new(false)))
+}
+
+pub fn build_registry_with_interrupt(
+    home: &AriadneHome,
+    cfg: &Config,
+    interrupt: Arc<AtomicBool>,
+) -> (Arc<ToolRegistry>, RuntimeInfo) {
     let mut reg = ToolRegistry::new();
     for entry in fs_tool_entries() {
         reg.register(entry);
@@ -303,7 +312,7 @@ pub fn build_registry(home: &AriadneHome, cfg: &Config) -> (Arc<ToolRegistry>, R
     for entry in patch_tool_entries() {
         reg.register(entry);
     }
-    for entry in shell_tool_entries() {
+    for entry in shell_tool_entries_with_interrupt(interrupt) {
         reg.register(entry);
     }
     for entry in vision_tool_entries() {
@@ -397,8 +406,8 @@ pub fn build_registry(home: &AriadneHome, cfg: &Config) -> (Arc<ToolRegistry>, R
 
 /// Construct a ready-to-run `Agent` from `AriadneHome` and `Config`.
 pub fn build_agent(home: &AriadneHome, cfg: &Config) -> Result<(Agent, RuntimeInfo), String> {
-    let (child_registry, info) = build_registry(home, cfg);
     let interrupt = Arc::new(AtomicBool::new(false));
+    let (child_registry, info) = build_registry_with_interrupt(home, cfg, Arc::clone(&interrupt));
 
     // Parent gets delegate_task; children get child_registry (no nesting).
     let mut parent_reg = ToolRegistry::new();

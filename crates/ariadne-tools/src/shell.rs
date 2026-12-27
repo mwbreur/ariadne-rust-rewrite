@@ -3,6 +3,7 @@
 
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -176,6 +177,15 @@ fn snapshot(c: &Captured) -> (String, bool) {
 /// Run `cmd` through `cmd.exe` (Windows) or `sh` (Linux) with secrets stripped
 /// from the environment, bounded output, and a wall-clock timeout.
 pub fn run_shell(cmd: &str, timeout: Duration) -> Result<Value, String> {
+    run_shell_interruptible(cmd, timeout, None)
+}
+
+/// Same as [`run_shell`], killing the process tree promptly if `interrupt` is set.
+pub fn run_shell_interruptible(
+    cmd: &str,
+    timeout: Duration,
+    interrupt: Option<&AtomicBool>,
+) -> Result<Value, String> {
     if cmd.trim().is_empty() {
         return Err("command is required".to_owned());
     }
@@ -212,6 +222,12 @@ pub fn run_shell(cmd: &str, timeout: Duration) -> Result<Value, String> {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
+                if interrupt.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    kill_process_tree(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("interrupted".to_owned());
+                }
                 if started.elapsed() >= timeout {
                     timed_out = true;
                     kill_process_tree(child.id());
@@ -249,6 +265,14 @@ pub fn run_shell(cmd: &str, timeout: Duration) -> Result<Value, String> {
 }
 
 pub fn shell_tool_entries() -> Vec<ToolEntry> {
+    shell_tool_entries_opt(None)
+}
+
+pub fn shell_tool_entries_with_interrupt(interrupt: Arc<AtomicBool>) -> Vec<ToolEntry> {
+    shell_tool_entries_opt(Some(interrupt))
+}
+
+fn shell_tool_entries_opt(interrupt: Option<Arc<AtomicBool>>) -> Vec<ToolEntry> {
     let shell_name = if cfg!(windows) { "cmd.exe" } else { "sh" };
     vec![ToolEntry {
         name: "run_terminal".to_owned(),
@@ -266,7 +290,7 @@ pub fn shell_tool_entries() -> Vec<ToolEntry> {
             },
             "required": ["cmd"]
         }),
-        handler: Some(Arc::new(|args: &Value| {
+        handler: Some(Arc::new(move |args: &Value| {
             let cmd = args
                 .get("cmd")
                 .and_then(Value::as_str)
@@ -276,7 +300,11 @@ pub fn shell_tool_entries() -> Vec<ToolEntry> {
                 .and_then(Value::as_u64)
                 .unwrap_or(DEFAULT_TIMEOUT_MS)
                 .clamp(100, MAX_TIMEOUT_MS);
-            let res = run_shell(cmd, Duration::from_millis(timeout_ms))?;
+            let res = run_shell_interruptible(
+                cmd,
+                Duration::from_millis(timeout_ms),
+                interrupt.as_deref(),
+            )?;
             Ok(res.to_string())
         })),
     }]
@@ -346,5 +374,24 @@ mod tests {
         assert_eq!(res["exit_code"], 0);
         let out = res["stdout"].as_str().unwrap();
         assert!(out.contains('✅') && out.contains('→') && out.contains('—'), "got: {out:?}");
+    }
+
+    #[test]
+    fn interrupts_long_command_promptly() {
+        let cmd = if cfg!(windows) {
+            "ping -n 6 127.0.0.1 >nul"
+        } else {
+            "sleep 5"
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_bg = Arc::clone(&flag);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            flag_bg.store(true, Ordering::SeqCst);
+        });
+        let t0 = Instant::now();
+        let err = run_shell_interruptible(cmd, Duration::from_secs(10), Some(&flag)).unwrap_err();
+        assert_eq!(err, "interrupted");
+        assert!(t0.elapsed() < Duration::from_millis(1500));
     }
 }

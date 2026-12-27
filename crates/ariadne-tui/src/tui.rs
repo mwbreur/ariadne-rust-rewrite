@@ -2952,6 +2952,7 @@ fn handle_key(
         KeyCode::Char('c') if ctrl => {
             if state.busy {
                 interrupt.store(true, Ordering::SeqCst);
+                state.status_note = "interrupting...".to_owned();
             } else {
                 *should_quit = true;
             }
@@ -2993,6 +2994,7 @@ fn handle_key(
                 state.show_help_modal = false;
             } else if state.busy {
                 interrupt.store(true, Ordering::SeqCst);
+                state.status_note = "interrupting...".to_owned();
             }
         }
         KeyCode::PageUp => state.scroll_up(10),
