@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{RuntimeInfo, build_agent};
-use crate::markdown::{Skin, Theme, render_markdown, tri_gradient_spans};
+use crate::markdown::{Skin, Theme, render_markdown_with_blocks, tri_gradient_spans};
 
 const SIDEBAR_AUTO_MIN_WIDTH: u16 = 100;
 const SIDEBAR_WIDTH: u16 = 34;
@@ -87,6 +87,7 @@ const SLASH_COMMANDS: &[&str] = &[
     "/skin",
     "/status",
     "/tools",
+    "/verbose",
 ];
 
 fn load_history(path: &Path) -> Vec<String> {
@@ -141,11 +142,124 @@ struct PendingApproval {
     reply: mpsc::Sender<bool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReasonView {
+    Hide,
+    Tail,
+    Full,
+}
+
+impl ReasonView {
+    fn next(self) -> Self {
+        match self {
+            Self::Hide => Self::Tail,
+            Self::Tail => Self::Full,
+            Self::Full => Self::Hide,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            Self::Hide => Self::Full,
+            Self::Tail => Self::Hide,
+            Self::Full => Self::Tail,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Hide => "hide",
+            Self::Tail => "tail",
+            Self::Full => "full",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Hide => 0,
+            Self::Tail => 1,
+            Self::Full => 2,
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "hide" | "off" | "none" => Some(Self::Hide),
+            "tail" | "short" | "show" | "on" => Some(Self::Tail),
+            "full" | "all" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verbosity {
+    Minimal,
+    Normal,
+    Verbose,
+}
+
+impl Verbosity {
+    fn next(self) -> Self {
+        match self {
+            Self::Minimal => Self::Normal,
+            Self::Normal => Self::Verbose,
+            Self::Verbose => Self::Minimal,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            Self::Minimal => Self::Verbose,
+            Self::Normal => Self::Minimal,
+            Self::Verbose => Self::Normal,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Minimal => "off",
+            Self::Normal => "normal",
+            Self::Verbose => "on",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Minimal => 0,
+            Self::Normal => 1,
+            Self::Verbose => 2,
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "minimal" | "quiet" => Some(Self::Minimal),
+            "normal" | "default" => Some(Self::Normal),
+            "on" | "verbose" | "full" => Some(Self::Verbose),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CopyTarget {
+    Entry(usize),
+    Code {
+        entry_idx: usize,
+        block_idx: usize,
+        code: String,
+    },
+}
+
+type CopyKey = (usize, Option<usize>);
+
 enum WorkerMsg {
     Event(AgentEvent),
     Done(RunOutcome, Vec<Message>, i64, u64),
     Compacted { before: i64, after: i64, changed: bool },
     ApprovalRequest { name: String, args: String, reply: mpsc::Sender<bool> },
+    MazeCounts(u64, u64),
 }
 
 fn fmt_tok(n: u64) -> String {
@@ -181,6 +295,10 @@ enum Entry {
         name: String,
         args: String,
         result: Option<(bool, String, u64)>,
+    },
+    Memory {
+        chars: usize,
+        text: String,
     },
     Notice(String),
     Error(String),
@@ -362,7 +480,8 @@ enum SlashCmd {
     Doctor,
     Gateway(Option<String>),
     Model(Option<String>),
-    ToggleReasoning,
+    Reasoning(Option<String>),
+    Verbose(Option<String>),
     Skin(Option<String>),
     Maze(String),
     Quit,
@@ -395,7 +514,8 @@ fn parse_slash(raw: &str) -> Option<SlashCmd> {
         "/doctor" => Some(SlashCmd::Doctor),
         "/gateway" => Some(SlashCmd::Gateway(arg.map(str::to_owned))),
         "/model" => Some(SlashCmd::Model(arg.map(str::to_owned))),
-        "/reasoning" => Some(SlashCmd::ToggleReasoning),
+        "/reasoning" => Some(SlashCmd::Reasoning(arg.map(str::to_owned))),
+        "/verbose" => Some(SlashCmd::Verbose(arg.map(str::to_owned))),
         "/skin" => Some(SlashCmd::Skin(arg.map(str::to_owned))),
         "/maze" => arg.map(|q| SlashCmd::Maze(q.to_owned())),
         "/quit" | "/exit" => Some(SlashCmd::Quit),
@@ -430,13 +550,15 @@ struct TuiState {
     busy_since: Option<Instant>,
     turn_chars: usize,
     spinner_tick: usize,
-    show_reasoning: bool,
+    reason_view: ReasonView,
+    verbosity: Verbosity,
     show_help_modal: bool,
     tab: Tab,
     opt_sel: usize,
     tab_hits: Vec<(u16, u16, Tab)>,
-    copy_hits: Vec<(u16, u16, usize)>,
-    copy_flash: Option<(usize, Instant)>,
+    copy_hits: Vec<(u16, u16, CopyTarget)>,
+    copy_flash: Option<(CopyKey, Instant)>,
+    skin_path: std::path::PathBuf,
     sidebar_override: Option<bool>,
     auto_scroll: bool,
     scroll: u16,
@@ -456,6 +578,7 @@ struct TuiState {
     cwd: String,
     desktop_ready: bool,
     maze_ready: bool,
+    maze_counts: Option<(u64, u64)>,
     maze_client: Option<Arc<MazeClient>>,
     catalogue: Arc<Catalogue>,
     ledger: Option<Ledger>,
@@ -537,22 +660,29 @@ impl TuiState {
             history: load_history(&history_path),
             ..Default::default()
         };
+        let skin_path = history_path.with_file_name("skin.txt");
+        let initial_skin = std::fs::read_to_string(&skin_path)
+            .ok()
+            .and_then(|s| Skin::parse(&s))
+            .unwrap_or(Skin::Neural);
         let init_msgs = resumed.map_or(0, |s| s.messages.len());
         Self {
             entries,
             input,
-            theme: Skin::Neural.theme(),
+            theme: initial_skin.theme(),
             busy: false,
             busy_since: None,
             turn_chars: 0,
             spinner_tick: 0,
-            show_reasoning: true,
+            reason_view: ReasonView::Tail,
+            verbosity: Verbosity::Normal,
             show_help_modal: false,
             tab: Tab::Chat,
             opt_sel: 0,
             tab_hits: Vec::new(),
             copy_hits: Vec::new(),
             copy_flash: None,
+            skin_path,
             sidebar_override: None,
             auto_scroll: true,
             scroll: 0,
@@ -572,6 +702,7 @@ impl TuiState {
             cwd,
             desktop_ready: info.desktop_ready,
             maze_ready: info.maze_ready,
+            maze_counts: None,
             maze_client: info.maze_client,
             catalogue: info.catalogue,
             ledger,
@@ -623,6 +754,11 @@ impl TuiState {
         })
     }
 
+    fn set_skin(&mut self, skin: Skin) {
+        self.theme = skin.theme();
+        let _ = write_file_atomic(&self.skin_path, skin.name());
+    }
+
     fn export_markdown(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!(
@@ -635,7 +771,7 @@ impl TuiState {
                 Entry::User { text, .. } => out.push_str(&format!("## User\n\n{text}\n\n")),
                 Entry::Assistant { text, .. } => out.push_str(&format!("## Ariadne\n\n{text}\n\n")),
                 Entry::Reasoning { text, .. } => {
-                    if self.show_reasoning {
+                    if self.reason_view != ReasonView::Hide {
                         out.push_str(&format!("> *Thinking:* {text}\n\n"));
                     }
                 }
@@ -647,6 +783,9 @@ impl TuiState {
                     } else {
                         out.push('\n');
                     }
+                }
+                Entry::Memory { chars, text } => {
+                    out.push_str(&format!("> *MazeMaker ({chars} chars):* {text}\n\n"));
                 }
                 Entry::Notice(t) => out.push_str(&format!("*{t}*\n\n")),
                 Entry::Error(t) => out.push_str(&format!("**Error:** {t}\n\n")),
@@ -760,10 +899,11 @@ impl TuiState {
                 }
                 self.last_metrics = m;
             }
-            AgentEvent::MemoryRecalled { chars } => {
-                self.entries.push(Entry::Notice(format!(
-                    "recalled {chars} chars from MazeMaker"
-                )));
+            AgentEvent::MemoryRecalled { chars, summary } => {
+                self.entries.push(Entry::Memory {
+                    chars,
+                    text: summary,
+                });
             }
             AgentEvent::WindowAdjusted { window } => {
                 self.entries.push(Entry::Notice(format!(
@@ -896,10 +1036,10 @@ impl TuiState {
         lines
     }
 
-    fn copy_badge(&self, entry_idx: usize) -> (&'static str, Style) {
+    fn copy_badge(&self, key: CopyKey) -> (&'static str, Style) {
         let flashed = self
             .copy_flash
-            .is_some_and(|(idx, at)| idx == entry_idx && at.elapsed() < Duration::from_millis(1500));
+            .is_some_and(|(k, at)| k == key && at.elapsed() < Duration::from_millis(1500));
         if flashed {
             (
                 "✓",
@@ -917,14 +1057,24 @@ impl TuiState {
         }
     }
 
-    fn build_lines(&self, body_width: usize) -> (Vec<Line<'static>>, Vec<(usize, usize, usize)>) {
+    fn build_lines(&self, body_width: usize) -> (Vec<Line<'static>>, Vec<(usize, usize, CopyTarget)>) {
         let th = &self.theme;
         let box_w = body_width.max(30);
         let mut lines = Vec::new();
-        let mut raw_hits = Vec::new();
+        let mut raw_hits: Vec<(usize, usize, CopyTarget)> = Vec::new();
         let mut turn_num = 0usize;
+        let tool_max_rows = match self.verbosity {
+            Verbosity::Minimal => 2,
+            Verbosity::Normal => 6,
+            Verbosity::Verbose => 24,
+        };
+        let mem_max_rows = match self.verbosity {
+            Verbosity::Minimal => 4,
+            Verbosity::Normal => 8,
+            Verbosity::Verbose => 20,
+        };
         for (entry_idx, entry) in self.entries.iter().enumerate() {
-            let (badge_g, badge_st) = self.copy_badge(entry_idx);
+            let (badge_g, badge_st) = self.copy_badge((entry_idx, None));
             let badge_w = UnicodeWidthStr::width(badge_g);
             match entry {
                 Entry::Welcome => {}
@@ -964,7 +1114,7 @@ impl TuiState {
                     hdr.push(Span::styled(badge_g, badge_st));
                     let hdr_line = lines.len();
                     lines.push(Line::from(hdr));
-                    raw_hits.push((hdr_line, box_w.saturating_sub(badge_w), entry_idx));
+                    raw_hits.push((hdr_line, box_w.saturating_sub(badge_w), CopyTarget::Entry(entry_idx)));
                     for part in text.split('\n') {
                         lines.push(Line::from(vec![
                             Span::styled("▍ ", bar),
@@ -1008,9 +1158,49 @@ impl TuiState {
                     hdr.push(Span::styled(badge_g, badge_st));
                     let hdr_line = lines.len();
                     lines.push(Line::from(hdr));
-                    raw_hits.push((hdr_line, box_w.saturating_sub(badge_w), entry_idx));
+                    raw_hits.push((hdr_line, box_w.saturating_sub(badge_w), CopyTarget::Entry(entry_idx)));
 
-                    for ml in render_markdown(text, th) {
+                    let (md_lines, code_blocks) = render_markdown_with_blocks(text, th);
+                    for (ml_idx, ml) in md_lines.into_iter().enumerate() {
+                        if let Some((b_idx, (_, raw_code))) = code_blocks
+                            .iter()
+                            .enumerate()
+                            .find(|(_, (li, _))| *li == ml_idx)
+                        {
+                            let (cb_g, cb_st) = self.copy_badge((entry_idx, Some(b_idx)));
+                            let cb_w = UnicodeWidthStr::width(cb_g);
+                            let mut hdr_txt: String = ml
+                                .spans
+                                .iter()
+                                .map(|s| s.content.as_ref())
+                                .collect();
+                            let max_left = inner_w.saturating_sub(cb_w + 1);
+                            while UnicodeWidthStr::width(hdr_txt.as_str()) > max_left {
+                                hdr_txt.pop();
+                            }
+                            let cur_w = UnicodeWidthStr::width(hdr_txt.as_str());
+                            if cur_w < max_left {
+                                hdr_txt.push_str(&"─".repeat(max_left - cur_w));
+                            }
+                            let line_idx = lines.len();
+                            lines.push(Line::from(vec![
+                                Span::styled("│ ", b_st),
+                                Span::styled(hdr_txt, Style::default().fg(th.accent_alt)),
+                                Span::raw(" "),
+                                Span::styled(cb_g, cb_st),
+                                Span::styled(" │", b_st),
+                            ]));
+                            raw_hits.push((
+                                line_idx,
+                                2 + inner_w.saturating_sub(cb_w),
+                                CopyTarget::Code {
+                                    entry_idx,
+                                    block_idx: b_idx,
+                                    code: raw_code.clone(),
+                                },
+                            ));
+                            continue;
+                        }
                         for (mut row_spans, row_w) in wrap_spans_to_width(ml.spans, inner_w) {
                             let pad = inner_w.saturating_sub(row_w);
                             row_spans.insert(0, Span::styled("│ ", b_st));
@@ -1047,11 +1237,11 @@ impl TuiState {
                         .fg(th.accent)
                         .add_modifier(Modifier::ITALIC | Modifier::BOLD);
                     let txt_st = Style::default().fg(th.muted).add_modifier(Modifier::ITALIC);
-                    if !self.show_reasoning {
+                    if self.reason_view == ReasonView::Hide || self.verbosity == Verbosity::Minimal {
                         lines.push(Line::from(vec![
                             Span::styled(head, Style::default().fg(th.accent).add_modifier(Modifier::ITALIC)),
                             Span::styled(
-                                format!(" · {meta} · /reasoning show"),
+                                format!(" · {meta} · /reasoning tail"),
                                 Style::default().fg(th.muted),
                             ),
                         ]));
@@ -1080,20 +1270,46 @@ impl TuiState {
                     hdr.push(Span::styled(badge_g, badge_st));
                     let hdr_line = lines.len();
                     lines.push(Line::from(hdr));
-                    raw_hits.push((hdr_line, box_w.saturating_sub(badge_w), entry_idx));
+                    raw_hits.push((hdr_line, box_w.saturating_sub(badge_w), CopyTarget::Entry(entry_idx)));
                     let body = if text.is_empty() { "…" } else { text.as_str() };
+                    let mut wrapped_rows = Vec::new();
                     for part in body.split('\n') {
-                        for (mut row_spans, row_w) in
+                        for pair in
                             wrap_spans_to_width(vec![Span::styled(part.to_owned(), txt_st)], inner_w)
                         {
-                            let pad = inner_w.saturating_sub(row_w);
-                            row_spans.insert(0, Span::styled("┆ ", dim_st));
-                            if pad > 0 {
-                                row_spans.push(Span::raw(" ".repeat(pad)));
-                            }
-                            row_spans.push(Span::styled(" ┆", dim_st));
-                            lines.push(Line::from(row_spans));
+                            wrapped_rows.push(pair);
                         }
+                    }
+                    let hidden = if self.reason_view == ReasonView::Tail
+                        && self.verbosity != Verbosity::Verbose
+                        && wrapped_rows.len() > 10
+                    {
+                        wrapped_rows.len() - 10
+                    } else {
+                        0
+                    };
+                    if hidden > 0 {
+                        let note = format!("↑ {hidden} lines · /reasoning full");
+                        let nw = UnicodeWidthStr::width(note.as_str());
+                        let pad = inner_w.saturating_sub(nw);
+                        let mut spans = vec![
+                            Span::styled("┆ ", dim_st),
+                            Span::styled(note, Style::default().fg(th.muted)),
+                        ];
+                        if pad > 0 {
+                            spans.push(Span::raw(" ".repeat(pad)));
+                        }
+                        spans.push(Span::styled(" ┆", dim_st));
+                        lines.push(Line::from(spans));
+                    }
+                    for (mut row_spans, row_w) in wrapped_rows.into_iter().skip(hidden) {
+                        let pad = inner_w.saturating_sub(row_w);
+                        row_spans.insert(0, Span::styled("┆ ", dim_st));
+                        if pad > 0 {
+                            row_spans.push(Span::raw(" ".repeat(pad)));
+                        }
+                        row_spans.push(Span::styled(" ┆", dim_st));
+                        lines.push(Line::from(row_spans));
                     }
                     lines.push(Line::from(Span::styled(
                         format!("╰{}╯", "╌".repeat(box_w.saturating_sub(2))),
@@ -1146,7 +1362,7 @@ impl TuiState {
                         Span::styled(" ", b_st),
                         Span::styled(badge_g, badge_st),
                     ]));
-                    raw_hits.push((hdr_line, box_w.saturating_sub(badge_w), entry_idx));
+                    raw_hits.push((hdr_line, box_w.saturating_sub(badge_w), CopyTarget::Entry(entry_idx)));
                     let inner_w = box_w.saturating_sub(4).max(1);
                     if !args.is_empty() {
                         for part in args.split('\n') {
@@ -1171,22 +1387,107 @@ impl TuiState {
                         ),
                         None => ("◂ …".to_owned(), th.muted),
                     };
+                    let mut res_rows = Vec::new();
                     for part in res_line.split('\n') {
-                        for (mut row_spans, row_w) in wrap_spans_to_width(
+                        for pair in wrap_spans_to_width(
                             vec![Span::styled(part.to_owned(), Style::default().fg(res_col))],
                             inner_w,
                         ) {
-                            let pad = inner_w.saturating_sub(row_w);
-                            row_spans.insert(0, Span::styled("│ ", b_st));
-                            if pad > 0 {
-                                row_spans.push(Span::raw(" ".repeat(pad)));
-                            }
-                            row_spans.push(Span::styled(" │", b_st));
-                            lines.push(Line::from(row_spans));
+                            res_rows.push(pair);
                         }
+                    }
+                    let hidden_res = res_rows.len().saturating_sub(tool_max_rows);
+                    for (mut row_spans, row_w) in res_rows.into_iter().take(tool_max_rows) {
+                        let pad = inner_w.saturating_sub(row_w);
+                        row_spans.insert(0, Span::styled("│ ", b_st));
+                        if pad > 0 {
+                            row_spans.push(Span::raw(" ".repeat(pad)));
+                        }
+                        row_spans.push(Span::styled(" │", b_st));
+                        lines.push(Line::from(row_spans));
+                    }
+                    if hidden_res > 0 {
+                        let note = format!("… +{hidden_res} rows · /verbose on");
+                        let nw = UnicodeWidthStr::width(note.as_str());
+                        let pad = inner_w.saturating_sub(nw);
+                        let mut spans = vec![
+                            Span::styled("│ ", b_st),
+                            Span::styled(note, Style::default().fg(th.muted)),
+                        ];
+                        if pad > 0 {
+                            spans.push(Span::raw(" ".repeat(pad)));
+                        }
+                        spans.push(Span::styled(" │", b_st));
+                        lines.push(Line::from(spans));
                     }
                     lines.push(Line::from(Span::styled(
                         format!("└{}┘", "─".repeat(box_w.saturating_sub(2))),
+                        b_st,
+                    )));
+                    lines.push(Line::raw(""));
+                }
+                Entry::Memory { chars, text } => {
+                    let b_st = Style::default().fg(th.dim);
+                    let inner_w = box_w.saturating_sub(4).max(1);
+                    let head = "◈ mazemaker";
+                    let head_w = UnicodeWidthStr::width(head);
+                    let meta = format!("{} chars", fmt_tok(*chars as u64));
+                    let meta_w = UnicodeWidthStr::width(meta.as_str());
+                    let mut hdr = vec![
+                        Span::styled("╭─┤ ", b_st),
+                        Span::styled(
+                            head,
+                            Style::default().fg(th.gold).add_modifier(Modifier::BOLD),
+                        ),
+                    ];
+                    if box_w >= head_w + meta_w + 14 {
+                        let fill = box_w.saturating_sub(head_w + meta_w + 12);
+                        hdr.push(Span::styled(format!(" ├{}┤ ", "─".repeat(fill)), b_st));
+                        hdr.push(Span::styled(meta, Style::default().fg(th.muted)));
+                        hdr.push(Span::styled(" ├─", b_st));
+                    } else {
+                        let fill = box_w.saturating_sub(head_w + 7);
+                        hdr.push(Span::styled(format!(" ├{}", "─".repeat(fill)), b_st));
+                    }
+                    hdr.push(Span::styled(badge_g, badge_st));
+                    let hdr_line = lines.len();
+                    lines.push(Line::from(hdr));
+                    raw_hits.push((hdr_line, box_w.saturating_sub(badge_w), CopyTarget::Entry(entry_idx)));
+                    let mut mem_rows = Vec::new();
+                    for part in text.split('\n') {
+                        for pair in wrap_spans_to_width(
+                            vec![Span::styled(part.to_owned(), Style::default().fg(th.text))],
+                            inner_w,
+                        ) {
+                            mem_rows.push(pair);
+                        }
+                    }
+                    let hidden = mem_rows.len().saturating_sub(mem_max_rows);
+                    for (mut row_spans, row_w) in mem_rows.into_iter().take(mem_max_rows) {
+                        let pad = inner_w.saturating_sub(row_w);
+                        row_spans.insert(0, Span::styled("│ ", b_st));
+                        if pad > 0 {
+                            row_spans.push(Span::raw(" ".repeat(pad)));
+                        }
+                        row_spans.push(Span::styled(" │", b_st));
+                        lines.push(Line::from(row_spans));
+                    }
+                    if hidden > 0 {
+                        let note = format!("… +{hidden} more · /verbose on");
+                        let nw = UnicodeWidthStr::width(note.as_str());
+                        let pad = inner_w.saturating_sub(nw);
+                        let mut spans = vec![
+                            Span::styled("│ ", b_st),
+                            Span::styled(note, Style::default().fg(th.muted)),
+                        ];
+                        if pad > 0 {
+                            spans.push(Span::raw(" ".repeat(pad)));
+                        }
+                        spans.push(Span::styled(" │", b_st));
+                        lines.push(Line::from(spans));
+                    }
+                    lines.push(Line::from(Span::styled(
+                        format!("╰{}╯", "─".repeat(box_w.saturating_sub(2))),
                         b_st,
                     )));
                     lines.push(Line::raw(""));
@@ -1212,7 +1513,7 @@ impl TuiState {
                         Span::styled(format!(" ├{}", "─".repeat(fill)), e_st),
                         Span::styled(badge_g, badge_st),
                     ]));
-                    raw_hits.push((hdr_line, box_w.saturating_sub(badge_w), entry_idx));
+                    raw_hits.push((hdr_line, box_w.saturating_sub(badge_w), CopyTarget::Entry(entry_idx)));
                     for part in text.split('\n') {
                         for (mut row_spans, row_w) in wrap_spans_to_width(
                             vec![Span::styled(part.to_owned(), e_st)],
@@ -1285,10 +1586,10 @@ impl TuiState {
             s_row("server", server.to_owned(), val),
             s_row(
                 "effort",
-                if self.show_reasoning {
-                    "on · shown".to_owned()
-                } else {
-                    "auto".to_owned()
+                match self.reason_view {
+                    ReasonView::Hide => "auto".to_owned(),
+                    ReasonView::Tail => "on · tail".to_owned(),
+                    ReasonView::Full => "on · full".to_owned(),
                 },
                 Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
             ),
@@ -1462,10 +1763,10 @@ impl TuiState {
                 ("—".to_owned(), mut_st)
             };
             let learn_rec = self.ledger.as_ref().map(|l| l.stats().records).unwrap_or(0);
-            let maze_txt = if self.maze_ready {
-                format!("● ok · {learn_rec} rec")
-            } else {
-                format!("○ down · {learn_rec} rec")
+            let maze_txt = match self.maze_counts {
+                Some((nodes, edges)) => format!("{} nodes · {} edges", fmt_tok(nodes), fmt_tok(edges)),
+                None if self.maze_ready => format!("● ok · {learn_rec} rec"),
+                None => format!("○ down · {learn_rec} rec"),
             };
             let tape_lines = vec![
                 Line::from(vec![
@@ -1771,12 +2072,18 @@ impl TuiState {
                     )),
                     Line::raw(""),
                 ];
-                let opts: [(&str, &[&str], usize, &str); 4] = [
+                let opts: [(&str, &[&str], usize, &str); 5] = [
+                    (
+                        "verbosity",
+                        &["off", "normal", "on"],
+                        self.verbosity.index(),
+                        "cap tool & memory card rows (same as /verbose)",
+                    ),
                     (
                         "reasoning",
-                        &["hide", "show"],
-                        usize::from(self.show_reasoning),
-                        "toggle reasoning trace boxes in chat transcript",
+                        &["hide", "tail", "full"],
+                        self.reason_view.index(),
+                        "thought boxes: hidden, newest 10 lines, or full",
                     ),
                     (
                         "sidebar",
@@ -1802,7 +2109,7 @@ impl TuiState {
                             Skin::Graphite => 5,
                             Skin::Paper => 6,
                         },
-                        "live color palette (same as Ctrl+L / /skin)",
+                        "live color palette, persisted (Ctrl+L / /skin)",
                     ),
                 ];
                 for (i, (name, choices, cur, help)) in opts.iter().enumerate() {
@@ -2053,7 +2360,7 @@ impl TuiState {
                 Line::from("  F5            Toggle this help overlay"),
                 Line::from("  Ctrl+L        Cycle skin (neural/sable/slate/amber/mint/graphite/paper)"),
                 Line::from("  Ctrl+B        Toggle live Inspector sidebar"),
-                Line::from("  Ctrl+R        Toggle reasoning trace display"),
+                Line::from("  Ctrl+R        Cycle reasoning view (hide/tail/full)"),
                 Line::from("  Shift/Alt+↵   Insert newline in prompt"),
                 Line::from("  Tab           Autocomplete /slash command"),
                 Line::from("  ↑ / ↓         Prompt history (persisted)"),
@@ -2066,6 +2373,7 @@ impl TuiState {
                 )),
                 Line::from("  /doctor  /status  /tools  /model [name]  /confirm  /compact"),
                 Line::from("  /skills [q]  /cron [...]  /gateway [...]  /sessions  /resume <id>"),
+                Line::from("  /reasoning [hide|tail|full]  /verbose [off|normal|on]  /skin [name]"),
                 Line::from("  /learn  /pin <note>  /maze <q>  /copy  /save <path>  /clear  /quit"),
                 Line::raw(""),
                 Line::from(Span::styled(
@@ -2108,6 +2416,7 @@ fn entry_copy_text(entry: &Entry) -> Option<String> {
             }
             Some(s)
         }
+        Entry::Memory { text, .. } => Some(text.clone()),
         Entry::Error(text) => Some(text.clone()),
         _ => None,
     }
@@ -2305,6 +2614,16 @@ pub fn run_tui(
     let (cmd_tx, cmd_rx) = mpsc::channel::<UiCmd>();
     let (ev_tx, ev_rx) = mpsc::channel::<WorkerMsg>();
 
+    if let Some(ref client) = info.maze_client {
+        let mc = Arc::clone(client);
+        let tx = ev_tx.clone();
+        thread::spawn(move || {
+            if let Some((nodes, edges)) = mc.corpus_counts() {
+                let _ = tx.send(WorkerMsg::MazeCounts(nodes, edges));
+            }
+        });
+    }
+
     {
         let hook_confirm = Arc::clone(&confirm_flag);
         let hook_interrupt = Arc::clone(&interrupt);
@@ -2417,6 +2736,9 @@ pub fn run_tui(
                     state.pending_approval = Some(PendingApproval { name, args, reply });
                     state.status_note = "awaiting approval [y/N]".to_owned();
                 }
+                WorkerMsg::MazeCounts(nodes, edges) => {
+                    state.maze_counts = Some((nodes, edges));
+                }
             }
         }
         if state.busy {
@@ -2449,24 +2771,36 @@ pub fn run_tui(
                     }
                 }
                 MouseEventKind::Down(MouseButton::Left) if state.tab == Tab::Chat => {
-                    if let Some((_, _, entry_idx)) = state
+                    if let Some((_, _, target)) = state
                         .copy_hits
                         .iter()
-                        .copied()
                         .find(|(hx, hy, _)| {
                             m.row == *hy
                                 && m.column >= hx.saturating_sub(1)
                                 && m.column <= hx.saturating_add(1)
                         })
-                        && let Some(text) = state.entries.get(entry_idx).and_then(entry_copy_text)
+                        .map(|(x, y, t)| (*x, *y, t.clone()))
                     {
-                        match copy_to_clipboard(&text) {
-                            Ok(()) => {
-                                state.copy_flash = Some((entry_idx, Instant::now()));
-                                state.status_note = format!("copied {} bytes", text.len());
-                            }
-                            Err(_) => {
-                                state.status_note = "copy failed".to_owned();
+                        let (key, maybe_text) = match target {
+                            CopyTarget::Entry(idx) => (
+                                (idx, None),
+                                state.entries.get(idx).and_then(entry_copy_text),
+                            ),
+                            CopyTarget::Code {
+                                entry_idx,
+                                block_idx,
+                                code,
+                            } => ((entry_idx, Some(block_idx)), Some(code)),
+                        };
+                        if let Some(text) = maybe_text {
+                            match copy_to_clipboard(&text) {
+                                Ok(()) => {
+                                    state.copy_flash = Some((key, Instant::now()));
+                                    state.status_note = format!("copied {} bytes", text.len());
+                                }
+                                Err(_) => {
+                                    state.status_note = "copy failed".to_owned();
+                                }
                             }
                         }
                     }
@@ -2547,11 +2881,12 @@ fn handle_key(
             }
         }
         KeyCode::Char('r') if ctrl => {
-            state.show_reasoning = !state.show_reasoning;
+            state.reason_view = state.reason_view.next();
+            state.status_note = format!("reasoning: {}", state.reason_view.label());
         }
         KeyCode::Char('l') if ctrl => {
             let next = state.theme.skin.next();
-            state.theme = next.theme();
+            state.set_skin(next);
             state.status_note = format!("skin: {}", next.name());
         }
         KeyCode::Char('b') if ctrl => {
@@ -2584,29 +2919,43 @@ fn handle_key(
         KeyCode::Up if shift => state.scroll_up(3),
         KeyCode::Down if shift => state.scroll_down(3),
         KeyCode::Up if state.tab == Tab::Options => {
-            state.opt_sel = (state.opt_sel + 3) % 4;
+            state.opt_sel = (state.opt_sel + 4) % 5;
         }
         KeyCode::Down if state.tab == Tab::Options => {
-            state.opt_sel = (state.opt_sel + 1) % 4;
+            state.opt_sel = (state.opt_sel + 1) % 5;
         }
         KeyCode::Left | KeyCode::Right if state.tab == Tab::Options => {
+            let back = key.code == KeyCode::Left;
             match state.opt_sel {
-                0 => state.show_reasoning = !state.show_reasoning,
+                0 => {
+                    state.verbosity = if back {
+                        state.verbosity.prev()
+                    } else {
+                        state.verbosity.next()
+                    };
+                }
                 1 => {
+                    state.reason_view = if back {
+                        state.reason_view.prev()
+                    } else {
+                        state.reason_view.next()
+                    };
+                }
+                2 => {
                     let hide = state.sidebar_override != Some(false);
                     state.sidebar_override = Some(!hide);
                 }
-                2 => {
+                3 => {
                     state.confirm_mode = !state.confirm_mode;
                     confirm_flag.store(state.confirm_mode, Ordering::Relaxed);
                 }
-                3 => {
-                    let next = if key.code == KeyCode::Left {
+                4 => {
+                    let next = if back {
                         state.theme.skin.prev()
                     } else {
                         state.theme.skin.next()
                     };
-                    state.theme = next.theme();
+                    state.set_skin(next);
                 }
                 _ => {}
             }
@@ -2623,22 +2972,19 @@ fn handle_key(
         KeyCode::Enter if shift || alt => state.input.insert_char('\n'),
         KeyCode::Enter if state.tab == Tab::Options && state.input.text.is_empty() => {
             match state.opt_sel {
-                0 => state.show_reasoning = !state.show_reasoning,
-                1 => {
+                0 => state.verbosity = state.verbosity.next(),
+                1 => state.reason_view = state.reason_view.next(),
+                2 => {
                     let hide = state.sidebar_override != Some(false);
                     state.sidebar_override = Some(!hide);
                 }
-                2 => {
+                3 => {
                     state.confirm_mode = !state.confirm_mode;
                     confirm_flag.store(state.confirm_mode, Ordering::Relaxed);
                 }
-                3 => {
-                    let next = if key.code == KeyCode::Left {
-                        state.theme.skin.prev()
-                    } else {
-                        state.theme.skin.next()
-                    };
-                    state.theme = next.theme();
+                4 => {
+                    let next = state.theme.skin.next();
+                    state.set_skin(next);
                 }
                 _ => {}
             }
@@ -2994,12 +3340,41 @@ fn handle_key(
                         state.tool_list.len(),
                         state.tool_list.join(", ")
                     ))),
-                    SlashCmd::ToggleReasoning => {
-                        state.show_reasoning = !state.show_reasoning;
-                        state.entries.push(Entry::Notice(format!(
-                            "reasoning display: {}",
-                            if state.show_reasoning { "on" } else { "off" }
-                        )));
+                    SlashCmd::Reasoning(arg) => {
+                        let next = match arg.as_deref() {
+                            None => Some(state.reason_view.next()),
+                            Some(w) => ReasonView::parse(w),
+                        };
+                        match next {
+                            Some(v) => {
+                                state.reason_view = v;
+                                state.entries.push(Entry::Notice(format!(
+                                    "reasoning view: {}",
+                                    v.label()
+                                )));
+                            }
+                            None => state.entries.push(Entry::Error(
+                                "unknown reasoning view (use: hide, tail, full)".to_owned(),
+                            )),
+                        }
+                    }
+                    SlashCmd::Verbose(arg) => {
+                        let next = match arg.as_deref() {
+                            None => Some(state.verbosity.next()),
+                            Some(w) => Verbosity::parse(w),
+                        };
+                        match next {
+                            Some(v) => {
+                                state.verbosity = v;
+                                state.entries.push(Entry::Notice(format!(
+                                    "verbosity: {}",
+                                    v.label()
+                                )));
+                            }
+                            None => state.entries.push(Entry::Error(
+                                "unknown verbosity (use: off, normal, on)".to_owned(),
+                            )),
+                        }
                     }
                     SlashCmd::Skin(name) => {
                         let next = match name.as_deref() {
@@ -3008,7 +3383,7 @@ fn handle_key(
                         };
                         match next {
                             Some(skin) => {
-                                state.theme = skin.theme();
+                                state.set_skin(skin);
                                 state.entries.push(Entry::Notice(format!("skin: {}", skin.name())));
                             }
                             None => state.entries.push(Entry::Error(
@@ -3155,7 +3530,9 @@ mod tests {
         assert_eq!(parse_slash("/confirm"), Some(SlashCmd::Confirm));
         assert_eq!(parse_slash("/new"), Some(SlashCmd::Clear));
         assert_eq!(parse_slash("/tools"), Some(SlashCmd::Tools));
-        assert_eq!(parse_slash("/reasoning"), Some(SlashCmd::ToggleReasoning));
+        assert_eq!(parse_slash("/reasoning"), Some(SlashCmd::Reasoning(None)));
+        assert_eq!(parse_slash("/reasoning full"), Some(SlashCmd::Reasoning(Some("full".to_owned()))));
+        assert_eq!(parse_slash("/verbose on"), Some(SlashCmd::Verbose(Some("on".to_owned()))));
         assert_eq!(parse_slash("/skin"), Some(SlashCmd::Skin(None)));
         assert_eq!(parse_slash("/skin matrix"), Some(SlashCmd::Skin(Some("matrix".to_owned()))));
         assert_eq!(parse_slash("/maze ports"), Some(SlashCmd::Maze("ports".to_owned())));
@@ -3228,8 +3605,12 @@ mod tests {
             args: "echo hi".to_owned(),
             result: Some((true, "exit 0".to_owned(), 120)),
         });
+        st.entries.push(Entry::Memory {
+            chars: 120,
+            text: "recalled fact: ports 8080/8765/9443".to_owned(),
+        });
         st.entries.push(Entry::Assistant {
-            text: "hello!".to_owned(),
+            text: "hello!\n\n```rust\nfn main() {}\n```".to_owned(),
             ms: 2300,
         });
         st.entries.push(Entry::Error("boom".to_owned()));
@@ -3240,12 +3621,16 @@ mod tests {
         let md = st.export_markdown();
         assert!(md.contains("## User\n\nhi"));
         assert!(md.contains("## Ariadne\n\nhello!"));
-        assert_eq!(st.last_assistant_text(), Some("hello!"));
+        assert_eq!(
+            st.last_assistant_text(),
+            Some("hello!\n\n```rust\nfn main() {}\n```")
+        );
 
-        assert!(st.show_reasoning);
+        assert_eq!(st.reason_view, ReasonView::Tail);
         for w in [40usize, 80, 110] {
             let (lines, hits) = st.build_lines(w);
-            assert_eq!(hits.len(), 6, "expected copy icon on all 6 entries");
+            assert_eq!(hits.len(), 8, "expected 7 entry + 1 code-block copy hits");
+            assert!(hits.iter().any(|(_, _, t)| matches!(t, CopyTarget::Code { code, .. } if code == "fn main() {}")));
             let divider = lines.iter().find(|l| {
                 let s: String = l.spans.iter().map(|sp| sp.content.as_ref()).collect();
                 s.contains("turn 2")
@@ -3264,7 +3649,7 @@ mod tests {
                         || s.starts_with('└')
                 })
                 .collect();
-            assert!(card.len() >= 13);
+            assert!(card.len() >= 18);
             for line in card {
                 assert_eq!(line.width(), w, "width mismatch at box_w={w}");
             }
@@ -3309,9 +3694,13 @@ mod tests {
         assert_eq!(st.tab, Tab::Agents);
         handle_key(press(KeyCode::F(4)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
         assert_eq!(st.tab, Tab::Options);
-        assert!(st.show_reasoning);
+        assert_eq!(st.verbosity, Verbosity::Normal);
         handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
-        assert!(!st.show_reasoning);
+        assert_eq!(st.verbosity, Verbosity::Verbose);
+        handle_key(press(KeyCode::Down), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert_eq!(st.reason_view, ReasonView::Tail);
+        handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert_eq!(st.reason_view, ReasonView::Full);
         handle_key(press(KeyCode::F(1)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
         assert_eq!(st.tab, Tab::Chat);
     }

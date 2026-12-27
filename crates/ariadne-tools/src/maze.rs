@@ -237,6 +237,21 @@ impl MazeClient {
         let rpc = parse_mcp_response(&text)?;
         extract_mcp_text(&rpc)
     }
+
+    /// Query `mazemaker_health` and extract `(memories/nodes, connections/edges)`.
+    pub fn corpus_counts(&self) -> Option<(u64, u64)> {
+        let text = self.call_tool("mazemaker_health", json!({})).ok()?;
+        parse_health_counts(&text)
+    }
+}
+
+/// Extract `(nodes, edges)` from a `mazemaker_health` JSON payload.
+pub fn parse_health_counts(text: &str) -> Option<(u64, u64)> {
+    let v: Value = serde_json::from_str(text.trim()).ok()?;
+    let corpus = v.get("corpus").unwrap_or(&v);
+    let memories = corpus.get("memories").and_then(Value::as_u64)?;
+    let connections = corpus.get("connections").and_then(Value::as_u64)?;
+    Some((memories, connections))
 }
 
 pub fn build_recall_params(args: &Value) -> Result<Value, String> {
@@ -392,5 +407,12 @@ mod tests {
             }
         });
         assert_eq!(extract_mcp_text(&rpc).unwrap_err(), "Invalid arguments");
+    }
+
+    #[test]
+    fn parses_live_mazemaker_health_counts() {
+        let payload = r#"{"ok": true, "corpus": {"memories": 29907, "connections": 480657}}"#;
+        assert_eq!(parse_health_counts(payload), Some((29907, 480657)));
+        assert_eq!(parse_health_counts(r#"{"ok": true}"#), None);
     }
 }

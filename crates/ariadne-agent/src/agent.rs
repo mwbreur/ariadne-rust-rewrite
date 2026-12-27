@@ -27,7 +27,7 @@ pub enum AgentEvent {
     ToolResult { id: String, name: String, ok: bool, output: String },
     Retry { attempt: usize, wait_ms: u64, reason: String },
     Metrics(CallMetrics),
-    MemoryRecalled { chars: usize },
+    MemoryRecalled { chars: usize, summary: String },
     WindowAdjusted { window: i64 },
     Finished { iterations: usize },
     Interrupted,
@@ -225,7 +225,10 @@ impl Agent {
             && let Some(ctx) = hook(prompt)
             && !ctx.trim().is_empty()
         {
-            sink(AgentEvent::MemoryRecalled { chars: ctx.len() });
+            sink(AgentEvent::MemoryRecalled {
+                chars: ctx.len(),
+                summary: ctx.chars().take(2000).collect(),
+            });
             format!("<memory-context>\n{ctx}\n</memory-context>\n\n{prompt}")
         } else {
             prompt.to_owned()
@@ -537,7 +540,7 @@ mod tests {
         agent.set_recall_hook(Box::new(|_| Some("fact: port 8080".to_owned())));
         let mut recalled = None;
         let outcome = agent.run("which port?", &mut |ev| {
-            if let AgentEvent::MemoryRecalled { chars } = ev {
+            if let AgentEvent::MemoryRecalled { chars, .. } = ev {
                 recalled = Some(chars);
             }
         });

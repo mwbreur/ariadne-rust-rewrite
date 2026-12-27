@@ -522,8 +522,12 @@ pub fn highlight_code_line(lang_raw: &str, line: &str, theme: &Theme) -> Vec<Spa
     spans
 }
 
-/// Convert Markdown text into styled terminal lines suitable for `ratatui::widgets::Paragraph`.
-pub fn render_markdown(md: &str, theme: &Theme) -> Vec<Line<'static>> {
+/// Convert Markdown text into styled terminal lines plus `(header_line_idx, raw_code)` metadata
+/// for each fenced code block so callers can attach clickable copy badges.
+pub fn render_markdown_with_blocks(
+    md: &str,
+    theme: &Theme,
+) -> (Vec<Line<'static>>, Vec<(usize, String)>) {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_TABLES);
@@ -531,6 +535,8 @@ pub fn render_markdown(md: &str, theme: &Theme) -> Vec<Line<'static>> {
     let parser = Parser::new_ext(md, opts);
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut cur: Vec<Span<'static>> = Vec::new();
+    let mut code_blocks: Vec<(usize, String)> = Vec::new();
+    let mut active_block: Option<(usize, String)> = None;
 
     let mut bold = false;
     let mut italic = false;
@@ -644,6 +650,8 @@ pub fn render_markdown(md: &str, theme: &Theme) -> Vec<Line<'static>> {
                     } else {
                         format!("┌─── {lang} ────────────────────")
                     };
+                    let hdr_idx = out.len();
+                    active_block = Some((hdr_idx, String::new()));
                     code_lang = Some(lang);
                     out.push(Line::from(Span::styled(
                         header,
@@ -691,6 +699,9 @@ pub fn render_markdown(md: &str, theme: &Theme) -> Vec<Line<'static>> {
                     if !cur.is_empty() {
                         out.push(Line::from(std::mem::take(&mut cur)));
                     }
+                    if let Some((hdr_idx, raw)) = active_block.take() {
+                        code_blocks.push((hdr_idx, raw.trim_end_matches('\n').to_owned()));
+                    }
                     code_lang = None;
                     out.push(Line::from(Span::styled(
                         "└─────────────────────────────",
@@ -702,6 +713,9 @@ pub fn render_markdown(md: &str, theme: &Theme) -> Vec<Line<'static>> {
             },
             Event::Text(text) => {
                 if let Some(ref lang) = code_lang {
+                    if let Some((_, ref mut raw)) = active_block {
+                        raw.push_str(&text);
+                    }
                     let border = Span::styled("│ ", Style::default().fg(theme.accent_alt));
                     let parts: Vec<&str> = text.split('\n').collect();
                     for (idx, part) in parts.iter().enumerate() {
@@ -754,7 +768,7 @@ pub fn render_markdown(md: &str, theme: &Theme) -> Vec<Line<'static>> {
     while out.last().is_some_and(|l| l.spans.is_empty()) {
         out.pop();
     }
-    out
+    (out, code_blocks)
 }
 
 #[cfg(test)]
@@ -775,11 +789,14 @@ Hello **bold** and `code`.
 fn main() {}
 ```
 ";
-        let lines = render_markdown(md, &Skin::Neural.theme());
+        let (lines, blocks) = render_markdown_with_blocks(md, &Skin::Neural.theme());
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].1, "fn main() {}");
         let plain: Vec<String> = lines
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect();
+        assert!(plain[blocks[0].0].starts_with("┌─── rust"));
         assert!(plain.iter().any(|l| l.contains("# Title")));
         assert!(plain.iter().any(|l| l.contains("bold") && l.contains("code")));
         assert!(plain.iter().any(|l| l.contains("• one")));
