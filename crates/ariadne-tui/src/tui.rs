@@ -29,6 +29,7 @@ use ratatui::crossterm::event::{
     KeyModifiers, MouseButton, MouseEventKind,
 };
 use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::SetTitle;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -594,6 +595,126 @@ fn parse_slash(raw: &str) -> Option<SlashCmd> {
     }
 }
 
+fn theme_window_rgb(th: &Theme) -> (u8, u8, u8) {
+    if let Color::Rgb(r, g, b) = th.bg {
+        (r, g, b)
+    } else if let Color::Rgb(r, g, b) = th.bar_bg {
+        (r, g, b)
+    } else {
+        (0x10, 0x05, 0x1C)
+    }
+}
+
+fn theme_border_rgb(th: &Theme) -> (u8, u8, u8) {
+    if let Color::Rgb(r, g, b) = th.border {
+        (r, g, b)
+    } else {
+        (0xB0, 0x26, 0xFF)
+    }
+}
+
+#[cfg(windows)]
+fn rgb_to_colorref(rgb: (u8, u8, u8)) -> u32 {
+    (rgb.0 as u32) | ((rgb.1 as u32) << 8) | ((rgb.2 as u32) << 16)
+}
+
+#[cfg(windows)]
+fn apply_windows_console_chrome(bg: (u8, u8, u8), border: (u8, u8, u8), is_dark: bool) {
+    use std::ffi::c_void;
+
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const IMAGE_ICON: u32 = 1;
+    const LR_DEFAULTSIZE: u32 = 0x0040;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+
+    unsafe extern "system" {
+        fn GetConsoleWindow() -> *mut c_void;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn LoadImageW(
+            h_inst: *mut c_void,
+            name: *const u16,
+            r#type: u32,
+            cx: i32,
+            cy: i32,
+            fu_load: u32,
+        ) -> *mut c_void;
+        fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+    }
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    unsafe {
+        let hwnd = GetConsoleWindow();
+        if hwnd.is_null() {
+            return;
+        }
+        let dark_val: i32 = i32::from(is_dark);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_val as *const i32).cast::<c_void>(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        let caption = rgb_to_colorref(bg);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&caption as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let bcol = rgb_to_colorref(border);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&bcol as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        // Set window icon from embedded PE resource ID 1 (assets/ariadne.ico via winresource).
+        let hinst = GetModuleHandleW(std::ptr::null());
+        if !hinst.is_null() {
+            let icon = LoadImageW(
+                hinst,
+                std::ptr::without_provenance::<u16>(1),
+                IMAGE_ICON,
+                0,
+                0,
+                LR_DEFAULTSIZE,
+            );
+            if !icon.is_null() {
+                let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL, icon as isize);
+                let _ = SendMessageW(hwnd, WM_SETICON, ICON_BIG, icon as isize);
+            }
+        }
+    }
+}
+
+fn apply_window_chrome(th: &Theme) {
+    let bg = theme_window_rgb(th);
+    let mut out = std::io::stdout();
+    let _ = write!(out, "\x1b]11;#{:02x}{:02x}{:02x}\x07", bg.0, bg.1, bg.2);
+    let _ = out.flush();
+    #[cfg(windows)]
+    apply_windows_console_chrome(bg, theme_border_rgb(th), th.skin != Skin::Paper);
+}
+
+fn reset_window_chrome() {
+    let mut out = std::io::stdout();
+    let _ = write!(out, "\x1b]111\x07");
+    let _ = out.flush();
+}
+
 struct TerminalGuard {
     terminal: DefaultTerminal,
 }
@@ -602,15 +723,21 @@ impl TerminalGuard {
     fn enter() -> Self {
         let terminal = ratatui::init();
         #[cfg(not(windows))]
-        let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
+        let _ = execute!(
+            std::io::stdout(),
+            SetTitle("⟁ Ariadne"),
+            EnableMouseCapture,
+            EnableBracketedPaste
+        );
         #[cfg(windows)]
-        let _ = execute!(std::io::stdout(), EnableMouseCapture);
+        let _ = execute!(std::io::stdout(), SetTitle("⟁ Ariadne"), EnableMouseCapture);
         Self { terminal }
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        reset_window_chrome();
         #[cfg(not(windows))]
         let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableMouseCapture);
         #[cfg(windows)]
@@ -853,6 +980,7 @@ impl TuiState {
     fn set_skin(&mut self, skin: Skin) {
         self.theme = skin.theme();
         let _ = write_file_atomic(&self.skin_path, skin.name());
+        apply_window_chrome(&self.theme);
     }
 
     fn export_markdown(&self) -> String {
@@ -3054,6 +3182,7 @@ pub fn run_tui(
     );
     state.effort = cfg.model.reasoning_effort.clone();
     state.prompt_queue = Arc::clone(&prompt_queue);
+    apply_window_chrome(&state.theme);
     let mut should_quit = false;
 
     while !should_quit {
@@ -4658,5 +4787,14 @@ mod tests {
         assert!(st.busy);
         assert!(st.input.text.is_empty());
         assert!(matches!(rx.try_recv(), Ok(UiCmd::Send(s)) if s.contains("Unleashed Firmware") && s.contains("ruckus-unleashed-setup")));
+    }
+
+    #[test]
+    fn theme_window_rgb_and_colorref_match_skin() {
+        assert_eq!(theme_window_rgb(&Skin::Neural.theme()), (0x10, 0x05, 0x1C));
+        assert_eq!(theme_window_rgb(&Skin::Paper.theme()), (0xEF, 0xEA, 0xE0));
+        assert_eq!(theme_border_rgb(&Skin::Neural.theme()), (0xB0, 0x26, 0xFF));
+        #[cfg(windows)]
+        assert_eq!(rgb_to_colorref((0x10, 0x05, 0x1C)), 0x001C_0510);
     }
 }

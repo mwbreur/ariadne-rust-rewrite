@@ -5,6 +5,11 @@ All notable changes to `ariadne-rust-rewrite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.3] - 2026-12-27
+
+### Added
+- **Window title, `OSC 11` background sync & Windows 11 console chrome**: sets `⟁ Ariadne` window/tab title on launch, syncs terminal outer background (`OSC 11`) live to the active skin (resetting via `OSC 111` on exit — works across Windows, Linux, and macOS), and applies `DwmSetWindowAttribute` dark/tinted titlebar/border plus embedded `ariadne.ico` (`WM_SETICON`) on classic Windows Console Host.
+
 ## [1.3.2] - 2026-12-27
 
 ### Fixed
