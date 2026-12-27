@@ -746,6 +746,9 @@ fn print_tools() {
     println!("{:<22} [cron] Delete a cron job by id", "cron_remove");
     println!("{:<22} [delegation] Run a bounded subagent on a focused subtask", "delegate_task");
     println!("{:<22} [maze] Recall relevant facts from MazeMaker (when maze:ok)", "mazemaker_recall");
+    println!("{:<22} [maze] Fetch full memory bodies by id(s) (when maze:ok)", "mazemaker_get");
+    println!("{:<22} [maze] Traverse related graph edges from a memory_id (when maze:ok)", "mazemaker_think");
+    println!("{:<22} [maze] Browse recent memories by label prefix (when maze:ok)", "mazemaker_browse");
     println!("{:<22} [maze] Store a discrete fact in MazeMaker (when maze:ok)", "mazemaker_remember");
 }
 

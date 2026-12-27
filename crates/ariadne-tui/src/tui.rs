@@ -2524,6 +2524,37 @@ fn summarize_tool_args(name: &str, raw: &str) -> String {
             let q = v.get("query").and_then(Value::as_str).unwrap_or("");
             format!("\"{}\"", clip_chars(q, 100))
         }
+        "mazemaker_get" => {
+            if let Some(arr) = v.get("memory_ids").and_then(Value::as_array) {
+                let ids: Vec<String> = arr
+                    .iter()
+                    .filter_map(Value::as_i64)
+                    .map(|id| id.to_string())
+                    .collect();
+                format!("ids=[{}]", clip_chars(&ids.join(", "), 100))
+            } else if let Some(id) = v.get("memory_id").and_then(Value::as_i64) {
+                format!("id={id}")
+            } else {
+                String::new()
+            }
+        }
+        "mazemaker_think" => {
+            let id = v.get("memory_id").and_then(Value::as_i64).unwrap_or(0);
+            if let Some(d) = v.get("depth").and_then(Value::as_i64) {
+                format!("id={id} depth={d}")
+            } else {
+                format!("id={id}")
+            }
+        }
+        "mazemaker_browse" => {
+            if let Some(p) = v.get("label_prefix").and_then(Value::as_str) {
+                p.to_owned()
+            } else if let Some(lim) = v.get("limit").and_then(Value::as_i64) {
+                format!("limit={lim}")
+            } else {
+                "recent".to_owned()
+            }
+        }
         "mazemaker_remember" => {
             let t = v
                 .get("label")

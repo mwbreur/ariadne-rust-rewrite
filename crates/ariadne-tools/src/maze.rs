@@ -295,9 +295,71 @@ pub fn build_remember_params(args: &Value) -> Result<Value, String> {
     Ok(params)
 }
 
+pub fn build_get_params(args: &Value) -> Result<Value, String> {
+    let mut params = serde_json::Map::new();
+    if let Some(id) = args.get("memory_id").and_then(Value::as_i64)
+        && id >= 1
+    {
+        params.insert("memory_id".to_owned(), json!(id));
+    }
+    if let Some(arr) = args.get("memory_ids").and_then(Value::as_array) {
+        let ids: Vec<i64> = arr
+            .iter()
+            .filter_map(Value::as_i64)
+            .filter(|&id| id >= 1)
+            .take(25)
+            .collect();
+        if !ids.is_empty() {
+            params.insert("memory_ids".to_owned(), json!(ids));
+        }
+    }
+    if !params.contains_key("memory_id") && !params.contains_key("memory_ids") {
+        return Err("provide 'memory_id' or non-empty 'memory_ids'".to_owned());
+    }
+    if let Some(n) = args.get("neighbours").and_then(Value::as_i64) {
+        params.insert("neighbours".to_owned(), json!(n.clamp(0, 5)));
+    }
+    Ok(Value::Object(params))
+}
+
+pub fn build_think_params(args: &Value) -> Result<Value, String> {
+    let memory_id = args
+        .get("memory_id")
+        .and_then(Value::as_i64)
+        .filter(|&id| id >= 1)
+        .ok_or_else(|| "missing positive integer 'memory_id'".to_owned())?;
+    let mut params = json!({ "memory_id": memory_id });
+    if let Some(depth) = args.get("depth").and_then(Value::as_i64) {
+        params["depth"] = json!(depth.clamp(1, 5));
+    }
+    Ok(params)
+}
+
+pub fn build_browse_params(args: &Value) -> Value {
+    let mut params = serde_json::Map::new();
+    if let Some(lim) = args.get("limit").and_then(Value::as_i64) {
+        params.insert("limit".to_owned(), json!(lim.clamp(1, 200)));
+    }
+    if let Some(prefix) = args
+        .get("label_prefix")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        params.insert("label_prefix".to_owned(), json!(prefix));
+    }
+    if let Some(inc) = args.get("include_synthesis").and_then(Value::as_bool) {
+        params.insert("include_synthesis".to_owned(), json!(inc));
+    }
+    Value::Object(params)
+}
+
 pub fn maze_tool_entries(client: Arc<MazeClient>) -> Vec<ToolEntry> {
     let recall_client = Arc::clone(&client);
-    let remember_client = client;
+    let remember_client = Arc::clone(&client);
+    let get_client = Arc::clone(&client);
+    let think_client = Arc::clone(&client);
+    let browse_client = client;
     vec![
         ToolEntry {
             name: "mazemaker_recall".to_owned(),
@@ -318,6 +380,60 @@ pub fn maze_tool_entries(client: Arc<MazeClient>) -> Vec<ToolEntry> {
             handler: Some(Arc::new(move |args: &Value| {
                 let params = build_recall_params(args)?;
                 recall_client.call_tool("mazemaker_recall", params)
+            })),
+        },
+        ToolEntry {
+            name: "mazemaker_get".to_owned(),
+            toolset: "maze".to_owned(),
+            description: "Fetch full memory bodies by memory_id or batch memory_ids (second stage after mazemaker_recall)".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "memory_id": {"type": "integer", "minimum": 1, "description": "Single memory id"},
+                    "memory_ids": {"type": "array", "items": {"type": "integer", "minimum": 1}, "maxItems": 25, "description": "Batch of memory ids (up to 25)"},
+                    "neighbours": {"type": "integer", "minimum": 0, "maximum": 5, "description": "Nearest existing ids on each side if not found"}
+                },
+                "additionalProperties": false
+            }),
+            handler: Some(Arc::new(move |args: &Value| {
+                let params = build_get_params(args)?;
+                get_client.call_tool("mazemaker_get", params)
+            })),
+        },
+        ToolEntry {
+            name: "mazemaker_think".to_owned(),
+            toolset: "maze".to_owned(),
+            description: "Spreading-activation graph traversal from a memory_id to find related concepts".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "memory_id": {"type": "integer", "minimum": 1, "description": "Starting memory ID"},
+                    "depth": {"type": "integer", "minimum": 1, "maximum": 5, "description": "Traversal depth 1-5"}
+                },
+                "required": ["memory_id"],
+                "additionalProperties": false
+            }),
+            handler: Some(Arc::new(move |args: &Value| {
+                let params = build_think_params(args)?;
+                think_client.call_tool("mazemaker_think", params)
+            })),
+        },
+        ToolEntry {
+            name: "mazemaker_browse".to_owned(),
+            toolset: "maze".to_owned(),
+            description: "Browse recent MazeMaker memories, optionally filtered by label_prefix".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Max memories to return"},
+                    "label_prefix": {"type": "string", "description": "Optional label prefix (e.g. 'fact:', 'status:')"},
+                    "include_synthesis": {"type": "boolean", "description": "Include derived:cluster synthesis rows"}
+                },
+                "additionalProperties": false
+            }),
+            handler: Some(Arc::new(move |args: &Value| {
+                let params = build_browse_params(args);
+                browse_client.call_tool("mazemaker_browse", params)
             })),
         },
         ToolEntry {
@@ -414,5 +530,27 @@ mod tests {
         let payload = r#"{"ok": true, "corpus": {"memories": 29907, "connections": 480657}}"#;
         assert_eq!(parse_health_counts(payload), Some((29907, 480657)));
         assert_eq!(parse_health_counts(r#"{"ok": true}"#), None);
+    }
+
+    #[test]
+    fn builds_get_think_and_browse_params_matching_live_mcp_schema() {
+        assert!(build_get_params(&json!({})).is_err());
+        assert_eq!(
+            build_get_params(&json!({ "memory_ids": [69900, 69446, 0], "neighbours": 9 })).unwrap(),
+            json!({ "memory_ids": [69900, 69446], "neighbours": 5 })
+        );
+        assert_eq!(
+            build_get_params(&json!({ "memory_id": 42 })).unwrap(),
+            json!({ "memory_id": 42 })
+        );
+        assert!(build_think_params(&json!({})).is_err());
+        assert_eq!(
+            build_think_params(&json!({ "memory_id": 42, "depth": 9 })).unwrap(),
+            json!({ "memory_id": 42, "depth": 5 })
+        );
+        assert_eq!(
+            build_browse_params(&json!({ "limit": 500, "label_prefix": "status:", "include_synthesis": false })),
+            json!({ "limit": 200, "label_prefix": "status:", "include_synthesis": false })
+        );
     }
 }
