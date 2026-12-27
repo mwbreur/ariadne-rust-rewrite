@@ -87,13 +87,48 @@ flowchart TB
 
 ## Quick Start
 
-Requires Rust `1.85+` (edition 2024).
+### Prebuilt Releases
+
+Download the latest binary from [GitHub Releases](https://github.com/mwbreur/ariadne-rust-rewrite/releases):
+
+- **Windows:** `ariadne-windows-x86_64.exe` (with embedded Ariadne icon)
+- **Linux:** `ariadne-linux-x86_64` (`chmod +x ariadne-linux-x86_64`)
+- **macOS (best-effort):** `ariadne-macos-aarch64`
+
+### Build from Source
+
+Requires Rust `1.85+` (edition 2024). Run all commands from inside the repository root:
 
 ```bash
-# Build & test
+git clone https://github.com/mwbreur/ariadne-rust-rewrite.git
+cd ariadne-rust-rewrite
 cargo test --workspace
 cargo build --release --bin ariadne
+```
 
+**Windows (PowerShell):**
+
+```powershell
+# Interactive TUI (default when stdin is a TTY)
+.\target\release\ariadne.exe
+
+# Launch Web Mission Control and open your browser (auto-falls back if 8090 is busy)
+.\target\release\ariadne.exe web
+.\target\release\ariadne.exe web 8095
+.\target\release\ariadne.exe --serve 127.0.0.1:8090 --open --desktop
+
+# Headless & diagnostics
+.\target\release\ariadne.exe ask "Summarize this repository"
+.\target\release\ariadne.exe init
+.\target\release\ariadne.exe status
+.\target\release\ariadne.exe doctor
+.\target\release\ariadne.exe tools
+.\target\release\ariadne.exe desktop-health
+```
+
+**Linux / macOS:**
+
+```bash
 # Interactive TUI (default when stdin is a TTY)
 ./target/release/ariadne
 
@@ -110,11 +145,6 @@ cargo build --release --bin ariadne
 ./target/release/ariadne tools
 ./target/release/ariadne desktop-health
 ```
-
-Release binaries:
-
-- **Windows:** `target/release/ariadne.exe` (with embedded Ariadne icon)
-- **Linux:** `target/release/ariadne`
 
 ## Workspace Layout
 
