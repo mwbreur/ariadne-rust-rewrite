@@ -22,8 +22,8 @@ use ariadne_learn::{Ledger, RecordKind};
 use ariadne_tools::{MazeClient, ToolGate, write_file_atomic};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseButton, MouseEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -278,6 +278,30 @@ fn fmt_ms(ms: u64) -> String {
     }
 }
 
+#[cfg(windows)]
+fn clock_hhmmss() -> String {
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemTimeWin {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    unsafe extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+    }
+    let mut st = SystemTimeWin::default();
+    // SAFETY: `st` is a valid, properly aligned writable `SYSTEMTIME` struct.
+    unsafe { GetLocalTime(&mut st) };
+    format!("{:02}:{:02}:{:02}", st.hour, st.minute, st.second)
+}
+
+#[cfg(not(windows))]
 fn clock_hhmmss() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -318,6 +342,16 @@ impl InputState {
     fn insert_char(&mut self, c: char) {
         self.text.insert(self.cursor, c);
         self.cursor += c.len_utf8();
+        self.history_idx = None;
+    }
+
+    fn insert_str(&mut self, s: &str) {
+        let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+        if normalized.is_empty() {
+            return;
+        }
+        self.text.insert_str(self.cursor, &normalized);
+        self.cursor += normalized.len();
         self.history_idx = None;
     }
 
@@ -530,14 +564,14 @@ struct TerminalGuard {
 impl TerminalGuard {
     fn enter() -> Self {
         let terminal = ratatui::init();
-        let _ = execute!(std::io::stdout(), EnableMouseCapture);
+        let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
         Self { terminal }
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+        let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableMouseCapture);
         ratatui::restore();
     }
 }
@@ -2820,9 +2854,12 @@ pub fn run_tui(
                 }
                 _ => {}
             },
+            Event::Paste(text) => {
+                state.input.insert_str(&text);
+            }
             Event::Key(key) => {
-                // On Windows, crossterm emits both Press and Release; handle Press only.
-                if key.kind != KeyEventKind::Press {
+                // On Windows, crossterm emits Press, Repeat, and Release; ignore Release only.
+                if key.kind == KeyEventKind::Release {
                     continue;
                 }
                 let term_w = term.terminal.size().map(|s| s.width).unwrap_or(120);
@@ -3752,5 +3789,13 @@ mod tests {
             .map(|c| u16::from_le_bytes(*c))
             .collect();
         assert_eq!(String::from_utf16(&units).unwrap(), sample);
+    }
+
+    #[test]
+    fn bracketed_paste_normalizes_crlf_and_cr() {
+        let mut input = InputState::default();
+        input.insert_str("a\r\nb\rc");
+        assert_eq!(input.text, "a\nb\nc");
+        assert_eq!(input.line_count(), 3);
     }
 }

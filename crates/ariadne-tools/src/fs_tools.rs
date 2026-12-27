@@ -105,7 +105,26 @@ pub fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
         return Err(format!("failed writing '{}': {e}", path.display()));
     }
 
-    if let Err(e) = fs::rename(&tmp, path) {
+    let mut rename_err = None;
+    for attempt in 0..4 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => {
+                rename_err = None;
+                break;
+            }
+            Err(e) => {
+                let transient = e.kind() == std::io::ErrorKind::PermissionDenied
+                    || e.raw_os_error() == Some(32);
+                rename_err = Some(e);
+                if transient && attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    if let Some(e) = rename_err {
         let _ = fs::remove_file(&tmp);
         return Err(format!("failed placing '{}': {e}", path.display()));
     }
@@ -124,7 +143,18 @@ pub fn edit_file_exact(
         return Err("old_text must not be empty".to_owned());
     }
     let src = read_file_bounded(path, DEFAULT_READ_CAP_BYTES)?;
-    let count = src.matches(old_text).count();
+    let (eff_old, eff_new) = if src.matches(old_text).count() == 0
+        && src.contains("\r\n")
+        && !old_text.contains("\r\n")
+    {
+        (
+            old_text.replace('\n', "\r\n"),
+            new_text.replace('\n', "\r\n"),
+        )
+    } else {
+        (old_text.to_owned(), new_text.to_owned())
+    };
+    let count = src.matches(&eff_old).count();
     if count == 0 {
         return Err(format!("old_text not found in '{}'", path.display()));
     }
@@ -135,9 +165,9 @@ pub fn edit_file_exact(
         ));
     }
     let updated = if replace_all {
-        src.replace(old_text, new_text)
+        src.replace(&eff_old, &eff_new)
     } else {
-        src.replacen(old_text, new_text, 1)
+        src.replacen(&eff_old, &eff_new, 1)
     };
     write_file_atomic(path, &updated)?;
     Ok(if replace_all { count } else { 1 })
@@ -451,6 +481,24 @@ mod tests {
         let hits = grep_files_bounded(&dir, "needle", 10, true).unwrap();
         assert_eq!(hits.len(), 2);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_file_matches_lf_against_crlf_and_preserves_crlf() {
+        let dir = std::env::temp_dir().join(format!("ariadne-crlf-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("win.txt");
+        write_file_atomic(&target, "alpha\r\nbeta\r\ngamma\r\n").unwrap();
+        assert_eq!(
+            edit_file_exact(&target, "alpha\nbeta", "alpha\nBETA", false).unwrap(),
+            1
+        );
+        assert_eq!(
+            read_file_bounded(&target, 1024).unwrap(),
+            "alpha\r\nBETA\r\ngamma\r\n"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

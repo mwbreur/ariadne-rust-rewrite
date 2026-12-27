@@ -127,6 +127,7 @@ fn parse_patch(text: &str) -> Result<Vec<PatchOp>, String> {
 }
 
 fn apply_hunks(path: &str, original: &str, hunks: &[Hunk]) -> Result<String, String> {
+    let nl = if original.contains("\r\n") { "\r\n" } else { "\n" };
     let had_trailing_nl = original.ends_with('\n');
     let mut file_lines: Vec<String> = original
         .lines()
@@ -168,9 +169,9 @@ fn apply_hunks(path: &str, original: &str, hunks: &[Hunk]) -> Result<String, Str
         search_from = pos + new_len;
     }
 
-    let mut out = file_lines.join("\n");
+    let mut out = file_lines.join(nl);
     if had_trailing_nl || !out.is_empty() {
-        out.push('\n');
+        out.push_str(nl);
     }
     Ok(out)
 }
@@ -340,6 +341,28 @@ mod tests {
         assert!(apply_patch_text(&patch).is_err());
         assert!(!fresh.exists());
         assert_eq!(fs::read_to_string(&existing).unwrap(), "alpha\nbeta\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserves_crlf_line_endings_on_update() {
+        let dir = temp_dir("crlf");
+        let existing = dir.join("win.txt");
+        fs::write(&existing, "line1\r\nline2\r\nline3\r\n").unwrap();
+
+        let patch = format!(
+            "*** Begin Patch\n\
+             *** Update File: {}\n\
+             @@\n line1\n-line2\n+LINE_TWO\n line3\n\
+             *** End Patch\n",
+            existing.display()
+        );
+        apply_patch_text(&patch).unwrap();
+        assert_eq!(
+            fs::read_to_string(&existing).unwrap(),
+            "line1\r\nLINE_TWO\r\nline3\r\n"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

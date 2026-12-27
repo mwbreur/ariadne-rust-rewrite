@@ -106,8 +106,13 @@ pub fn shell_danger(cmd: &str) -> Option<&'static str> {
 fn build_command(cmd: &str) -> Command {
     use std::os::windows::process::CommandExt;
     let mut c = Command::new("cmd");
+    // Ensure Python & child tools emit UTF-8 and cmd.exe uses code page 65001.
+    c.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
     // `/S /C "..."` strips exactly the outer quotes, so the command line is passed verbatim.
-    c.arg("/D").arg("/S").arg("/C").raw_arg(format!("\"{cmd}\""));
+    c.arg("/D")
+        .arg("/S")
+        .arg("/C")
+        .raw_arg(format!("\"chcp 65001>nul & {cmd}\""));
     c
 }
 
@@ -332,5 +337,14 @@ mod tests {
     fn refuses_dangerous_command() {
         let err = run_shell("rm -rf /", Duration::from_secs(1)).unwrap_err();
         assert!(err.starts_with("refused"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_outputs_utf8_without_mojibake() {
+        let res = run_shell("echo ✅ → —", Duration::from_secs(10)).unwrap();
+        assert_eq!(res["exit_code"], 0);
+        let out = res["stdout"].as_str().unwrap();
+        assert!(out.contains('✅') && out.contains('→') && out.contains('—'), "got: {out:?}");
     }
 }

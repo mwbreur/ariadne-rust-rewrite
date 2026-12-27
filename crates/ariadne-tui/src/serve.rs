@@ -700,7 +700,7 @@ fn handle_conn(
             }
             let branch = String::from_utf8_lossy(&b_out.stdout).trim().to_owned();
             let status_lines: Vec<String> = Command::new("git")
-                .args(["status", "--short"])
+                .args(["-c", "core.quotepath=false", "status", "--short"])
                 .output()
                 .map(|o| {
                     String::from_utf8_lossy(&o.stdout)
@@ -710,7 +710,7 @@ fn handle_conn(
                 })
                 .unwrap_or_default();
             let mut diff = Command::new("git")
-                .args(["diff", "--no-color"])
+                .args(["-c", "core.quotepath=false", "diff", "--no-color"])
                 .output()
                 .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                 .unwrap_or_default();
