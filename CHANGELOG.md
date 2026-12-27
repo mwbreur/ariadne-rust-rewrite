@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.6] - 2026-12-27
+
+### Fixed
+- **TUI scroll drift on long prompts & notices**: pre-wrapped `Entry::User` and `Entry::Notice` rows in `build_lines` so `max_scroll` matches rendered rows instead of leaving new output below the viewport until more boxes arrive.
+- **Inline busy indicator**: added an animated status row (`WINGS` + current activity/verb + elapsed seconds) below `▍ you` during MazeMaker recall, LLM prefill, and tool waits before streaming starts.
+- **Windows `Enter` burst-paste detection**: tightened `enter_is_burst_paste` so trailing `KeyEventKind::Release` or mouse events no longer turn a plain `Enter` submit into a newline (155 workspace tests).
+
 ## [1.3.5] - 2026-12-27
 
 ### Changed

@@ -1352,11 +1352,15 @@ impl TuiState {
                     let hdr_line = lines.len();
                     lines.push(Line::from(hdr));
                     raw_hits.push((hdr_line, box_w.saturating_sub(badge_w), CopyTarget::Entry(entry_idx)));
+                    let user_inner_w = box_w.saturating_sub(2).max(1);
                     for part in text.split('\n') {
-                        lines.push(Line::from(vec![
-                            Span::styled("▍ ", bar),
-                            Span::styled(part.to_owned(), Style::default().fg(th.text)),
-                        ]));
+                        for (mut row_spans, _) in wrap_spans_to_width(
+                            vec![Span::styled(part.to_owned(), Style::default().fg(th.text))],
+                            user_inner_w,
+                        ) {
+                            row_spans.insert(0, Span::styled("▍ ", bar));
+                            lines.push(Line::from(row_spans));
+                        }
                     }
                     lines.push(Line::raw(""));
                 }
@@ -1731,11 +1735,19 @@ impl TuiState {
                     lines.push(Line::raw(""));
                 }
                 Entry::Notice(text) => {
+                    let notice_inner_w = box_w.saturating_sub(4).max(1);
                     for part in text.split('\n') {
-                        lines.push(Line::from(Span::styled(
-                            format!("  ◈ {part}"),
-                            Style::default().fg(th.accent),
-                        )));
+                        for (row_idx, (mut row_spans, _)) in wrap_spans_to_width(
+                            vec![Span::styled(part.to_owned(), Style::default().fg(th.accent))],
+                            notice_inner_w,
+                        )
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let pfx = if row_idx == 0 { "  ◈ " } else { "    " };
+                            row_spans.insert(0, Span::styled(pfx, Style::default().fg(th.accent)));
+                            lines.push(Line::from(row_spans));
+                        }
                     }
                 }
                 Entry::Error(text) => {
@@ -1772,6 +1784,35 @@ impl TuiState {
                     )));
                     lines.push(Line::raw(""));
                 }
+            }
+        }
+        if self.busy {
+            let streaming = matches!(
+                self.entries.last(),
+                Some(Entry::Assistant { .. }) | Some(Entry::Reasoning { resolved: false, .. })
+            );
+            if !streaming {
+                let (wl, wr) = WINGS[(self.spinner_tick / 4) % WINGS.len()];
+                let label = if self.status_note.is_empty() {
+                    VERBS[(self.turns_completed * 7 + self.spinner_tick / 20) % VERBS.len()]
+                } else {
+                    self.status_note.as_str()
+                };
+                let elapsed = self
+                    .busy_since
+                    .map(|t| t.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  {wl} {label} "),
+                        Style::default().fg(th.title).add_modifier(Modifier::ITALIC),
+                    ),
+                    Span::styled(
+                        format!("· {elapsed:.1}s {wr}"),
+                        Style::default().fg(th.muted),
+                    ),
+                ]));
+                lines.push(Line::raw(""));
             }
         }
         (lines, raw_hits)
@@ -2184,6 +2225,7 @@ impl TuiState {
                         let w = l.width();
                         visual_lines += if w == 0 { 1 } else { w.div_ceil(inner_width) };
                     }
+                    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
                     self.max_scroll = visual_lines.saturating_sub(inner_height as usize) as u16;
                     if self.auto_scroll || self.scroll > self.max_scroll {
                         self.scroll = self.max_scroll;
@@ -2201,10 +2243,7 @@ impl TuiState {
                             ));
                         }
                     }
-                    let transcript = Paragraph::new(lines)
-                        .wrap(Wrap { trim: false })
-                        .scroll((self.scroll, 0));
-                    frame.render_widget(transcript, main_inner);
+                    frame.render_widget(paragraph.scroll((self.scroll, 0)), main_inner);
                 }
             }
             Tab::Cpp => {
@@ -3028,6 +3067,12 @@ fn clip_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
+fn enter_is_burst_paste(batch: &[Event], idx: usize) -> bool {
+    batch[idx + 1..]
+        .iter()
+        .any(|e| matches!(e, Event::Key(k) if k.kind != KeyEventKind::Release))
+}
+
 pub fn run_tui(
     home: &AriadneHome,
     cfg: &Config,
@@ -3275,14 +3320,19 @@ pub fn run_tui(
             continue;
         }
         let term_w = term.terminal.size().map(|s| s.width).unwrap_or(120);
-        let mut drained = 0usize;
+        let mut batch = Vec::new();
         let mut broke = false;
         loop {
             let Ok(ev) = event::read() else {
                 broke = true;
                 break;
             };
-            drained += 1;
+            batch.push(ev);
+            if batch.len() >= 2048 || !event::poll(Duration::ZERO).unwrap_or(false) {
+                break;
+            }
+        }
+        for (idx, ev) in batch.iter().enumerate() {
             match ev {
                 Event::Mouse(m) => match m.kind {
                     MouseEventKind::ScrollUp => state.scroll_up(3),
@@ -3335,25 +3385,24 @@ pub fn run_tui(
                     _ => {}
                 },
                 Event::Paste(text) => {
-                    state.input.insert_str(&text);
+                    state.input.insert_str(text);
                 }
                 Event::Key(key) => {
                     // On Windows, crossterm emits Press, Repeat, and Release; ignore Release only.
                     if key.kind == KeyEventKind::Release {
                         continue;
                     }
-                    let has_more = event::poll(Duration::ZERO).unwrap_or(false);
                     if key.code == KeyCode::Enter
                         && !key.modifiers.contains(KeyModifiers::SHIFT)
                         && !key.modifiers.contains(KeyModifiers::ALT)
                         && !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && has_more
+                        && enter_is_burst_paste(&batch, idx)
                     {
                         // Burst-pasted newline on Windows: insert '\n' instead of submitting partial lines.
                         state.input.insert_char('\n');
                     } else {
                         handle_key(
-                            key,
+                            *key,
                             &mut state,
                             term_w,
                             &cmd_tx,
@@ -3365,7 +3414,7 @@ pub fn run_tui(
                 }
                 _ => {}
             }
-            if should_quit || drained >= 2048 || !event::poll(Duration::ZERO).unwrap_or(false) {
+            if should_quit {
                 break;
             }
         }
@@ -4797,5 +4846,130 @@ mod tests {
         assert_eq!(theme_border_rgb(&Skin::Neural.theme()), (0xB0, 0x26, 0xFF));
         #[cfg(windows)]
         assert_eq!(rgb_to_colorref((0x10, 0x05, 0x1C)), 0x001C_0510);
+    }
+
+    #[test]
+    fn user_and_notice_lines_wrap_without_scroll_drift() {
+        let info = RuntimeInfo {
+            desktop_ready: false,
+            maze_ready: false,
+            maze_client: None,
+            catalogue: Arc::new(Catalogue::empty()),
+            mcp_tools: 0,
+            cron_jobs: 0,
+            read_only: false,
+        };
+        let mut st = TuiState::new(
+            "m".to_owned(),
+            "http://x/v1".to_owned(),
+            String::new(),
+            info,
+            vec![],
+            None,
+            std::env::temp_dir().join("ariadne-tui-wrap-sessions"),
+            std::env::temp_dir().join("ariadne-tui-wrap-cron"),
+            std::env::temp_dir().join("ariadne-tui-wrap-gateway"),
+            std::env::temp_dir().join("ariadne-tui-wrap-history.txt"),
+            AriadneHome::new(std::env::temp_dir().join("ariadne-tui-wrap-home")),
+            Config::default(),
+            None,
+            false,
+            102_400,
+        );
+        st.entries.push(Entry::User {
+            text: "This is a deliberately long multi-sentence user prompt designed to wrap cleanly across several rows inside a narrow chat viewport without causing ratatui scroll drift.".to_owned(),
+            clock: "12:34:56".to_owned(),
+        });
+        st.entries.push(Entry::Notice(
+            "This is a deliberately long status notice message that should also wrap cleanly with an indented continuation prefix inside the viewport.".to_owned(),
+        ));
+        let (lines, _) = st.build_lines(50);
+        assert!(
+            lines.len() > 4,
+            "expected multi-line wrapping for user and notice entries, got {} lines",
+            lines.len()
+        );
+        for line in &lines {
+            assert!(
+                line.width() <= 50,
+                "line exceeded box width 50: width={} content={:?}",
+                line.width(),
+                line.to_string()
+            );
+        }
+        let visual_lines: usize = lines
+            .iter()
+            .map(|l| {
+                let w = l.width();
+                if w == 0 { 1 } else { w.div_ceil(51) }
+            })
+            .sum();
+        assert_eq!(visual_lines, lines.len());
+    }
+
+    #[test]
+    fn busy_state_shows_inline_activity_indicator_until_streaming() {
+        let info = RuntimeInfo {
+            desktop_ready: false,
+            maze_ready: false,
+            maze_client: None,
+            catalogue: Arc::new(Catalogue::empty()),
+            mcp_tools: 0,
+            cron_jobs: 0,
+            read_only: false,
+        };
+        let mut st = TuiState::new(
+            "m".to_owned(),
+            "http://x/v1".to_owned(),
+            String::new(),
+            info,
+            vec![],
+            None,
+            std::env::temp_dir().join("ariadne-tui-busy-sessions"),
+            std::env::temp_dir().join("ariadne-tui-busy-cron"),
+            std::env::temp_dir().join("ariadne-tui-busy-gateway"),
+            std::env::temp_dir().join("ariadne-tui-busy-history.txt"),
+            AriadneHome::new(std::env::temp_dir().join("ariadne-tui-busy-home")),
+            Config::default(),
+            None,
+            false,
+            102_400,
+        );
+        let (tx, _rx) = mpsc::channel();
+        start_user_turn(&mut st, "hello".to_owned(), &tx);
+        let (lines, _) = st.build_lines(80);
+        assert!(lines.iter().any(|l| l.to_string().contains("sending...")));
+
+        st.entries.push(Entry::Assistant {
+            text: "hi".to_owned(),
+            ms: 0,
+        });
+        let (lines, _) = st.build_lines(80);
+        assert!(!lines.iter().any(|l| l.to_string().contains("sending...")));
+
+        st.busy = false;
+        let (lines, _) = st.build_lines(80);
+        assert!(!lines.iter().any(|l| l.to_string().contains("sending...")));
+    }
+
+    #[test]
+    fn enter_burst_paste_ignores_release_and_mouse_events() {
+        let enter_press = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let enter_release = Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ));
+        let mouse = Event::Mouse(ratatui::crossterm::event::MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        let next_char = Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+
+        assert!(!enter_is_burst_paste(&[enter_press.clone(), enter_release], 0));
+        assert!(!enter_is_burst_paste(&[enter_press.clone(), mouse], 0));
+        assert!(enter_is_burst_paste(&[enter_press, next_char], 0));
     }
 }
