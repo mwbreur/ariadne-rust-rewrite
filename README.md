@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/ariadne.png" alt="Ariadne logo" width="128" />
+</p>
+
 # ariadne-rust-rewrite
 
 Host-side Rust rewrite of [ITERFORM/Ariadne](https://github.com/ITERFORM/Ariadne) targeting **Windows** and **Linux** (TUI, headless agent, and server). **macOS is out of scope for now.**

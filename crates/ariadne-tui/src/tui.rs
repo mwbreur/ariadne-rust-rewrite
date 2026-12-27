@@ -2597,6 +2597,31 @@ fn summarize_tool_args(name: &str, raw: &str) -> String {
     }
 }
 
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Extract `(mm_dd_hh_mm, rest)` when a memory begins with `session:... @ YYYY-MM-DDTHH:MM:...`.
+fn split_session_header(content: &str) -> (Option<String>, &str) {
+    let trimmed = content.trim_start();
+    let Some((first_line, rest)) = trimmed.split_once('\n') else {
+        return (None, content);
+    };
+    if !first_line.starts_with("session:") {
+        return (None, content);
+    }
+    let stamp = first_line.split_once(" @ ").and_then(|(_, ts)| {
+        let b = ts.trim().as_bytes();
+        // YYYY-MM-DDTHH:MM
+        if b.len() >= 16 && b[4] == b'-' && b[7] == b'-' && (b[10] == b'T' || b[10] == b' ') && b[13] == b':' {
+            Some(format!("{} {}", &ts.trim()[5..10], &ts.trim()[11..16]))
+        } else {
+            None
+        }
+    });
+    (stamp, rest.trim_start())
+}
+
 fn format_maze_memories(raw: &str) -> Option<String> {
     let val: Value = serde_json::from_str(raw.trim()).ok()?;
     let items: &[Value] = match &val {
@@ -2609,7 +2634,7 @@ fn format_maze_memories(raw: &str) -> Option<String> {
         _ => return None,
     };
 
-    let mut blocks = Vec::new();
+    let mut rows = Vec::new();
     for item in items {
         let Some(obj) = item.as_object() else {
             continue;
@@ -2618,54 +2643,65 @@ fn format_maze_memories(raw: &str) -> Option<String> {
             continue;
         }
         let id = obj.get("id").and_then(Value::as_i64);
-        let label = obj
+        let raw_label = obj
             .get("label")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let sim = obj.get("similarity").and_then(Value::as_f64);
-        let content = obj
+        let raw_content = obj
             .get("content")
             .and_then(Value::as_str)
             .unwrap_or("");
 
-        if id.is_none() && label.is_none() && content.is_empty() {
+        if id.is_none() && raw_label.is_none() && raw_content.is_empty() {
             continue;
         }
 
-        let mut hdr_parts = Vec::new();
-        if let Some(i) = id {
-            hdr_parts.push(format!("#{i}"));
-        }
-        if let Some(l) = label {
-            hdr_parts.push(l.to_owned());
-        }
-        if let Some(s) = sim {
-            hdr_parts.push(format!("(sim {s:.2})"));
-        }
-        let mut block = hdr_parts.join("  ");
+        let (stamp, body_src) = split_session_header(raw_content);
+        let label = match (raw_label, stamp.as_deref()) {
+            (Some(l), Some(ts)) if l.starts_with("auto:reasoning:") => format!("thought {ts}"),
+            (Some(l), Some(ts)) if l.starts_with("auto:turn:") => format!("turn {ts}"),
+            (Some(l), _) => l.to_owned(),
+            (None, _) => String::new(),
+        };
 
-        let collapsed = content
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
-        if !collapsed.is_empty() {
-            let preview = clip_chars(&collapsed, 180);
-            if block.is_empty() {
-                block = preview;
+        let body = if let Some(after_u) = body_src.strip_prefix("=== USER ===")
+            && let Some((user_part, asst_part)) = after_u.split_once("=== ASSISTANT ===")
+        {
+            let u = clip_chars(&collapse_ws(user_part), 90);
+            let a = collapse_ws(asst_part);
+            if a.is_empty() {
+                format!("“{u}”")
             } else {
-                block.push('\n');
-                block.push_str(&preview);
+                format!("“{u}” → {a}")
             }
+        } else if let Some(after_r) = body_src.strip_prefix("=== REASONING ===") {
+            collapse_ws(after_r)
+        } else {
+            collapse_ws(body_src)
+        };
+        let body = clip_chars(&body, 220);
+
+        let mut head = Vec::new();
+        if let Some(i) = id {
+            head.push(format!("#{i}"));
         }
-        blocks.push(block);
+        if !label.is_empty() {
+            head.push(label);
+        }
+        let head_str = head.join(" ");
+        let line = match (head_str.is_empty(), body.is_empty()) {
+            (false, false) => format!("{head_str}  {body}"),
+            (false, true) => head_str,
+            (true, false) => body,
+            (true, true) => continue,
+        };
+        rows.push(line);
     }
-    if blocks.is_empty() {
+    if rows.is_empty() {
         None
     } else {
-        Some(blocks.join("\n"))
+        Some(rows.join("\n"))
     }
 }
 
@@ -4171,18 +4207,22 @@ mod tests {
 
     #[test]
     fn formats_mazemaker_recall_json_cleanly() {
-        let raw = r#"[{"id": 1283, "label": "auto:turn:dd-6b12c93f-a3bb:6b12c9bb", "content": "session:dd-6b12c93f-a3bb @ 2026-12-04T14:10:03Z\n\n=== USER ===\nhello there\n\n=== ASSISTANT ===\nHello! Great to see you.", "similarity": 0.6207, "score": 0.989996, "content_chars": 420, "truncated": true}, {"id": 69800, "label": "auto:reasoning:dd-6b300ebd-1be7:6b306b01", "content": "session:dd-6b300ebd-1be7 @ 2026-12-27T01:33:53Z\n\n=== REASONING ===\nThe user just said hello.", "similarity": 0.5612, "score": 0.000223}, {"_hint": "Snippets shown."}]"#;
+        let raw = r#"[{"id": 69802, "label": "auto:reasoning:dd-6b300ebd-1be7:6b306b04", "content": "session:dd-6b300ebd-1be7 @ 2026-12-27T02:33:56Z\n\n=== REASONING ===\nThe recalled memory corroborates what I already reported.", "similarity": 0.6591}, {"id": 69801, "label": "auto:turn:dd-6b300ebd-1be7:6b306b02", "content": "session:dd-6b300ebd-1be7 @ 2026-12-27T02:33:55Z\n\n=== USER ===\nhello\n\n=== ASSISTANT ===\nNothing changes from that recall.", "similarity": 0.61}, {"id": 71403, "label": "auto:turn:1798361752", "content": "=== USER ===\nrecall memories\n\n=== ASSISTANT ===\nHere is the recall output.", "similarity": 0.58}, {"id": 69900, "label": "status:nodedeck-banner-ci-green-6d87c01", "content": "NodeDeck banner fix shipped CI-green.", "similarity": 0.55}, {"_hint": "Snippets shown."}]"#;
 
         let formatted = format_maze_memories(raw).expect("should format maze array");
-        assert!(formatted.contains("#1283  auto:turn:dd-6b12c93f-a3bb:6b12c9bb  (sim 0.62)"));
-        assert!(formatted.contains("#69800  auto:reasoning:dd-6b300ebd-1be7:6b306b01  (sim 0.56)"));
-        assert!(formatted.contains("hello there · === ASSISTANT === · Hello! Great to see you."));
+        assert!(formatted.contains("#69802 thought 12-27 02:33  The recalled memory corroborates what I already reported."));
+        assert!(formatted.contains("#69801 turn 12-27 02:33  “hello” → Nothing changes from that recall."));
+        assert!(formatted.contains("#71403 auto:turn:1798361752  “recall memories” → Here is the recall output."));
+        assert!(formatted.contains("#69900 status:nodedeck-banner-ci-green-6d87c01  NodeDeck banner fix shipped CI-green."));
         assert!(!formatted.contains("_hint"));
         assert!(!formatted.contains("\"similarity\""));
+        assert!(!formatted.contains("(sim "));
+        assert!(!formatted.contains("=== USER ==="));
+        assert!(!formatted.contains("=== REASONING ==="));
 
         let summary = summarize_tool_result("mazemaker_recall", true, raw);
-        assert!(summary.starts_with("2 memories: #1283 "));
-        assert!(summary.contains("#69800 "));
+        assert!(summary.starts_with("4 memories: #69802 "));
+        assert!(summary.contains("#69801 "));
 
         let wrapped = format!(r#"{{"memories": {raw}}}"#);
         assert!(format_maze_memories(&wrapped).is_some());
@@ -4225,7 +4265,7 @@ mod tests {
             summary: raw,
         });
         let copied = entry_copy_text(st.entries.last().unwrap()).expect("copy text");
-        assert!(copied.contains("#71243  auto:turn:1798359133  (sim 0.71)"));
+        assert!(copied.starts_with("#71243 auto:turn:1798359133  details: "));
         assert!(!copied.contains("_hint"));
         assert!(!copied.contains("\"similarity\""));
     }

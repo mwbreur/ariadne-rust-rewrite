@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ariadne Mission Control</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23050811'/%3E%3Cpath d='M12 18h40v28H20V26h24v12H28' fill='none' stroke='%2322d3ee' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M12 46l20-14 20-14' fill='none' stroke='%23fbbf24' stroke-width='3' stroke-linecap='round'/%3E%3Cpolygon points='32,24 38,32 32,40 26,32' fill='%23fbbf24'/%3E%3C/svg%3E">
 <style>
   :root {
     --bg: #050811;
@@ -345,7 +346,12 @@
 <body>
 <header>
   <div class="brand">
-    <span class="glyph">◈</span>
+    <svg width="26" height="26" viewBox="0 0 64 64" aria-hidden="true" style="border-radius:6px;border:1px solid var(--border)">
+      <rect width="64" height="64" rx="12" fill="#050811"/>
+      <path d="M12 18h40v28H20V26h24v12H28" fill="none" stroke="#22d3ee" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M12 46l20-14 20-14" fill="none" stroke="#fbbf24" stroke-width="3" stroke-linecap="round"/>
+      <polygon points="32,24 38,32 32,40 26,32" fill="#fbbf24"/>
+    </svg>
     <span>ARIADNE MISSION CONTROL</span>
     <span id="b-ver" class="badge">v1.2.0</span>
   </div>
