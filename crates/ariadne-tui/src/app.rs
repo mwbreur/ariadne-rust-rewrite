@@ -592,7 +592,7 @@ pub fn run_due_cron_jobs(home: &AriadneHome, cfg: &Config) -> Result<usize, Stri
         if let Err(e) = ariadne_core::save_session(&home.sessions(), &session) {
             persistence_errors.push(format!("save session: {e}"));
         }
-        let run_ok = ok && persistence_errors.is_empty();
+        let mut run_ok = ok && persistence_errors.is_empty();
         if let Some(ref l) = ledger
             && let Err(e) = l.record(ariadne_learn::RecordKind::TurnEnd {
                 iterations,
@@ -600,6 +600,7 @@ pub fn run_due_cron_jobs(home: &AriadneHome, cfg: &Config) -> Result<usize, Stri
                 duration_ms: started.elapsed().as_millis() as u64,
             })
         {
+            run_ok = false;
             persistence_errors.push(format!("record learning outcome: {e}"));
         }
 
