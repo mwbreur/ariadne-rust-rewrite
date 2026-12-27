@@ -123,9 +123,10 @@ Planned future crates (added when their milestone begins):
 - [x] `ariadne-net` / `ariadne-tui`: `--serve` OpenAI-compatible endpoint with `ariadne-gateway` device token auth (constant-time, revocation-enforced), rotating `Logbook`, cron scheduler ticker, and TUI `/cron`, `/gateway`, `/model`, live Inspector telemetry
 
 ### Phase 3 — Hardening & Tests (Target: 4–6 months)
-- [ ] Behavioral parity tests against `ITERFORM/Ariadne` fixtures
-- [x] Cross-platform CI matrix (`x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc`)
+- [x] Behavioral parity tests against `ITERFORM/Ariadne` fixtures (`crates/ariadne-tui/tests/parity.rs`)
+- [x] Cross-platform CI matrix (`x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc`, `cargo clippy --workspace --all-targets -- -D warnings`)
 - [x] Multi-instance shared-ledger concurrency soak test
+- [x] Live diagnostics (`ariadne doctor`, `ariadne logs [N]`) and `.gitattributes` LF/CRLF hygiene
 - [ ] Optional `#[cfg(unix)]` `limbo` integration if needed (otherwise keep external)
 
 ---

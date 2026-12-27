@@ -55,9 +55,12 @@ impl ToolGate {
                 | "mazemaker_remember"
                 | "desktop_click"
                 | "desktop_type"
+                | "desktop_key"
                 | "desktop_hotkey"
                 | "desktop_scroll"
+                | "desktop_close"
                 | "desktop_clipboard_set"
+                | "desktop_focus"
                 | "desktop_focus_window"
                 | "desktop_launch"
         )

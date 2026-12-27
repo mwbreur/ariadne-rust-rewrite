@@ -109,6 +109,19 @@ impl Logbook {
     pub fn error(&self, target: &str, msg: &str) {
         self.write("ERROR", target, msg);
     }
+
+    /// Return up to the last `max_lines` lines from the active log file.
+    pub fn tail(&self, max_lines: usize) -> Vec<String> {
+        if max_lines == 0 {
+            return Vec::new();
+        }
+        let Ok(text) = fs::read_to_string(&self.path) else {
+            return Vec::new();
+        };
+        let all: Vec<String> = text.lines().map(str::to_owned).collect();
+        let start = all.len().saturating_sub(max_lines);
+        all[start..].to_vec()
+    }
 }
 
 #[cfg(test)]
@@ -152,6 +165,10 @@ mod tests {
 
         let b2 = fs::read_to_string(dir.join("ariadne.log.2")).unwrap();
         assert!(b2.contains("first entry"));
+
+        assert_eq!(lb.tail(1).len(), 1);
+        assert!(lb.tail(1)[0].contains("third entry"));
+        assert!(lb.tail(0).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

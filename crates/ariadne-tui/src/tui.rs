@@ -438,8 +438,10 @@ impl TuiState {
             None => (new_session_id(), now_unix(), vec![Entry::Welcome]),
         };
         let _ = &mut entries;
-        let mut input = InputState::default();
-        input.history = load_history(&history_path);
+        let input = InputState {
+            history: load_history(&history_path),
+            ..Default::default()
+        };
         Self {
             entries,
             input,
@@ -1016,9 +1018,7 @@ impl TuiState {
             })
             .sum();
         self.max_scroll = visual_lines.saturating_sub(inner_height as usize) as u16;
-        if self.auto_scroll {
-            self.scroll = self.max_scroll;
-        } else if self.scroll > self.max_scroll {
+        if self.auto_scroll || self.scroll > self.max_scroll {
             self.scroll = self.max_scroll;
         }
 

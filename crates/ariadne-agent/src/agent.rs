@@ -247,7 +247,7 @@ impl Agent {
                     Err(LlmError::Interrupted { partial }) => {
                         if !partial.content.is_empty() {
                             // Unexecuted tool calls would break call/result pairing.
-                            let mut p = partial;
+                            let mut p = *partial;
                             p.tool_calls.clear();
                             p.finish_reason = Some("interrupted".to_owned());
                             self.tape.push(p);
@@ -461,7 +461,7 @@ mod tests {
     fn interrupted_partial_keeps_words_but_drops_calls() {
         let mut partial = call("echo", "{}");
         partial.content = "half an ans".to_owned();
-        let llm = FakeLlm::boxed(vec![Err(LlmError::Interrupted { partial })]);
+        let llm = FakeLlm::boxed(vec![Err(LlmError::Interrupted { partial: Box::new(partial) })]);
         let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
         assert_eq!(agent.run("go", &mut |_| {}), RunOutcome::Interrupted);
         let last = agent.transcript().last().unwrap();

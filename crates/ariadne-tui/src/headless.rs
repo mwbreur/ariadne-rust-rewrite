@@ -3,22 +3,26 @@
 use std::io::{self, Write};
 
 use ariadne_agent::{AgentEvent, RunOutcome};
-use ariadne_core::{AriadneHome, Config};
+use ariadne_core::{AriadneHome, Config, Logbook};
 
 use crate::app::build_agent;
 
 pub fn run_headless(home: &AriadneHome, cfg: &Config, prompt: &str) -> i32 {
+    let logbook = Logbook::default_at(&home.logs());
     let (mut agent, _info) = match build_agent(home, cfg) {
         Ok(v) => v,
         Err(e) => {
+            logbook.error("headless", &format!("init failed: {e}"));
             eprintln!("ariadne: {e}");
             return 1;
         }
     };
+    logbook.info("headless", &format!("start model={} prompt_bytes={}", cfg.model.name, prompt.len()));
 
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
     let mut wrote_content = false;
+    let mut last_err: Option<String> = None;
 
     let outcome = agent.run(prompt, &mut |ev| match ev {
         AgentEvent::Content(chunk) => {
@@ -63,13 +67,26 @@ pub fn run_headless(home: &AriadneHome, cfg: &Config, prompt: &str) -> i32 {
             let _ = writeln!(stderr, "[interrupted]");
         }
         AgentEvent::Error(msg) => {
+            last_err = Some(msg.clone());
             let _ = writeln!(stderr, "[error] {msg}");
         }
     });
 
     match outcome {
-        RunOutcome::Finished => 0,
-        RunOutcome::Interrupted => 130,
-        RunOutcome::MaxIterations | RunOutcome::Failed => 1,
+        RunOutcome::Finished => {
+            logbook.info("headless", "finished ok");
+            0
+        }
+        RunOutcome::Interrupted => {
+            logbook.warn("headless", "interrupted");
+            130
+        }
+        RunOutcome::MaxIterations | RunOutcome::Failed => {
+            logbook.error(
+                "headless",
+                &format!("failed outcome={outcome:?} err={}", last_err.as_deref().unwrap_or("")),
+            );
+            1
+        }
     }
 }

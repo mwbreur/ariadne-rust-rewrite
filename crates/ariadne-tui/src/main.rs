@@ -7,15 +7,16 @@ mod tui;
 use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 
-use ariadne_core::{AriadneHome, Config, list_sessions, load_session};
+use ariadne_agent::probe_models_endpoint;
+use ariadne_core::{AriadneHome, Config, Logbook, list_sessions, load_session};
 use ariadne_cron::JobStore;
 use ariadne_desktop::{MAX_BINARY_BYTES, MAX_METADATA_BYTES, PROTOCOL_VERSION, default_socket_path};
 use ariadne_gateway::DeviceStore;
 use ariadne_know::Catalogue;
 use ariadne_learn::Ledger;
 use ariadne_tools::{
-    ToolRegistry, desktop_tool_entries, fs_tool_entries, patch_tool_entries, shell_tool_entries,
-    vision_tool_entries, web_tool_entries,
+    MazeClient, ToolRegistry, desktop_tool_entries, fs_tool_entries, patch_tool_entries,
+    shell_tool_entries, vision_tool_entries, web_tool_entries,
 };
 use serde_json::json;
 
@@ -42,6 +43,8 @@ enum Command {
     Ask(String),
     Serve(String),
     Status,
+    Doctor,
+    Logs(usize),
     Tools,
     Learn(Vec<String>),
     Skills(Vec<String>),
@@ -63,9 +66,11 @@ fn print_help() {
          \task <PROMPT>    Run one turn headlessly (streams to stdout)\n\
          \t-p <PROMPT>     Alias for `ask`\n\
          \tstatus          Show resolved runtime home, config, and pod defaults\n\
+         \tdoctor          Probe live LLM, MazeMaker, desktopd, and local stores with latencies\n\
+         \tlogs [N]        Show last N lines from <home>/logs/ariadne.log (default 40)\n\
          \ttools           List registered tool schemas (fs, shell, vision, web, skills, cron, maze, desktop v{PROTOCOL_VERSION})\n\
          \tlearn [...]     status | compact\n\
-         \tskills [...]    list | search <query> | view <name> [file]\n\
+         \tskills [...]    list | search <query> | route <prompt> | view <name> [file]\n\
          \tcron [...]      list | add <name> <schedule> <prompt> | pause <id> | resume <id> | remove <id> | run\n\
          \tgateway [...]   devices | pair <name> | revoke <id>\n\
          \tsessions        List saved sessions (newest first)\n\
@@ -118,6 +123,14 @@ fn parse_args() -> (CliOverrides, Command) {
             "-V" | "--version" | "version" => return (ov, Command::Version),
             "tui" if cmd.is_none() => cmd = Some(Command::Tui),
             "status" if cmd.is_none() => cmd = Some(Command::Status),
+            "doctor" if cmd.is_none() => cmd = Some(Command::Doctor),
+            "logs" if cmd.is_none() => {
+                let n = args
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(40);
+                return (ov, Command::Logs(n));
+            }
             "tools" if cmd.is_none() => cmd = Some(Command::Tools),
             "learn" if cmd.is_none() => {
                 return (ov, Command::Learn(args.collect()));
@@ -266,7 +279,7 @@ fn print_learn(home: &AriadneHome, subargs: &[String]) -> i32 {
                 if !st.by_tool.is_empty() {
                     println!("by tool:");
                     for (name, ts) in &st.by_tool {
-                        let avg = if ts.calls > 0 { ts.total_ms / ts.calls } else { 0 };
+                        let avg = ts.total_ms.checked_div(ts.calls).unwrap_or(0);
                         println!("  {:<22} {}/{} ok (avg {avg}ms)", name, ts.ok, ts.calls);
                     }
                 }
@@ -315,6 +328,25 @@ fn print_skills(home: &AriadneHome, subargs: &[String]) -> i32 {
             }
             0
         }
+        "route" => {
+            let prompt = subargs[1..].join(" ");
+            if prompt.trim().is_empty() {
+                eprintln!("usage: ariadne skills route <prompt>");
+                return 2;
+            }
+            let priors = Ledger::load_readonly(&home.learn())
+                .map(|s| s.priors())
+                .unwrap_or_default();
+            let hits = cat.route(&prompt, 10, &priors);
+            if hits.is_empty() {
+                println!("no skills routed for '{prompt}'");
+                return 0;
+            }
+            for h in hits {
+                println!("{:<24} ({:.2}) {}", h.name, h.score, h.description);
+            }
+            0
+        }
         "view" => {
             let Some(name) = subargs.get(1) else {
                 eprintln!("usage: ariadne skills view <name> [file]");
@@ -333,7 +365,7 @@ fn print_skills(home: &AriadneHome, subargs: &[String]) -> i32 {
             }
         }
         other => {
-            eprintln!("ariadne skills: unknown subcommand '{other}' (use: list | search | view)");
+            eprintln!("ariadne skills: unknown subcommand '{other}' (use: list | search | route | view)");
             2
         }
     }
@@ -525,6 +557,98 @@ fn print_gateway(home: &AriadneHome, subargs: &[String]) -> i32 {
     }
 }
 
+fn print_logs(home: &AriadneHome, max_lines: usize) -> i32 {
+    let lb = Logbook::default_at(&home.logs());
+    let lines = lb.tail(max_lines);
+    if lines.is_empty() {
+        println!("no log entries at {}", lb.path().display());
+        return 0;
+    }
+    for line in lines {
+        println!("{line}");
+    }
+    0
+}
+
+fn run_doctor(home: &AriadneHome, cfg: &Config) -> i32 {
+    use std::time::{Duration, Instant};
+
+    println!("ariadne doctor — v{VERSION} ({}/{})", std::env::consts::OS, std::env::consts::ARCH);
+    println!(
+        "  home      {} (config: {})",
+        home.root().display(),
+        if home.config_file().is_file() { "loaded" } else { "defaults" }
+    );
+
+    // 1. LLM endpoint probe
+    let t0 = Instant::now();
+    match probe_models_endpoint(&cfg.model.base_url, &cfg.model.api_key, Duration::from_secs(3)) {
+        Ok(status) => println!(
+            "  llm       HTTP {status} in {}ms ({}/models)",
+            t0.elapsed().as_millis(),
+            cfg.model.base_url.trim_end_matches('/')
+        ),
+        Err(e) => println!(
+            "  llm       ERROR in {}ms ({}): {e}",
+            t0.elapsed().as_millis(),
+            cfg.model.base_url
+        ),
+    }
+
+    // 2. MazeMaker probe
+    if cfg.memory.mazemaker_url.trim().is_empty() {
+        println!("  mazemaker disabled");
+    } else {
+        let tm = Instant::now();
+        let ok = MazeClient::new(&cfg.memory.mazemaker_url)
+            .map(|c| c.probe())
+            .unwrap_or(false);
+        println!(
+            "  mazemaker {} in {}ms ({})",
+            if ok { "ok" } else { "offline" },
+            tm.elapsed().as_millis(),
+            cfg.memory.mazemaker_url
+        );
+    }
+
+    // 3. desktopd probe
+    if !cfg.desktop.enabled {
+        println!("  desktopd  disabled");
+    } else if let Some(client) = app::make_desktop_client(cfg) {
+        let td = Instant::now();
+        match client.call("health", json!({})) {
+            Ok((resp, _)) if resp.ok => println!(
+                "  desktopd  {} in {}ms",
+                resp.data.get("health").and_then(|v| v.as_str()).unwrap_or("ok"),
+                td.elapsed().as_millis()
+            ),
+            Ok((resp, _)) => println!("  desktopd  error {:?} in {}ms", resp.error, td.elapsed().as_millis()),
+            Err(e) => println!("  desktopd  error {:?}: {} ({}ms)", e.code, e.message, td.elapsed().as_millis()),
+        }
+    } else {
+        println!("  desktopd  enabled but no transport configured for this OS");
+    }
+
+    // 4. Local stores
+    let skills = Catalogue::load_dir(&home.skills()).len();
+    let cron_n = JobStore::new(home.cron()).list(true).map(|v| v.len()).unwrap_or(0);
+    let devs = DeviceStore::new(home.gateway()).list().unwrap_or_default();
+    let active_devs = devs.iter().filter(|d| !d.revoked).count();
+    let revoked_devs = devs.len() - active_devs;
+    let learn_line = match Ledger::load_readonly(&home.learn()) {
+        Ok(st) => format!("{} records (torn {} B)", st.records, st.torn_bytes),
+        Err(e) => format!("error: {e}"),
+    };
+    let log_path = Logbook::default_at(&home.logs()).path().to_path_buf();
+    let log_bytes = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+    println!("  skills    {skills}");
+    println!("  cron      {cron_n} job(s)");
+    println!("  gateway   {active_devs} active / {revoked_devs} revoked device(s)");
+    println!("  learn     {learn_line}");
+    println!("  logbook   {log_bytes} B ({})", log_path.display());
+    0
+}
+
 fn print_sessions(home: &AriadneHome) -> i32 {
     let dir = home.sessions();
     let list = list_sessions(&dir);
@@ -561,16 +685,16 @@ fn print_tools() {
     for entry in reg.all() {
         println!("{:<22} [{}] {}", entry.name, entry.toolset, entry.description);
     }
-    println!("{:<22} [{}] Search local skills catalogue with BM25F", "skills_search", "skills");
-    println!("{:<22} [{}] Read a skill SKILL.md or nested file safely", "skills_view", "skills");
-    println!("{:<22} [{}] List scheduled cron jobs", "cron_list", "cron");
-    println!("{:<22} [{}] Create a scheduled cron job", "cron_create", "cron");
-    println!("{:<22} [{}] Pause a cron job by id", "cron_pause", "cron");
-    println!("{:<22} [{}] Resume a paused cron job by id", "cron_resume", "cron");
-    println!("{:<22} [{}] Delete a cron job by id", "cron_remove", "cron");
-    println!("{:<22} [{}] Run a bounded subagent on a focused subtask", "delegate_task", "delegation");
-    println!("{:<22} [{}] Recall relevant facts from MazeMaker (when maze:ok)", "mazemaker_recall", "maze");
-    println!("{:<22} [{}] Store a discrete fact in MazeMaker (when maze:ok)", "mazemaker_remember", "maze");
+    println!("{:<22} [skills] Search local skills catalogue with BM25F", "skills_search");
+    println!("{:<22} [skills] Read a skill SKILL.md or nested file safely", "skills_view");
+    println!("{:<22} [cron] List scheduled cron jobs", "cron_list");
+    println!("{:<22} [cron] Create a scheduled cron job", "cron_create");
+    println!("{:<22} [cron] Pause a cron job by id", "cron_pause");
+    println!("{:<22} [cron] Resume a paused cron job by id", "cron_resume");
+    println!("{:<22} [cron] Delete a cron job by id", "cron_remove");
+    println!("{:<22} [delegation] Run a bounded subagent on a focused subtask", "delegate_task");
+    println!("{:<22} [maze] Recall relevant facts from MazeMaker (when maze:ok)", "mazemaker_recall");
+    println!("{:<22} [maze] Store a discrete fact in MazeMaker (when maze:ok)", "mazemaker_remember");
 }
 
 fn desktop_health(cfg: &Config) -> i32 {
@@ -616,6 +740,11 @@ fn main() {
             print_status(&home, &cfg);
             0
         }
+        Command::Doctor => {
+            let cfg = load_config(&home, &ov);
+            run_doctor(&home, &cfg)
+        }
+        Command::Logs(n) => print_logs(&home, n),
         Command::Tools => {
             print_tools();
             0

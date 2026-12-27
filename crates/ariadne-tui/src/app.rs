@@ -85,9 +85,9 @@ fn skills_tool_entries(
                     .clamp(1, 20) as usize;
                 let hits = if let Some(ref l) = ledger {
                     let priors = l.stats().priors();
-                    s_cat.search_with_priors(query, limit, &priors)
+                    s_cat.route(query, limit, &priors)
                 } else {
-                    s_cat.search(query, limit)
+                    s_cat.route(query, limit, &std::collections::BTreeMap::new())
                 };
                 Ok(json!({ "query": query, "count": hits.len(), "hits": hits }).to_string())
             })),

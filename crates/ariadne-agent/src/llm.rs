@@ -34,7 +34,7 @@ pub enum LlmError {
     #[error("stream error: {0}")]
     Stream(String),
     #[error("interrupted")]
-    Interrupted { partial: Message },
+    Interrupted { partial: Box<Message> },
     #[error("invalid configuration: {0}")]
     Config(String),
 }
@@ -61,6 +61,26 @@ pub fn build_request_body(model: &str, messages: &[Message], tools: &[Value]) ->
         body["tools"] = Value::Array(tools.to_vec());
     }
     body
+}
+
+/// Probe `<base_url>/models` with a bounded timeout and return the HTTP status code.
+pub fn probe_models_endpoint(
+    base_url: &str,
+    api_key: &str,
+    timeout: Duration,
+) -> Result<u16, String> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .build()
+        .map_err(|e| format!("client error: {e}"))?;
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let mut req = client.get(&url);
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let resp = req.send().map_err(|e| e.to_string())?;
+    Ok(resp.status().as_u16())
 }
 
 /// 408, 429 and 5xx (except 501 Not Implemented) are worth one more send.
@@ -139,7 +159,7 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 fn interrupted_empty() -> LlmError {
-    LlmError::Interrupted { partial: Message::assistant("") }
+    LlmError::Interrupted { partial: Box::new(Message::assistant("")) }
 }
 
 fn map_delta(d: StreamDelta) -> LlmEvent {
@@ -313,7 +333,7 @@ impl LlmClient for OpenAiClient {
             let mut cut: Option<String> = None;
             loop {
                 if interrupt.load(Ordering::Relaxed) {
-                    return Err(LlmError::Interrupted { partial: acc.into_message() });
+                    return Err(LlmError::Interrupted { partial: Box::new(acc.into_message()) });
                 }
                 line.clear();
                 match reader.read_line(&mut line) {

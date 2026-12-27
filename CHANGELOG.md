@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `AriadneHome` directory layout helper (`--home` / `DD_HOME`).
   - YAML `Config` loader (`serde_yaml_ng`) aligned with `examples/config.yaml` (`load`, `load_or_default`, `from_yaml_str`), including `model.vision`, `agent.system_prompt`, `desktop.tcp_addr`, `memory.auto_recall`, `Config::apply_env_overrides()`, and `expand_tilde()`.
   - Atomic JSON session persistence (`session.rs`): `save_session`, `load_session`, `list_sessions`, `validate_session_id`, `derive_title`, `AriadneHome::sessions()`, and `AriadneHome::gateway()`.
-  - Size-rotated `Logbook` (`logbook.rs`: fresh `std::process::id()` per write, `Mutex`-protected rotation `.1..=.N`, zero busy-spin).
+  - Size-rotated `Logbook` (`logbook.rs`: fresh `std::process::id()` per write, `Mutex`-protected rotation `.1..=.N`, `tail()`, zero busy-spin).
   - `WebPolicyConfig` (`web.allow_domains`, `web.deny_domains`) and `ToolsConfig` (`tools.disabled`, `tools.read_only`).
 - `ariadne-desktop`:
   - `desktopd` protocol v1 constants (`PROTOCOL_VERSION = 1`, 1 MiB metadata cap, 8 MiB binary cap).
@@ -49,7 +49,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Built-in OpenAI-compatible `--serve <ADDR>` HTTP server (`serve.rs`) with `/health`, `/v1/models`, `/v1/chat/completions` (supporting `stream: true` SSE), connection cap, rotating `Logbook`, and constant-time Bearer auth (`--serve-key` + paired `ariadne-gateway` device tokens).
   - Subagent delegation (`delegate_task`) sharing the parent's `AtomicBool` interrupt flag with non-nesting child registry.
   - Persistent TUI prompt history (`<home>/state/history.txt`, flattened single-line), `Tab` slash-command autocomplete, `/compact` manual tape compaction, and multi-line input (`Shift+Enter` / `Alt+Enter`) with dynamic height and vertical scrolling.
-  - Headless mode (`ask` / `-p` / piped stdin), CLI overrides (`--home`, `--base-url`, `--model`, `--api-key`, `--resume`, `--desktop`, `--read-only`, `--no-vision`), `status`, `tools`, `learn`, `skills`, `cron`, `gateway`, `sessions`, and `desktop-health`.
-- `.github/workflows/ci.yml`: Windows + Linux CI matrix (`cargo test --workspace` + release `ariadne` build).
+  - Headless mode (`ask` / `-p` / piped stdin, logged to `Logbook`), CLI overrides (`--home`, `--base-url`, `--model`, `--api-key`, `--resume`, `--desktop`, `--read-only`, `--no-vision`), `status`, `doctor` (live LLM/MazeMaker/`desktopd` latency probes + local store health), `logs [N]`, `tools`, `learn`, `skills` (`list | search | route | view`), `cron`, `gateway`, `sessions`, and `desktop-health`.
+  - Cross-crate behavioral parity integration test suite (`crates/ariadne-tui/tests/parity.rs`).
+- `.github/workflows/ci.yml`: Windows + Linux CI matrix (`cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, release `ariadne` build).
+- `.gitattributes`: consistent LF line endings across Windows and Linux checkouts.
 - `examples/config.yaml`: starter configuration template (updated with `model.vision` and `desktop.tcp_addr`).
 - Unit tests across all workspace crates.

@@ -480,7 +480,7 @@ pub fn render_markdown(md: &str, theme: &Theme) -> Vec<Line<'static>> {
                 }
                 TagEnd::CodeBlock => {
                     if !cur.is_empty() {
-                        out.push(Line::from(cur.drain(..).collect::<Vec<_>>()));
+                        out.push(Line::from(std::mem::take(&mut cur)));
                     }
                     code_lang = None;
                     out.push(Line::from(Span::styled(

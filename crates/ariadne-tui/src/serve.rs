@@ -152,15 +152,11 @@ fn is_authorized(req: &ParsedRequest, api_key: &str, store: &DeviceStore) -> boo
     {
         return true;
     }
-    if api_key.is_empty()
+    api_key.is_empty()
         && store
             .list()
             .map(|v| v.iter().all(|d| d.revoked))
             .unwrap_or(true)
-    {
-        return true;
-    }
-    false
 }
 
 fn extract_prompt(body: &Value) -> Option<String> {

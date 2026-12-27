@@ -34,6 +34,8 @@ cargo test
 cargo run --bin ariadne -- --version
 cargo run --bin ariadne -- --help
 cargo run --bin ariadne -- status
+cargo run --bin ariadne -- doctor
+cargo run --bin ariadne -- logs 40
 cargo run --bin ariadne -- tools
 cargo run --bin ariadne -- ask "Summarize this repository"
 cargo run --bin ariadne           # starts the interactive TUI
