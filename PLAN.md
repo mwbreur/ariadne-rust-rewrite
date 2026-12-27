@@ -122,6 +122,20 @@ Planned future crates (added when their milestone begins):
 - [x] `ariadne-learn`: multi-instance safe ledger using OS file locks (`fs2`), rotating CRC32C segments, atomic `snapshot.json`, explicit error propagation (fixing C++ `23b7bf6`'s ignored `record()` return value)
 - [x] `ariadne-net` / `ariadne-tui`: `--serve` OpenAI-compatible endpoint with `ariadne-gateway` device token auth (constant-time, revocation-enforced), rotating `Logbook`, cron scheduler ticker, and TUI `/cron`, `/gateway`, `/model`, live Inspector telemetry
 
+#### Cron parity limitations (not yet upstream-equivalent)
+
+The Rust cron subsystem currently provides scheduling, CRUD, local output/session persistence, and per-job model/base-URL overrides. It is **not** a full port of the upstream scheduler pipeline. The remaining semantics are tracked in [the parity matrix](docs/PARITY_MATRIX.md):
+
+- [ ] Provider selection (`job.provider`), smart routing, and credential-pool integration.
+- [ ] Path-confined pre-run scripts with bounded runtime and process-tree cancellation.
+- [ ] Skills injection and cron-specific prompt hint.
+- [ ] `[SILENT]` output suppression.
+- [ ] Non-blocking tick coordination and shared active-turn arbitration.
+- [ ] Per-job watchdog / `cron.timeout_seconds`.
+- [ ] Automated tests for duplicate ticks, active interactive turns, hung jobs, silent output, script confinement, and provider selection.
+
+External Telegram/Discord/email delivery adapters remain intentionally excluded; cron outputs are stored locally.
+
 ### Phase 3 — Hardening & Tests (Target: 4–6 months)
 - [x] Evidence-based upstream parity matrix ([`docs/PARITY_MATRIX.md`](docs/PARITY_MATRIX.md)) separating host-side rewrite scope from external pods & minor gaps
 - [x] Behavioral, contract, protocol-fault, and persistence fault-injection parity tests (`crates/ariadne-tui/tests/parity.rs`)

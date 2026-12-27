@@ -5,6 +5,14 @@ All notable changes to `ariadne-rust-rewrite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- Corrected cron parity documentation: scheduler CRUD and local persistence are useful partial parity, not full equivalence with upstream provider routing, pre-run scripts, skills injection, silent output, tick/turn arbitration, or watchdog behavior.
+
+### Fixed
+- Cron execution now reports required output/session/learning-ledger persistence failures and records bookkeeping failures as unsuccessful runs instead of silently discarding them.
+
 ## [1.3.4] - 2026-12-27
 
 ### Added
