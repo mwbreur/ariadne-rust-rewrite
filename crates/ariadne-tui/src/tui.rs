@@ -1536,6 +1536,18 @@ impl TuiState {
                     Style::default().fg(th.session_label).add_modifier(Modifier::BOLD),
                 )));
                 lines.push(Line::from(vec![
+                    Span::styled("  version   ", Style::default().fg(th.label)),
+                    Span::styled(
+                        format!(
+                            "ariadne v{} ({}/{})",
+                            env!("CARGO_PKG_VERSION"),
+                            std::env::consts::OS,
+                            std::env::consts::ARCH
+                        ),
+                        Style::default().fg(th.text),
+                    ),
+                ]));
+                lines.push(Line::from(vec![
                     Span::styled("  model     ", Style::default().fg(th.label)),
                     Span::styled(self.model.clone(), Style::default().fg(th.text)),
                 ]));
