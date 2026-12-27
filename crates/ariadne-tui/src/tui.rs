@@ -29,17 +29,39 @@ use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use serde_json::{Value, json};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{RuntimeInfo, build_agent};
-use crate::markdown::{Skin, Theme, render_markdown};
+use crate::markdown::{Skin, Theme, render_markdown, tri_gradient_spans};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const SIDEBAR_AUTO_MIN_WIDTH: u16 = 115;
+const SIDEBAR_AUTO_MIN_WIDTH: u16 = 100;
+const SIDEBAR_WIDTH: u16 = 34;
 const MAX_HISTORY_ENTRIES: usize = 200;
+const LOGO: &[&str] = &[
+    "╔═╗ ╔═╗ ╔═╗ ╔═╗ ╔╦╗ ╦ ╦ ╔═╗",
+    "╠═╣ ╠═╝ ║║  ╠═╣  ║║ ║╱║ ║╣ ",
+    "╩ ╩ ║ ╩ ╚═╝ ╩ ╩ ═╩╝ ╩ ╩ ╚═╝",
+];
+const WINGS: &[(&str, &str)] = &[
+    ("⟪◉", "◉⟫"),
+    ("⟪◈", "◈⟫"),
+    ("⟪⬡", "⬡⟫"),
+    ("⟪◌", "◌⟫"),
+    ("⟪⦿", "⦿⟫"),
+];
+const VERBS: &[&str] = &[
+    "weaving synapses",
+    "firing neurons",
+    "mapping the maze",
+    "consulting the archives",
+    "following the corridor",
+];
+const WELCOME_TEXT: &str = "⟁ The maze opens. The cortex remembers.";
+const RESPONSE_LABEL: &str = "⟁ ARIADNE ⟁";
+const PROMPT_SYMBOL: &str = "◇ ❯ ";
+const SPARK: &[char] = &['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 const SLASH_COMMANDS: &[&str] = &[
     "/clear",
     "/compact",
@@ -682,98 +704,144 @@ impl TuiState {
         }
     }
 
-    fn build_welcome(&self, lines: &mut Vec<Line<'static>>) {
+    fn build_splash(&self, width: u16, height: u16) -> Vec<Line<'static>> {
         let th = &self.theme;
-        let maze = if self.maze_ready {
-            Span::styled("maze:ok", Style::default().fg(th.ok).add_modifier(Modifier::BOLD))
-        } else {
-            Span::styled("maze:off", Style::default().fg(th.muted))
-        };
-        let desktop = if self.desktop_ready {
-            Span::styled("desktop:ready", Style::default().fg(th.ok).add_modifier(Modifier::BOLD))
-        } else {
-            Span::styled("desktop:off", Style::default().fg(th.muted))
-        };
-        lines.push(Line::from(vec![
-            Span::styled(
-                "◈ ARIADNE ",
-                Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("v{VERSION}"), Style::default().fg(th.muted)),
-            Span::styled(" — Rust · Windows & Linux", Style::default().fg(th.accent_alt)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("  model  ", Style::default().fg(th.muted)),
-            Span::styled(self.model.clone(), Style::default().fg(th.user)),
-            Span::styled(format!(" @ {}", self.base_url), Style::default().fg(th.muted)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("  cwd    ", Style::default().fg(th.muted)),
-            Span::styled(self.cwd.clone(), Style::default().fg(th.text)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("  pods   ", Style::default().fg(th.muted)),
-            maze,
-            Span::styled("  ", Style::default()),
-            desktop,
-            Span::styled(
-                format!("  ({} tools active)", self.tool_list.len()),
-                Style::default().fg(th.muted),
-            ),
-        ]));
-        lines.push(Line::from(Span::styled(
-            "  Ctrl+L skin · Ctrl+B sidebar · Ctrl+R reasoning · /copy · /save · /maze",
-            Style::default().fg(th.muted).add_modifier(Modifier::ITALIC),
-        )));
-        lines.push(Line::from(Span::styled(
-            "────────────────────────────────────────────────────────────────",
-            Style::default().fg(th.muted),
-        )));
+        let w = width as usize;
+        let h = height as usize;
+        let logo_w = UnicodeWidthStr::width(LOGO[0]);
+        let pad_left = |tw: usize| " ".repeat(w.saturating_sub(tw) / 2);
+
+        let mut lines = Vec::new();
+        if h < 10 || w < logo_w + 2 {
+            let top = h / 2;
+            for _ in 0..top {
+                lines.push(Line::raw(""));
+            }
+            lines.push(Line::from(vec![
+                Span::raw(pad_left(UnicodeWidthStr::width(WELCOME_TEXT))),
+                Span::styled(
+                    WELCOME_TEXT,
+                    Style::default().fg(th.accent).add_modifier(Modifier::ITALIC),
+                ),
+            ]));
+            return lines;
+        }
+
+        let top = h.saturating_sub(10) / 2;
+        for _ in 0..top {
+            lines.push(Line::raw(""));
+        }
+        let lx = pad_left(logo_w);
+        for row in LOGO {
+            let mut spans = Vec::with_capacity(row.len() + 1);
+            spans.push(Span::raw(lx.clone()));
+            spans.extend(tri_gradient_spans(row, th.border, th.title, th.gold, true));
+            lines.push(Line::from(spans));
+        }
         lines.push(Line::raw(""));
+        let sub = format!("ariadne agent harness  ·  {}", self.model);
+        lines.push(Line::from(vec![
+            Span::raw(pad_left(UnicodeWidthStr::width(sub.as_str()))),
+            Span::styled(sub, Style::default().fg(th.muted)),
+        ]));
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::raw(pad_left(UnicodeWidthStr::width(WELCOME_TEXT))),
+            Span::styled(
+                WELCOME_TEXT,
+                Style::default().fg(th.accent).add_modifier(Modifier::ITALIC),
+            ),
+        ]));
+        lines.push(Line::raw(""));
+        let hint = "enter send  ·  esc interrupt  ·  ↑↓ history  ·  pgup/pgdn scroll  ·  /help";
+        lines.push(Line::from(vec![
+            Span::raw(pad_left(UnicodeWidthStr::width(hint))),
+            Span::styled(hint, Style::default().fg(th.muted)),
+        ]));
+        lines
     }
 
-    fn build_lines(&self) -> Vec<Line<'static>> {
+    fn build_lines(&self, body_width: usize) -> Vec<Line<'static>> {
         let th = &self.theme;
+        let box_w = body_width.max(30);
         let mut lines = Vec::new();
         for entry in &self.entries {
             match entry {
-                Entry::Welcome => self.build_welcome(&mut lines),
+                Entry::Welcome => {}
                 Entry::User(text) => {
-                    for (i, part) in text.split('\n').enumerate() {
-                        let prefix = if i == 0 { "❯ " } else { "  " };
+                    lines.push(Line::from(vec![
+                        Span::styled("▍ ", Style::default().fg(th.border)),
+                        Span::styled(
+                            "you",
+                            Style::default().fg(th.gold).add_modifier(Modifier::BOLD),
+                        ),
+                    ]));
+                    for part in text.split('\n') {
                         lines.push(Line::from(vec![
-                            Span::styled(
-                                prefix,
-                                Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(
-                                part.to_owned(),
-                                Style::default().fg(th.user).add_modifier(Modifier::BOLD),
-                            ),
+                            Span::styled("▍ ", Style::default().fg(th.border)),
+                            Span::styled(part.to_owned(), Style::default().fg(th.text)),
                         ]));
                     }
                     lines.push(Line::raw(""));
                 }
                 Entry::Assistant(text) => {
-                    lines.extend(render_markdown(text, th));
+                    let b_st = Style::default().fg(th.response);
+                    let label_w = UnicodeWidthStr::width(RESPONSE_LABEL);
+                    let fill = box_w.saturating_sub(label_w + 8);
+                    let mut hdr = vec![
+                        Span::styled("╭─┤ ", b_st),
+                    ];
+                    hdr.extend(tri_gradient_spans(
+                        RESPONSE_LABEL,
+                        th.title,
+                        th.hot,
+                        th.gold,
+                        true,
+                    ));
+                    hdr.push(Span::styled(format!(" ├{}╮", "─".repeat(fill)), b_st));
+                    lines.push(Line::from(hdr));
+
+                    for mut ml in render_markdown(text, th) {
+                        ml.spans.insert(0, Span::styled("│ ", b_st));
+                        lines.push(ml);
+                    }
+                    lines.push(Line::from(Span::styled(
+                        format!("╰{}╯", "─".repeat(box_w.saturating_sub(2))),
+                        b_st,
+                    )));
                     lines.push(Line::raw(""));
                 }
                 Entry::Reasoning(text) => {
                     if !self.show_reasoning {
                         continue;
                     }
-                    for (i, part) in text.split('\n').enumerate() {
-                        let prefix = if i == 0 { "thinking: " } else { "          " };
-                        lines.push(Line::from(Span::styled(
-                            format!("{prefix}{part}"),
-                            Style::default().fg(th.muted).add_modifier(Modifier::ITALIC),
-                        )));
+                    let dim_st = Style::default().fg(th.dim);
+                    lines.push(Line::from(vec![
+                        Span::styled("╭─┤ ", dim_st),
+                        Span::styled(
+                            "reasoning",
+                            Style::default()
+                                .fg(th.accent)
+                                .add_modifier(Modifier::ITALIC | Modifier::BOLD),
+                        ),
+                        Span::styled(" ├─", dim_st),
+                    ]));
+                    for part in text.split('\n') {
+                        lines.push(Line::from(vec![
+                            Span::styled("│ ", dim_st),
+                            Span::styled(
+                                part.to_owned(),
+                                Style::default().fg(th.muted).add_modifier(Modifier::ITALIC),
+                            ),
+                        ]));
                     }
+                    lines.push(Line::from(Span::styled("╰─", dim_st)));
                 }
                 Entry::ToolCall { name, args } => {
                     lines.push(Line::from(vec![
+                        Span::styled("  ⚙ ", Style::default().fg(th.gold)),
                         Span::styled(
-                            format!("  ▸ {name} "),
+                            format!("{name} "),
                             Style::default().fg(th.warn).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(args.clone(), Style::default().fg(th.muted)),
@@ -793,16 +861,26 @@ impl TuiState {
                 Entry::Notice(text) => {
                     for part in text.split('\n') {
                         lines.push(Line::from(Span::styled(
-                            format!("• {part}"),
-                            Style::default().fg(th.accent_alt),
+                            format!("  ◈ {part}"),
+                            Style::default().fg(th.accent),
                         )));
                     }
                 }
                 Entry::Error(text) => {
-                    lines.push(Line::from(Span::styled(
-                        format!("! {text}"),
-                        Style::default().fg(th.err).add_modifier(Modifier::BOLD),
-                    )));
+                    let e_st = Style::default().fg(th.err);
+                    lines.push(Line::from(vec![
+                        Span::styled("╭─┤ ", e_st),
+                        Span::styled(
+                            "✗ error",
+                            e_st.add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(" ├─", e_st),
+                    ]));
+                    lines.push(Line::from(vec![
+                        Span::styled("│ ", e_st),
+                        Span::styled(text.clone(), Style::default().fg(th.text)),
+                    ]));
+                    lines.push(Line::from(Span::styled("╰─", e_st)));
                 }
             }
         }
@@ -811,6 +889,14 @@ impl TuiState {
 
     fn draw_sidebar(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
         let th = &self.theme;
+        let b_st = Style::default().fg(th.session_border);
+        let head = Style::default()
+            .fg(th.session_label)
+            .add_modifier(Modifier::BOLD);
+        let lab = Style::default().fg(th.label);
+        let val = Style::default().fg(th.text);
+        let mut_st = Style::default().fg(th.muted);
+
         let secs = self
             .busy_since
             .map(|t| t.elapsed().as_secs_f32())
@@ -820,166 +906,163 @@ impl TuiState {
         } else {
             0.0
         };
+        let server = self
+            .base_url
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .trim_end_matches("/v1");
 
-        let mut lines = Vec::new();
-        // Telemetry
-        lines.push(Line::from(Span::styled(
-            "TELEMETRY",
-            Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(vec![
-            Span::styled("  turns   ", Style::default().fg(th.muted)),
-            Span::styled(format!("{}", self.turns_completed), Style::default().fg(th.user)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("  tools   ", Style::default().fg(th.muted)),
-            Span::styled(format!("{} ok", self.tool_ok), Style::default().fg(th.ok)),
-            Span::styled(" / ", Style::default().fg(th.muted)),
-            Span::styled(format!("{} err", self.tool_err), Style::default().fg(th.err)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("  stream  ", Style::default().fg(th.muted)),
-            Span::styled(
-                format!("{} ch ({rate:.0}/s)", self.chars_streamed),
-                Style::default().fg(th.text),
-            ),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("  elapsed ", Style::default().fg(th.muted)),
-            Span::styled(format!("{secs:.1}s"), Style::default().fg(th.text)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("  skills  ", Style::default().fg(th.muted)),
-            Span::styled(format!("{}", self.catalogue.len()), Style::default().fg(th.text)),
-        ]));
+        let panels = Layout::vertical([
+            Constraint::Length(8),
+            Constraint::Length(7),
+            Constraint::Min(4),
+        ])
+        .split(area);
+
+        // 1. session box
+        let s_row = |k: &'static str, v: String, vs: Style| {
+            Line::from(vec![
+                Span::styled(format!(" {k:<8}"), lab),
+                Span::styled(clip_chars(&v, 22), vs),
+            ])
+        };
         let short_sid = if self.session_id.len() > 8 {
             &self.session_id[self.session_id.len() - 8..]
         } else {
             &self.session_id
         };
-        lines.push(Line::from(vec![
-            Span::styled("  session ", Style::default().fg(th.muted)),
-            Span::styled(short_sid.to_owned(), Style::default().fg(th.text)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("  tokens  ", Style::default().fg(th.muted)),
-            Span::styled(format!("~{}", self.est_tokens), Style::default().fg(th.text)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("  cron/mcp", Style::default().fg(th.muted)),
-            Span::styled(
-                format!(" {} / {}", self.cron_jobs, self.mcp_tools),
-                Style::default().fg(th.text),
+        let session_lines = vec![
+            s_row("model", self.model.clone(), val),
+            s_row("server", server.to_owned(), val),
+            s_row(
+                "effort",
+                if self.show_reasoning {
+                    "on · shown".to_owned()
+                } else {
+                    "auto".to_owned()
+                },
+                Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
             ),
-        ]));
-        if self.read_only {
-            lines.push(Line::from(vec![
-                Span::styled("  mode    ", Style::default().fg(th.muted)),
-                Span::styled("READ-ONLY", Style::default().fg(th.warn).add_modifier(Modifier::BOLD)),
-            ]));
-        }
-        if let Some(ref ledger) = self.ledger {
-            let st = ledger.stats();
-            let pct = st
-                .tool_success_pct()
-                .map(|p| format!(" ({p}%)"))
-                .unwrap_or_default();
-            lines.push(Line::from(vec![
-                Span::styled("  learn   ", Style::default().fg(th.muted)),
-                Span::styled(format!("{} rec{pct}", st.records), Style::default().fg(th.ok)),
-            ]));
-        }
-        lines.push(Line::raw(""));
+            s_row(
+                "turn",
+                format!("{} ok / {} err", self.tool_ok, self.tool_err),
+                val,
+            ),
+            s_row(
+                "session",
+                format!("{} · {}t", short_sid, self.turns_completed),
+                val,
+            ),
+            s_row(
+                "work",
+                format!("{secs:.1}s"),
+                if self.busy {
+                    Style::default().fg(th.hot).add_modifier(Modifier::BOLD)
+                } else {
+                    val
+                },
+            ),
+        ];
+        frame.render_widget(
+            Paragraph::new(session_lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(b_st)
+                    .title(Span::styled(" session ", head)),
+            ),
+            panels[0],
+        );
 
-        // Pods
-        lines.push(Line::from(Span::styled(
-            "PODS",
-            Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(vec![
-            Span::styled("  ● ", Style::default().fg(th.ok)),
-            Span::styled("LLM  ", Style::default().fg(th.muted)),
-            Span::styled(
-                clip_chars(self.base_url.trim_start_matches("http://").trim_start_matches("https://"), 18),
-                Style::default().fg(th.text),
+        // 2. engine box
+        let spark_len = ((rate / 25.0).round() as usize).clamp(0, SPARK.len() - 1);
+        let spark: String = (0..6)
+            .map(|i| SPARK[(spark_len.saturating_sub(i / 2)) % SPARK.len()])
+            .collect();
+        let filled = ((self.est_tokens.min(32_000) * 10) / 32_000) as usize;
+        let bar = format!("{}{}", "▰".repeat(filled), "▱".repeat(10 - filled));
+        let learn_txt = self
+            .ledger
+            .as_ref()
+            .map(|l| format!("{} rec", l.stats().records))
+            .unwrap_or_else(|| "off".to_owned());
+        let engine_lines = vec![
+            Line::from(vec![
+                Span::styled(" gen     ", lab),
+                Span::styled(format!("{rate:.0} ch/s "), val),
+                Span::styled(spark, Style::default().fg(th.gold)),
+            ]),
+            Line::from(vec![
+                Span::styled(" ctx     ", lab),
+                Span::styled(bar, Style::default().fg(th.ok)),
+                Span::styled(format!(" ~{}", self.est_tokens), mut_st),
+            ]),
+            Line::from(vec![
+                Span::styled(" maze    ", lab),
+                Span::styled(
+                    if self.maze_ready { "● ok" } else { "○ off" },
+                    Style::default().fg(if self.maze_ready { th.ok } else { th.err }),
+                ),
+            ]),
+            s_row("learn", learn_txt, val),
+            Line::from(vec![
+                Span::styled(" desk    ", lab),
+                Span::styled(
+                    if self.desktop_ready { "● ready" } else { "○ off" },
+                    Style::default().fg(if self.desktop_ready { th.ok } else { th.muted }),
+                ),
+                Span::styled(
+                    if self.read_only { "  RO" } else { "" },
+                    Style::default().fg(th.warn).add_modifier(Modifier::BOLD),
+                ),
+            ]),
+        ];
+        frame.render_widget(
+            Paragraph::new(engine_lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(b_st)
+                    .title(Span::styled(" engine ", head)),
             ),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(
-                "  ● ",
-                Style::default().fg(if self.maze_ready { th.ok } else { th.muted }),
-            ),
-            Span::styled("Maze ", Style::default().fg(th.muted)),
-            Span::styled(
-                if self.maze_ready { "connected" } else { "offline" },
-                Style::default().fg(if self.maze_ready { th.ok } else { th.muted }),
-            ),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(
-                "  ● ",
-                Style::default().fg(if self.desktop_ready { th.ok } else { th.muted }),
-            ),
-            Span::styled("Desk ", Style::default().fg(th.muted)),
-            Span::styled(
-                if self.desktop_ready { "ready" } else { "offline" },
-                Style::default().fg(if self.desktop_ready { th.ok } else { th.muted }),
-            ),
-        ]));
-        lines.push(Line::raw(""));
+            panels[1],
+        );
 
-        // Recent Tools
-        lines.push(Line::from(Span::styled(
-            "RECENT TOOLS",
-            Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
-        )));
+        // 3. tools box
+        let mut tool_lines = Vec::new();
         if self.recent_tools.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "  (none yet)",
-                Style::default().fg(th.muted).add_modifier(Modifier::ITALIC),
-            )));
+            for label in [
+                "fs · patch · shell".to_owned(),
+                format!("skills ({}) · cron ({})", self.catalogue.len(), self.cron_jobs),
+                format!("mcp ({}) · web · vision", self.mcp_tools),
+            ] {
+                tool_lines.push(Line::from(vec![
+                    Span::styled(" ◇ ", Style::default().fg(th.accent)),
+                    Span::styled(label, val),
+                ]));
+            }
+            tool_lines.push(Line::from(Span::styled("   no calls yet", mut_st)));
         } else {
-            for (name, ok, ms) in self.recent_tools.iter().rev().take(8) {
+            for (name, ok, ms) in self.recent_tools.iter().rev().take(panels[2].height.saturating_sub(2) as usize) {
                 let (glyph, col) = if *ok { ("✓", th.ok) } else { ("✗", th.err) };
-                lines.push(Line::from(vec![
-                    Span::styled(format!("  {glyph} "), Style::default().fg(col)),
-                    Span::styled(clip_chars(name, 16), Style::default().fg(th.text)),
-                    Span::styled(format!(" {ms}ms"), Style::default().fg(th.muted)),
+                let ms_str = format!("{ms}ms");
+                tool_lines.push(Line::from(vec![
+                    Span::styled(format!(" {glyph} "), Style::default().fg(col)),
+                    Span::styled(format!("{:<18}", clip_chars(name, 18)), val),
+                    Span::styled(ms_str, mut_st),
                 ]));
             }
         }
-        lines.push(Line::raw(""));
-
-        // Keys
-        lines.push(Line::from(Span::styled(
-            "KEYS",
-            Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
-        )));
-        for (k, desc) in [
-            ("Ctrl+L", "cycle skin"),
-            ("Ctrl+B", "toggle sidebar"),
-            ("Ctrl+R", "reasoning"),
-            ("↑ / ↓ ", "prompt history"),
-            ("Esc   ", "interrupt"),
-        ] {
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {k} "), Style::default().fg(th.warn)),
-                Span::styled(desc, Style::default().fg(th.muted)),
-            ]));
-        }
-
-        let panel = Paragraph::new(lines)
-            .block(
+        frame.render_widget(
+            Paragraph::new(tool_lines).block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(th.muted))
-                    .title(Span::styled(
-                        format!(" Inspector ({}) ", th.skin.name()),
-                        Style::default().fg(th.accent),
-                    )),
-            )
-            .wrap(Wrap { trim: true });
-        frame.render_widget(panel, area);
+                    .border_type(BorderType::Rounded)
+                    .border_style(b_st)
+                    .title(Span::styled(format!(" tools · {} ", self.tool_list.len()), head)),
+            ),
+            panels[2],
+        );
     }
 
     fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
@@ -987,127 +1070,185 @@ impl TuiState {
         let area = frame.area();
         let input_height = (self.input.line_count() as u16 + 2).clamp(3, 6);
         let chunks = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Min(3),
+            Constraint::Min(4),
             Constraint::Length(input_height),
+            Constraint::Length(1),
         ])
         .split(area);
 
-        // 1. Top status bar
-        let maze_tag = if self.maze_ready { "maze:ok" } else { "maze:off" };
-        let desktop_tag = if self.desktop_ready { "desk:ok" } else { "desk:off" };
-        let state_tag = if self.busy {
-            let spin = SPINNER[(self.spinner_tick / 3) % SPINNER.len()];
-            let secs = self
-                .busy_since
-                .map(|t| format!(" {:.1}s", t.elapsed().as_secs_f32()))
-                .unwrap_or_default();
-            format!("{spin} {}{secs}", self.status_note)
-        } else {
-            self.status_note.clone()
-        };
-        let ro_tag = if self.read_only { " │ RO" } else { "" };
-        let confirm_tag = if self.confirm_mode { " │ CONFIRM" } else { "" };
-        let status_text = format!(
-            " ◈ ariadne v{VERSION} │ {} │ {} tools{ro_tag}{confirm_tag} │ {maze_tag} {desktop_tag} │ {} │ {state_tag}",
-            self.model,
-            self.tool_list.len(),
-            th.skin.name()
-        );
-        let status = Paragraph::new(status_text).style(
-            Style::default()
-                .bg(th.bar_bg)
-                .fg(th.bar_fg)
-                .add_modifier(Modifier::BOLD),
-        );
-        frame.render_widget(status, chunks[0]);
-
-        // 2. Body: transcript (+ optional live sidebar)
+        // 1. Main body: borderless transcript (+ optional right sidebar matching upstream ui.cpp)
         let (transcript_area, sidebar_area) = if self.sidebar_visible(area.width) {
-            let body = Layout::horizontal([Constraint::Min(50), Constraint::Length(32)])
-                .split(chunks[1]);
+            let body = Layout::horizontal([Constraint::Min(50), Constraint::Length(SIDEBAR_WIDTH)])
+                .split(chunks[0]);
             (body[0], Some(body[1]))
         } else {
-            (chunks[1], None)
+            (chunks[0], None)
         };
 
-        let lines = self.build_lines();
-        let inner_width = transcript_area.width.saturating_sub(2).max(1) as usize;
-        let inner_height = transcript_area.height.saturating_sub(2);
-        let visual_lines: usize = lines
-            .iter()
-            .map(|l| {
-                let w = l.width();
-                if w == 0 { 1 } else { w.div_ceil(inner_width) }
-            })
-            .sum();
-        self.max_scroll = visual_lines.saturating_sub(inner_height as usize) as u16;
-        if self.auto_scroll || self.scroll > self.max_scroll {
-            self.scroll = self.max_scroll;
-        }
-
-        let transcript_title = if !self.auto_scroll {
-            " Transcript (scrolled — PageDown to follow) "
-        } else if self.show_reasoning {
-            " Transcript (reasoning: on) "
+        let is_splash = self.entries.len() == 1 && matches!(self.entries[0], Entry::Welcome);
+        if is_splash {
+            let lines = self.build_splash(transcript_area.width, transcript_area.height);
+            frame.render_widget(Paragraph::new(lines), transcript_area);
         } else {
-            " Transcript "
-        };
-        let transcript = Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(th.muted))
-                    .title(Span::styled(transcript_title, Style::default().fg(th.accent))),
-            )
-            .wrap(Wrap { trim: false })
-            .scroll((self.scroll, 0));
-        frame.render_widget(transcript, transcript_area);
+            let lines = self.build_lines(transcript_area.width.saturating_sub(1) as usize);
+            let inner_width = transcript_area.width.max(1) as usize;
+            let inner_height = transcript_area.height;
+            let visual_lines: usize = lines
+                .iter()
+                .map(|l| {
+                    let w = l.width();
+                    if w == 0 { 1 } else { w.div_ceil(inner_width) }
+                })
+                .sum();
+            self.max_scroll = visual_lines.saturating_sub(inner_height as usize) as u16;
+            if self.auto_scroll || self.scroll > self.max_scroll {
+                self.scroll = self.max_scroll;
+            }
+            let transcript = Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .scroll((self.scroll, 0));
+            frame.render_widget(transcript, transcript_area);
+        }
 
         if let Some(sb) = sidebar_area {
             self.draw_sidebar(frame, sb);
         }
 
-        // 3. Input box
-        let (input_title, input_border) = if let Some(ref req) = self.pending_approval {
+        // 2. Prompt box (rounded, "you" in gold, "◇ ❯ " in hot bold)
+        let (top_right, border_col) = if let Some(ref req) = self.pending_approval {
             (
                 format!(
-                    " Confirm mutating tool '{}' [y/N]: {} ",
+                    " confirm '{}' [y/N]: {} ",
                     req.name,
-                    clip_chars(&req.args, 60)
+                    clip_chars(&req.args, 42)
                 ),
                 th.warn,
             )
         } else if self.busy {
-            let spin = SPINNER[(self.spinner_tick / 3) % SPINNER.len()];
-            (
-                format!(" {spin} Working — Esc / Ctrl+C to interrupt "),
-                th.warn,
-            )
+            (" esc interrupts ".to_owned(), th.dim)
         } else {
-            (
-                " Prompt (Enter send · Shift+Enter newline · /compact · /help) ".to_owned(),
-                th.accent,
-            )
+            (String::new(), th.border)
         };
-        let input_inner_w = chunks[2].width.saturating_sub(2) as usize;
-        let input_inner_h = chunks[2].height.saturating_sub(2) as usize;
+        let b_st = Style::default().fg(border_col);
+        let mut block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(b_st)
+            .title_top(Line::from(Span::styled(
+                " you ",
+                Style::default().fg(th.gold).add_modifier(Modifier::BOLD),
+            )))
+            .title_bottom(
+                Line::from(Span::styled(
+                    " enter send · ↑↓ history · pgup/pgdn scroll · /help ",
+                    Style::default().fg(th.muted),
+                ))
+                .right_aligned(),
+            );
+        if !top_right.is_empty() {
+            block = block.title_top(
+                Line::from(Span::styled(top_right, Style::default().fg(th.warn))).right_aligned(),
+            );
+        }
+
+        let prompt_w = UnicodeWidthStr::width(PROMPT_SYMBOL);
+        let input_inner_w = chunks[1].width.saturating_sub(2 + prompt_w as u16) as usize;
+        let input_inner_h = chunks[1].height.saturating_sub(2) as usize;
         let (cursor_line, cursor_col) = self.input.cursor_line_col();
         let v_scroll = cursor_line.saturating_sub(input_inner_h.saturating_sub(1)) as u16;
         let h_scroll = cursor_col.saturating_sub(input_inner_w.saturating_sub(1)) as u16;
-        let input = Paragraph::new(self.input.text.as_str())
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(input_border))
-                    .title(Span::styled(input_title, Style::default().fg(input_border))),
-            )
-            .scroll((v_scroll, h_scroll));
-        frame.render_widget(input, chunks[2]);
 
-        let cursor_x = chunks[2].x + 1 + (cursor_col as u16).saturating_sub(h_scroll);
-        let cursor_y = chunks[2].y + 1 + (cursor_line as u16).saturating_sub(v_scroll);
+        let mut input_lines = Vec::new();
+        if self.input.text.is_empty() {
+            let ph = if self.busy {
+                "type ahead — wait or press esc"
+            } else {
+                "ask the maze…"
+            };
+            input_lines.push(Line::from(vec![
+                Span::styled(
+                    PROMPT_SYMBOL,
+                    Style::default().fg(th.hot).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    ph,
+                    Style::default().fg(th.muted).add_modifier(Modifier::ITALIC),
+                ),
+            ]));
+        } else {
+            for (i, part) in self.input.text.split('\n').enumerate() {
+                let pfx = if i == 0 { PROMPT_SYMBOL } else { "    " };
+                input_lines.push(Line::from(vec![
+                    Span::styled(
+                        pfx,
+                        Style::default().fg(th.hot).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(part.to_owned(), Style::default().fg(th.user)),
+                ]));
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(input_lines)
+                .block(block)
+                .scroll((v_scroll, h_scroll)),
+            chunks[1],
+        );
+        let cursor_x = chunks[1].x + 1 + prompt_w as u16 + (cursor_col as u16).saturating_sub(h_scroll);
+        let cursor_y = chunks[1].y + 1 + (cursor_line as u16).saturating_sub(v_scroll);
         frame.set_cursor_position(Position::new(cursor_x, cursor_y));
+
+        // 3. Bottom status bar (exact upstream paint_status)
+        let bg = th.bar_bg;
+        let (left_txt, left_st) = if self.busy {
+            if self.status_note.starts_with("tool:") {
+                (
+                    format!("⚙ {}", self.status_note.trim_start_matches("tool:").trim()),
+                    Style::default().fg(th.gold).bg(bg).add_modifier(Modifier::BOLD),
+                )
+            } else if self.turn_chars > 0 {
+                (
+                    format!("✎ answering · {} ch", self.turn_chars),
+                    Style::default().fg(th.hot).bg(bg).add_modifier(Modifier::BOLD),
+                )
+            } else {
+                let (wl, wr) = WINGS[(self.spinner_tick / 4) % WINGS.len()];
+                let verb = VERBS[(self.turns_completed * 7 + self.spinner_tick / 20) % VERBS.len()];
+                (
+                    format!("{wl} {verb} {wr}"),
+                    Style::default().fg(th.title).bg(bg).add_modifier(Modifier::ITALIC),
+                )
+            }
+        } else {
+            (
+                "● ready".to_owned(),
+                Style::default().fg(th.ok).bg(bg).add_modifier(Modifier::BOLD),
+            )
+        };
+        let secs = self
+            .busy_since
+            .map(|t| t.elapsed().as_secs_f32())
+            .unwrap_or(self.last_turn_secs);
+        let ro_seg = if self.read_only { " │ RO" } else { "" };
+        let cf_seg = if self.confirm_mode { " │ CONFIRM" } else { "" };
+        let mid_text = format!(
+            " │ work {secs:.1}s │ turn {} │ {} tools{ro_seg}{cf_seg} │ {}",
+            self.turns_completed,
+            self.tool_list.len(),
+            th.skin.name()
+        );
+        let brand = "⟁ Ariadne";
+        let used = 1 + UnicodeWidthStr::width(left_txt.as_str()) + UnicodeWidthStr::width(mid_text.as_str());
+        let gap = (chunks[2].width as usize)
+            .saturating_sub(used + UnicodeWidthStr::width(brand) + 1);
+        let bar_line = Line::from(vec![
+            Span::styled(" ", Style::default().bg(bg)),
+            Span::styled(left_txt, left_st),
+            Span::styled(mid_text, Style::default().fg(th.bar_fg).bg(bg)),
+            Span::styled(" ".repeat(gap), Style::default().bg(bg)),
+            Span::styled(brand, Style::default().fg(th.muted).bg(bg)),
+            Span::styled(" ", Style::default().bg(bg)),
+        ]);
+        frame.render_widget(Paragraph::new(bar_line).style(Style::default().bg(bg)), chunks[2]);
 
         if self.show_help_modal {
             let mw = area.width.saturating_sub(6).min(72);

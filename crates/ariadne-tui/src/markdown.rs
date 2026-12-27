@@ -46,27 +46,46 @@ impl Skin {
         match self {
             Self::Neural => Theme {
                 skin: self,
-                accent: Color::Cyan,
-                accent_alt: Color::LightBlue,
-                heading: Color::LightCyan,
-                bar_bg: Color::Rgb(24, 38, 56),
-                bar_fg: Color::Rgb(225, 240, 255),
-                code_fg: Color::Rgb(220, 224, 232),
-                code_bg: Color::Rgb(26, 31, 40),
-                kw: Color::Rgb(198, 120, 221),
-                ty: Color::Rgb(229, 192, 123),
-                str_col: Color::Rgb(152, 195, 121),
-                num: Color::Rgb(209, 154, 102),
-                comment: Color::Rgb(105, 118, 136),
-                ok: Color::LightGreen,
-                err: Color::LightRed,
-                warn: Color::Yellow,
-                muted: Color::DarkGray,
-                text: Color::Reset,
-                user: Color::White,
+                // Exact upstream ITERFORM/Ariadne (ui.hpp) default neural palette
+                border: Color::Rgb(0xB0, 0x26, 0xFF),
+                title: Color::Rgb(0xF0, 0x00, 0xFF),
+                dim: Color::Rgb(0x72, 0x00, 0xA8),
+                hot: Color::Rgb(0xFF, 0x4D, 0xFF),
+                label: Color::Rgb(0xC8, 0x00, 0xFF),
+                gold: Color::Rgb(0xFF, 0xBF, 0x00),
+                response: Color::Rgb(0xD0, 0x00, 0xFF),
+                session_label: Color::Rgb(0xFF, 0x66, 0xE8),
+                session_border: Color::Rgb(0x72, 0x00, 0xA8),
+                accent: Color::Rgb(0xDA, 0x70, 0xD6),
+                accent_alt: Color::Rgb(0xC8, 0x00, 0xFF),
+                heading: Color::Rgb(0xF0, 0x00, 0xFF),
+                bar_bg: Color::Rgb(0x10, 0x05, 0x1C),
+                bar_fg: Color::Rgb(0xF2, 0xE9, 0xFF),
+                code_fg: Color::Rgb(0xF2, 0xE9, 0xFF),
+                code_bg: Color::Rgb(0x18, 0x0A, 0x28),
+                kw: Color::Rgb(0xFF, 0x5F, 0xD8),
+                ty: Color::Rgb(0x7F, 0xE3, 0xFF),
+                str_col: Color::Rgb(0xFF, 0xBF, 0x00),
+                num: Color::Rgb(0xFF, 0x9A, 0x57),
+                comment: Color::Rgb(0x72, 0x00, 0xA8),
+                ok: Color::Rgb(0x39, 0xFF, 0xB6),
+                err: Color::Rgb(0xFF, 0x4F, 0x81),
+                warn: Color::Rgb(0xFF, 0xE6, 0x6D),
+                muted: Color::Rgb(0x8A, 0x7A, 0xA8),
+                text: Color::Rgb(0xF2, 0xE9, 0xFF),
+                user: Color::Rgb(0xF2, 0xE9, 0xFF),
             },
             Self::Ember => Theme {
                 skin: self,
+                border: Color::Rgb(229, 83, 75),
+                title: Color::Rgb(255, 130, 100),
+                dim: Color::Rgb(120, 45, 45),
+                hot: Color::Rgb(255, 110, 80),
+                label: Color::Rgb(240, 120, 90),
+                gold: Color::Rgb(255, 195, 80),
+                response: Color::Rgb(229, 83, 75),
+                session_label: Color::Rgb(255, 150, 110),
+                session_border: Color::Rgb(120, 45, 45),
                 accent: Color::Rgb(229, 83, 75),
                 accent_alt: Color::Rgb(240, 165, 80),
                 heading: Color::Rgb(255, 130, 100),
@@ -88,6 +107,15 @@ impl Skin {
             },
             Self::Matrix => Theme {
                 skin: self,
+                border: Color::Rgb(40, 190, 95),
+                title: Color::Rgb(120, 255, 165),
+                dim: Color::Rgb(25, 105, 55),
+                hot: Color::Rgb(80, 255, 150),
+                label: Color::Rgb(60, 230, 120),
+                gold: Color::Rgb(230, 240, 110),
+                response: Color::Rgb(40, 190, 95),
+                session_label: Color::Rgb(120, 255, 165),
+                session_border: Color::Rgb(25, 105, 55),
                 accent: Color::Rgb(60, 230, 120),
                 accent_alt: Color::Rgb(40, 175, 95),
                 heading: Color::Rgb(120, 255, 165),
@@ -109,6 +137,15 @@ impl Skin {
             },
             Self::Mono => Theme {
                 skin: self,
+                border: Color::Gray,
+                title: Color::White,
+                dim: Color::DarkGray,
+                hot: Color::White,
+                label: Color::Gray,
+                gold: Color::White,
+                response: Color::Gray,
+                session_label: Color::White,
+                session_border: Color::DarkGray,
                 accent: Color::White,
                 accent_alt: Color::Gray,
                 heading: Color::White,
@@ -135,6 +172,15 @@ impl Skin {
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub skin: Skin,
+    pub border: Color,
+    pub title: Color,
+    pub dim: Color,
+    pub hot: Color,
+    pub label: Color,
+    pub gold: Color,
+    pub response: Color,
+    pub session_label: Color,
+    pub session_border: Color,
     pub accent: Color,
     pub accent_alt: Color,
     pub heading: Color,
@@ -153,6 +199,47 @@ pub struct Theme {
     pub muted: Color,
     pub text: Color,
     pub user: Color,
+}
+
+fn lerp_rgb(a: Color, b: Color, t: f32) -> Color {
+    match (a, b) {
+        (Color::Rgb(r0, g0, b0), Color::Rgb(r1, g1, b1)) => {
+            let mix = |x: u8, y: u8| -> u8 {
+                (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8
+            };
+            Color::Rgb(mix(r0, r1), mix(g0, g1), mix(b0, b1))
+        }
+        _ => a,
+    }
+}
+
+/// 3-stop horizontal RGB gradient spans (matching upstream `Canvas::gradient` / `tri()`).
+pub fn tri_gradient_spans(
+    text: &str,
+    c0: Color,
+    c1: Color,
+    c2: Color,
+    bold: bool,
+) -> Vec<Span<'static>> {
+    let chars: Vec<char> = text.chars().collect();
+    let last = chars.len().saturating_sub(1).max(1) as f32;
+    chars
+        .into_iter()
+        .enumerate()
+        .map(|(i, ch)| {
+            let t = i as f32 / last;
+            let fg = if t < 0.5 {
+                lerp_rgb(c0, c1, t * 2.0)
+            } else {
+                lerp_rgb(c1, c2, (t - 0.5) * 2.0)
+            };
+            let mut st = Style::default().fg(fg);
+            if bold {
+                st = st.add_modifier(Modifier::BOLD);
+            }
+            Span::styled(ch.to_string(), st)
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
