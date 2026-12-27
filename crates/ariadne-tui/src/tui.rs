@@ -956,10 +956,8 @@ impl TuiState {
                 self.last_metrics = m;
             }
             AgentEvent::MemoryRecalled { chars, summary } => {
-                self.entries.push(Entry::Memory {
-                    chars,
-                    text: summary,
-                });
+                let text = format_maze_memories(&summary).unwrap_or(summary);
+                self.entries.push(Entry::Memory { chars, text });
             }
             AgentEvent::WindowAdjusted { window } => {
                 self.entries.push(Entry::Notice(format!(
@@ -4188,5 +4186,47 @@ mod tests {
 
         let wrapped = format!(r#"{{"memories": {raw}}}"#);
         assert!(format_maze_memories(&wrapped).is_some());
+    }
+
+    #[test]
+    fn memory_recalled_event_formats_large_json_for_display_and_copy() {
+        let padding = "x".repeat(2500);
+        let raw = format!(
+            r#"[{{"id": 71243, "label": "auto:turn:1798359133", "content": "details: {padding}", "similarity": 0.71}}, {{"_hint": "Snippets shown."}}]"#
+        );
+        assert!(raw.len() > 2500);
+
+        let info = RuntimeInfo {
+            desktop_ready: false,
+            maze_ready: true,
+            maze_client: None,
+            catalogue: Arc::new(Catalogue::empty()),
+            mcp_tools: 0,
+            cron_jobs: 0,
+            read_only: false,
+        };
+        let mut st = TuiState::new(
+            "m".to_owned(),
+            "http://x/v1".to_owned(),
+            String::new(),
+            info,
+            vec![],
+            None,
+            std::env::temp_dir().join("ariadne-tui-mem-sessions"),
+            std::env::temp_dir().join("ariadne-tui-mem-cron"),
+            std::env::temp_dir().join("ariadne-tui-mem-gateway"),
+            std::env::temp_dir().join("ariadne-tui-mem-history.txt"),
+            None,
+            false,
+            102_400,
+        );
+        st.apply_agent_event(AgentEvent::MemoryRecalled {
+            chars: raw.len(),
+            summary: raw,
+        });
+        let copied = entry_copy_text(st.entries.last().unwrap()).expect("copy text");
+        assert!(copied.contains("#71243  auto:turn:1798359133  (sim 0.71)"));
+        assert!(!copied.contains("_hint"));
+        assert!(!copied.contains("\"similarity\""));
     }
 }

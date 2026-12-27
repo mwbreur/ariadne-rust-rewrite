@@ -1038,7 +1038,31 @@ $('maze-recall-form').addEventListener('submit', async (e) => {
   const txt = await res.text();
   try {
     const d = JSON.parse(txt);
-    out.textContent = d.result || d.error || txt;
+    let display = d.result || d.error || txt;
+    if (typeof d.result === 'string') {
+      try {
+        const parsed = JSON.parse(d.result.trim());
+        const arr = Array.isArray(parsed) ? parsed : (parsed?.memories || parsed?.results);
+        if (Array.isArray(arr)) {
+          const blocks = arr
+            .filter((it) => it && typeof it === 'object' && !(('_hint' in it) && !('id' in it) && !('content' in it)))
+            .map((it) => {
+              const hdr = [
+                it.id != null ? '#' + it.id : '',
+                it.label ? String(it.label).trim() : '',
+                typeof it.similarity === 'number' ? `(sim ${it.similarity.toFixed(2)})` : '',
+              ].filter(Boolean).join('  ');
+              const body = String(it.content || '')
+                .split('\n').map(s => s.trim()).filter(Boolean).join(' · ')
+                .slice(0, 180);
+              return body ? `${hdr}\n${body}` : hdr;
+            })
+            .filter(Boolean);
+          if (blocks.length) display = blocks.join('\n\n');
+        }
+      } catch {}
+    }
+    out.textContent = display;
   } catch { out.textContent = txt; }
 });
 

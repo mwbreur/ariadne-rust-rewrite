@@ -360,7 +360,7 @@ impl Agent {
         {
             sink(AgentEvent::MemoryRecalled {
                 chars: ctx.len(),
-                summary: ctx.chars().take(2000).collect(),
+                summary: ctx.clone(),
             });
             format!("<memory-context>\n{ctx}\n</memory-context>\n\n{prompt}")
         } else {
