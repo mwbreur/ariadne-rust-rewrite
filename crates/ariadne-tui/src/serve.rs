@@ -12,9 +12,13 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ariadne_agent::{AgentEvent, RunOutcome, probe_models_endpoint};
-use ariadne_core::{AriadneHome, Config, Logbook, Message, list_sessions, load_session};
+use ariadne_core::{
+    AriadneHome, Config, Logbook, Message, Session, derive_title, list_sessions, load_session,
+    new_session_id, now_unix, save_session, validate_session_id,
+};
 use ariadne_cron::JobStore;
 use ariadne_gateway::DeviceStore;
+use ariadne_know::Catalogue;
 use ariadne_learn::{Ledger, RecordKind};
 use ariadne_tools::MazeClient;
 use serde_json::{Value, json};
@@ -331,6 +335,19 @@ fn handle_conn(
                 })
                 .collect();
             let cron_list = JobStore::new(home.cron()).list(true).unwrap_or_default();
+            let skills_list: Vec<Value> = info
+                .catalogue
+                .cards()
+                .iter()
+                .map(|c| {
+                    json!({
+                        "name": c.name,
+                        "description": c.description,
+                        "tags": c.tags,
+                        "triggers": c.triggers,
+                    })
+                })
+                .collect();
             let mut tool_names: Vec<&str> = reg.names();
             tool_names.push("delegate_task");
             tool_names.sort_unstable();
@@ -347,6 +364,7 @@ fn handle_conn(
                     "tools": tool_names.len(),
                     "tool_names": tool_names,
                     "skills": info.catalogue.len(),
+                    "skills_list": skills_list,
                     "cron_jobs": info.cron_jobs,
                     "cron_list": cron_list,
                     "devices": devs,
@@ -577,6 +595,26 @@ fn handle_conn(
                 Err(e) => write_json(&mut stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
             }
         }
+        ("POST", "/api/skills/route") => {
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": "invalid JSON" }));
+                return;
+            };
+            let prompt = body.get("prompt").and_then(Value::as_str).unwrap_or("").trim();
+            let limit = body.get("limit").and_then(Value::as_u64).unwrap_or(5).clamp(1, 20) as usize;
+            let priors = Ledger::load_readonly(&home.learn())
+                .map(|s| s.priors())
+                .unwrap_or_default();
+            let hits = Catalogue::load_dir(&home.skills()).route(prompt, limit, &priors);
+            write_json(&mut stream, "200 OK", &json!({ "hits": hits }));
+        }
+        ("GET", p) if p.starts_with("/api/skills/view/") => {
+            let name = p.trim_start_matches("/api/skills/view/");
+            match Catalogue::load_dir(&home.skills()).view(name, None) {
+                Ok(content) => write_json(&mut stream, "200 OK", &json!({ "name": name, "content": content })),
+                Err(e) => write_json(&mut stream, "404 Not Found", &json!({ "error": e })),
+            }
+        }
         ("GET", "/v1/models") => {
             write_json(
                 &mut stream,
@@ -623,6 +661,7 @@ fn handle_conn(
                 agent.restore_transcript(history);
             }
             let stream_mode = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+            let save_flag = body.get("save_session").and_then(Value::as_bool).unwrap_or(false);
             logbook.info(
                 "serve",
                 &format!("POST /v1/chat/completions stream={stream_mode} prompt_bytes={}", prompt.len()),
@@ -642,6 +681,15 @@ fn handle_conn(
                 let outcome = agent.run(&prompt, &mut |ev| match ev {
                     AgentEvent::Content(chunk) => {
                         let line = format_sse_chunk(&req_id, &cfg.model.name, Some(&chunk), None);
+                        let _ = stream.write_all(line.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    AgentEvent::Reasoning(chunk) => {
+                        let line = format_sse_event(
+                            &req_id,
+                            &cfg.model.name,
+                            json!({ "type": "reasoning", "text": chunk }),
+                        );
                         let _ = stream.write_all(line.as_bytes());
                         let _ = stream.flush();
                     }
@@ -666,6 +714,9 @@ fn handle_conn(
                     }
                     _ => {}
                 });
+                if save_flag {
+                    maybe_save_session(&home, &cfg, &body, agent.transcript());
+                }
                 let fr = if outcome == RunOutcome::Finished { "stop" } else { "length" };
                 let end_chunk = format_sse_chunk(&req_id, &cfg.model.name, None, Some(fr));
                 let _ = stream.write_all(end_chunk.as_bytes());
@@ -681,6 +732,9 @@ fn handle_conn(
                 AgentEvent::Error(e) => last_err = Some(e),
                 _ => {}
             });
+            if save_flag {
+                maybe_save_session(&home, &cfg, &body, agent.transcript());
+            }
             if matches!(outcome, RunOutcome::Failed) {
                 write_json(
                     &mut stream,
@@ -713,6 +767,27 @@ fn handle_conn(
             );
         }
     }
+}
+
+fn maybe_save_session(home: &AriadneHome, cfg: &Config, body: &Value, messages: &[Message]) {
+    let id = body
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| validate_session_id(s).is_ok())
+        .map_or_else(new_session_id, str::to_owned);
+    let now = now_unix();
+    let created = load_session(&home.sessions(), &id)
+        .map(|s| s.created_unix)
+        .unwrap_or(now);
+    let session = Session {
+        id,
+        created_unix: created,
+        updated_unix: now,
+        model: cfg.model.name.clone(),
+        title: derive_title(messages),
+        messages: messages.to_vec(),
+    };
+    let _ = save_session(&home.sessions(), &session);
 }
 
 /// Run the HTTP server until killed.
@@ -1094,6 +1169,66 @@ mod tests {
         );
         assert!(cmp_resp.starts_with("HTTP/1.1 200 OK"));
         assert!(cmp_resp.contains("\"seq\":1"));
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&home_dir);
+    }
+
+    #[test]
+    fn api_skills_route_and_view_work() {
+        let mut cfg = Config::default();
+        cfg.memory.mazemaker_url.clear();
+        cfg.desktop.enabled = false;
+        let home_dir = std::env::temp_dir().join(format!(
+            "ariadne-serve-skill-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home_dir);
+        let home = Arc::new(AriadneHome::new(&home_dir));
+        let sdir = home.skills().join("ops-demo");
+        std::fs::create_dir_all(&sdir).unwrap();
+        std::fs::write(
+            sdir.join("SKILL.md"),
+            "---\nname: ops-demo\ndescription: Demo ops\ntriggers: [check pods]\n---\nHello ops!\n",
+        )
+        .unwrap();
+
+        let cfg = Arc::new(cfg);
+        let key = Arc::new("sk".to_owned());
+        let devices = Arc::new(DeviceStore::new(home.gateway()));
+        let logbook = Arc::new(Logbook::default_at(&home.logs()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (s, _) = listener.accept().unwrap();
+                handle_conn(
+                    s,
+                    Arc::clone(&home),
+                    Arc::clone(&cfg),
+                    Arc::clone(&key),
+                    Arc::clone(&devices),
+                    Arc::clone(&logbook),
+                );
+            }
+        });
+
+        let rbody = r#"{"prompt":"please check pods","limit":3}"#;
+        let rreq = format!(
+            "POST /api/skills/route HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer sk\r\nContent-Length: {}\r\n\r\n{rbody}",
+            rbody.len()
+        );
+        let rresp = send_raw(addr, &rreq);
+        assert!(rresp.starts_with("HTTP/1.1 200 OK"));
+        assert!(rresp.contains("ops-demo"));
+
+        let vresp = send_raw(
+            addr,
+            "GET /api/skills/view/ops-demo HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer sk\r\n\r\n",
+        );
+        assert!(vresp.starts_with("HTTP/1.1 200 OK"));
+        assert!(vresp.contains("Hello ops!"));
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&home_dir);

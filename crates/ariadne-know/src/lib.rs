@@ -206,26 +206,21 @@ impl Catalogue {
                         .cloned()
                         .unwrap_or(fallback_name);
                     let description = fm.get("description").cloned().unwrap_or_default();
-                    let tags: Vec<String> = fm
-                        .get("tags")
-                        .map(|s| {
-                            s.split(',')
-                                .map(str::trim)
-                                .filter(|t| !t.is_empty())
-                                .map(str::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let triggers: Vec<String> = fm
-                        .get("triggers")
-                        .map(|s| {
-                            s.split(',')
-                                .map(str::trim)
-                                .filter(|t| !t.is_empty())
-                                .map(str::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let parse_list = |key: &str| -> Vec<String> {
+                        fm.get(key)
+                            .map(|s| {
+                                s.trim()
+                                    .trim_start_matches('[')
+                                    .trim_end_matches(']')
+                                    .split(',')
+                                    .map(|t| unquote(t.trim()))
+                                    .filter(|t| !t.is_empty())
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let tags = parse_list("tags");
+                    let triggers = parse_list("triggers");
                     cards.push(SkillCard {
                         name,
                         description,
