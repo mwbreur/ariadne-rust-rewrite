@@ -5,10 +5,10 @@ All notable changes to `ariadne-rust-rewrite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.3.0] - 2026-12-27
 
 ### Added
-- **App logo & Windows icon**: generated Ariadne obsidian/cyan/gold labyrinth icon (`assets/ariadne.png`, `assets/ariadne-128.png`, multi-resolution `assets/ariadne.ico`), embedded into `ariadne.exe` on Windows via `winresource` (`crates/ariadne-tui/build.rs`), and added matching inline SVG favicon/header emblem in Web Mission Control (`dashboard.html`).
+- **Official ITERFORM Ariadne app logo & Windows icon**: bundled the ITERFORM Ariadne logo (`assets/ariadne.png`, `assets/ariadne-128.png`, multi-resolution `assets/ariadne.ico`), embedded into `ariadne.exe` on Windows via `winresource` (`crates/ariadne-tui/build.rs`), and embedded as favicon/header emblem in Web Mission Control (`dashboard.html`).
 - **One-step Web Mission Control launching**: added `/web [port]` slash command inside the TUI (spawns server in background thread with free-port fallback and opens default browser), `ariadne web [ADDR|PORT]` CLI subcommand, and `--open` flag on `--serve`.
 - **Separate non-blocking macOS workflow**: added `.github/workflows/macos.yml` (runs independently on `v*` tags and `workflow_dispatch`, attaching `ariadne-macos-aarch64` without delaying Windows or Linux CI/releases).
 - **Documentation**: refreshed `README.md` with upstream-inspired layout, Rust branding, architecture Mermaid diagram, highlights, and quick-start guide.
