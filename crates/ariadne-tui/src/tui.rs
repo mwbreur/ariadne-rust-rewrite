@@ -177,8 +177,11 @@ enum Entry {
     User { text: String, clock: String },
     Assistant { text: String, ms: u64 },
     Reasoning { text: String, ms: u64, resolved: bool },
-    ToolCall { name: String, args: String },
-    ToolResult { name: String, ok: bool, output: String },
+    Tool {
+        name: String,
+        args: String,
+        result: Option<(bool, String, u64)>,
+    },
     Notice(String),
     Error(String),
 }
@@ -541,7 +544,7 @@ impl TuiState {
             busy_since: None,
             turn_chars: 0,
             spinner_tick: 0,
-            show_reasoning: false,
+            show_reasoning: true,
             show_help_modal: false,
             tab: Tab::Chat,
             opt_sel: 0,
@@ -632,12 +635,14 @@ impl TuiState {
                         out.push_str(&format!("> *Thinking:* {text}\n\n"));
                     }
                 }
-                Entry::ToolCall { name, args } => {
+                Entry::Tool { name, args, result } => {
                     out.push_str(&format!("- **call `{name}`** `{args}`\n"));
-                }
-                Entry::ToolResult { name, ok, output } => {
-                    let badge = if *ok { "ok" } else { "err" };
-                    out.push_str(&format!("  - `{badge}` `{name}`: {output}\n\n"));
+                    if let Some((ok, output, _)) = result {
+                        let badge = if *ok { "ok" } else { "err" };
+                        out.push_str(&format!("  - `{badge}` `{name}`: {output}\n\n"));
+                    } else {
+                        out.push('\n');
+                    }
                 }
                 Entry::Notice(t) => out.push_str(&format!("*{t}*\n\n")),
                 Entry::Error(t) => out.push_str(&format!("**Error:** {t}\n\n")),
@@ -695,7 +700,11 @@ impl TuiState {
             AgentEvent::ToolCall { name, arguments, .. } => {
                 self.tool_started_at = Some(Instant::now());
                 let summary = summarize_tool_args(&name, &arguments);
-                self.entries.push(Entry::ToolCall { name, args: summary });
+                self.entries.push(Entry::Tool {
+                    name,
+                    args: summary,
+                    result: None,
+                });
             }
             AgentEvent::ToolResult { name, ok, output, .. } => {
                 let ms = self
@@ -720,7 +729,17 @@ impl TuiState {
                     });
                 }
                 let summary = summarize_tool_result(&name, ok, &output);
-                self.entries.push(Entry::ToolResult { name, ok, output: summary });
+                if let Some(Entry::Tool { result, .. }) = self.entries.iter_mut().rev().find(|e| {
+                    matches!(e, Entry::Tool { name: n, result: None, .. } if n == &name)
+                }) {
+                    *result = Some((ok, summary, ms));
+                } else {
+                    self.entries.push(Entry::Tool {
+                        name,
+                        args: String::new(),
+                        result: Some((ok, summary, ms)),
+                    });
+                }
             }
             AgentEvent::Retry { attempt, wait_ms, reason } => {
                 self.entries.push(Entry::Notice(format!(
@@ -1026,25 +1045,91 @@ impl TuiState {
                     )));
                     lines.push(Line::raw(""));
                 }
-                Entry::ToolCall { name, args } => {
-                    lines.push(Line::from(vec![
-                        Span::styled("  ⚙ ", Style::default().fg(th.gold)),
-                        Span::styled(
-                            format!("{name} "),
-                            Style::default().fg(th.warn).add_modifier(Modifier::BOLD),
+                Entry::Tool { name, args, result } => {
+                    let border_col = match result {
+                        Some((false, _, _)) => th.err,
+                        None => th.accent,
+                        Some((true, _, _)) => th.dim,
+                    };
+                    let b_st = Style::default().fg(border_col);
+                    let (status_txt, status_st) = match result {
+                        None => ("… running".to_owned(), Style::default().fg(th.hot)),
+                        Some((true, _, ms)) => (
+                            if *ms > 0 {
+                                format!("✓ {}", fmt_ms(*ms))
+                            } else {
+                                "✓ done".to_owned()
+                            },
+                            Style::default().fg(th.ok),
                         ),
-                        Span::styled(args.clone(), Style::default().fg(th.muted)),
-                    ]));
-                }
-                Entry::ToolResult { name, ok, output } => {
-                    let (glyph, color) = if *ok { ("✓", th.ok) } else { ("✗", th.err) };
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            format!("  {glyph} {name} "),
-                            Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        Some((false, _, ms)) => (
+                            if *ms > 0 {
+                                format!("✗ {}", fmt_ms(*ms))
+                            } else {
+                                "✗ failed".to_owned()
+                            },
+                            Style::default().fg(th.err),
                         ),
-                        Span::styled(output.clone(), Style::default().fg(th.muted)),
+                    };
+                    let status_w = UnicodeWidthStr::width(status_txt.as_str());
+                    let max_name_w = box_w.saturating_sub(status_w + 9).max(1);
+                    let shown_name = clip_chars(name, max_name_w);
+                    let name_w = UnicodeWidthStr::width(shown_name.as_str());
+                    let fill = box_w.saturating_sub(name_w + status_w + 8);
+                    lines.push(Line::from(vec![
+                        Span::styled("┌ ", b_st),
+                        Span::styled("▸", Style::default().fg(th.gold).add_modifier(Modifier::BOLD)),
+                        Span::raw(" "),
+                        Span::styled(
+                            shown_name,
+                            Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(format!(" {} ", "─".repeat(fill)), b_st),
+                        Span::styled(status_txt, status_st),
+                        Span::styled(" ┐", b_st),
                     ]));
+                    let inner_w = box_w.saturating_sub(4).max(1);
+                    if !args.is_empty() {
+                        for part in args.split('\n') {
+                            for (mut row_spans, row_w) in wrap_spans_to_width(
+                                vec![Span::styled(part.to_owned(), Style::default().fg(th.muted))],
+                                inner_w,
+                            ) {
+                                let pad = inner_w.saturating_sub(row_w);
+                                row_spans.insert(0, Span::styled("│ ", b_st));
+                                if pad > 0 {
+                                    row_spans.push(Span::raw(" ".repeat(pad)));
+                                }
+                                row_spans.push(Span::styled(" │", b_st));
+                                lines.push(Line::from(row_spans));
+                            }
+                        }
+                    }
+                    let (res_line, res_col) = match result {
+                        Some((ok, output, _)) => (
+                            format!("◂ {output}"),
+                            if *ok { th.text } else { th.err },
+                        ),
+                        None => ("◂ …".to_owned(), th.muted),
+                    };
+                    for part in res_line.split('\n') {
+                        for (mut row_spans, row_w) in wrap_spans_to_width(
+                            vec![Span::styled(part.to_owned(), Style::default().fg(res_col))],
+                            inner_w,
+                        ) {
+                            let pad = inner_w.saturating_sub(row_w);
+                            row_spans.insert(0, Span::styled("│ ", b_st));
+                            if pad > 0 {
+                                row_spans.push(Span::raw(" ".repeat(pad)));
+                            }
+                            row_spans.push(Span::styled(" │", b_st));
+                            lines.push(Line::from(row_spans));
+                        }
+                    }
+                    lines.push(Line::from(Span::styled(
+                        format!("└{}┘", "─".repeat(box_w.saturating_sub(2))),
+                        b_st,
+                    )));
                     lines.push(Line::raw(""));
                 }
                 Entry::Notice(text) => {
@@ -2810,13 +2895,27 @@ fn handle_key(
                     }
                     SlashCmd::Maze(query) => {
                         if let Some(ref client) = state.maze_client {
-                            state.entries.push(Entry::ToolCall {
-                                name: "mazemaker_recall".to_owned(),
-                                args: format!("\"{}\"", clip_chars(&query, 100)),
-                            });
+                            let args_summary = format!("\"{}\"", clip_chars(&query, 100));
+                            let started = Instant::now();
                             match client.call_tool("mazemaker_recall", json!({ "query": query, "limit": 5 })) {
-                                Ok(out) => state.entries.push(Entry::Assistant { text: out, ms: 0 }),
-                                Err(e) => state.entries.push(Entry::Error(e)),
+                                Ok(out) => {
+                                    let ms = started.elapsed().as_millis() as u64;
+                                    state.entries.push(Entry::Tool {
+                                        name: "mazemaker_recall".to_owned(),
+                                        args: args_summary,
+                                        result: Some((true, format!("{} chars", out.len()), ms)),
+                                    });
+                                    state.entries.push(Entry::Assistant { text: out, ms });
+                                }
+                                Err(e) => {
+                                    let ms = started.elapsed().as_millis() as u64;
+                                    state.entries.push(Entry::Tool {
+                                        name: "mazemaker_recall".to_owned(),
+                                        args: args_summary,
+                                        result: Some((false, e.clone(), ms)),
+                                    });
+                                    state.entries.push(Entry::Error(e));
+                                }
                             }
                             state.auto_scroll = true;
                         } else {
@@ -3001,6 +3100,11 @@ mod tests {
             ms: 482,
             resolved: true,
         });
+        st.entries.push(Entry::Tool {
+            name: "run_terminal".to_owned(),
+            args: "echo hi".to_owned(),
+            result: Some((true, "exit 0".to_owned(), 120)),
+        });
         st.entries.push(Entry::Assistant {
             text: "hello!".to_owned(),
             ms: 2300,
@@ -3011,7 +3115,7 @@ mod tests {
         assert!(md.contains("## Ariadne\n\nhello!"));
         assert_eq!(st.last_assistant_text(), Some("hello!"));
 
-        st.show_reasoning = true;
+        assert!(st.show_reasoning);
         for w in [40usize, 80, 110] {
             let lines = st.build_lines(w);
             let card: Vec<&Line<'static>> = lines
@@ -3019,12 +3123,14 @@ mod tests {
                 .filter(|l| {
                     let s: String = l.spans.iter().map(|sp| sp.content.as_ref()).collect();
                     s.starts_with('╭')
+                        || s.starts_with('┌')
                         || s.starts_with('│')
                         || s.starts_with('┆')
                         || s.starts_with('╰')
+                        || s.starts_with('└')
                 })
                 .collect();
-            assert!(card.len() >= 9);
+            assert!(card.len() >= 13);
             for line in card {
                 assert_eq!(line.width(), w, "width mismatch at box_w={w}");
             }
@@ -3069,9 +3175,9 @@ mod tests {
         assert_eq!(st.tab, Tab::Agents);
         handle_key(press(KeyCode::F(4)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
         assert_eq!(st.tab, Tab::Options);
-        assert!(!st.show_reasoning);
-        handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
         assert!(st.show_reasoning);
+        handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert!(!st.show_reasoning);
         handle_key(press(KeyCode::F(1)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
         assert_eq!(st.tab, Tab::Chat);
     }
