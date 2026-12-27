@@ -6,9 +6,9 @@
 <title>Ariadne Mission Control</title>
 <style>
   :root {
-    --bg: #070b14;
-    --panel: rgba(15, 23, 42, 0.88);
-    --border: rgba(94, 234, 212, 0.22);
+    --bg: #050811;
+    --panel: rgba(13, 20, 38, 0.88);
+    --border: rgba(34, 211, 238, 0.22);
     --accent: #22d3ee;
     --accent2: #a78bfa;
     --ok: #34d399;
@@ -24,8 +24,8 @@
     margin: 0;
     font-family: var(--sans);
     background:
-      radial-gradient(circle at 12% 10%, rgba(34, 211, 238, 0.14), transparent 36%),
-      radial-gradient(circle at 88% 85%, rgba(167, 139, 250, 0.14), transparent 36%),
+      radial-gradient(circle at 12% 8%, rgba(34, 211, 238, 0.16), transparent 36%),
+      radial-gradient(circle at 88% 88%, rgba(167, 139, 250, 0.16), transparent 36%),
       var(--bg);
     color: var(--text);
     min-height: 100vh;
@@ -35,111 +35,107 @@
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 16px 24px;
+    gap: 10px;
+    padding: 14px 22px;
     border-bottom: 1px solid var(--border);
-    background: rgba(7, 11, 20, 0.82);
-    backdrop-filter: blur(12px);
+    background: rgba(5, 8, 17, 0.86);
+    backdrop-filter: blur(14px);
     position: sticky;
     top: 0;
-    z-index: 10;
+    z-index: 20;
   }
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    font-weight: 700;
-    letter-spacing: 0.04em;
-    font-size: 1.05rem;
-  }
-  .brand .glyph { color: var(--accent); font-size: 1.3rem; }
-  .badges { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: 0.05em; font-size: 1rem; }
+  .brand .glyph { color: var(--accent); font-size: 1.35rem; }
+  .badges { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
   .badge {
     font-family: var(--mono);
-    font-size: 0.74rem;
+    font-size: 0.72rem;
     padding: 4px 10px;
     border-radius: 999px;
     border: 1px solid var(--border);
-    background: rgba(15, 23, 42, 0.7);
+    background: rgba(15, 23, 42, 0.75);
     color: var(--muted);
   }
-  .badge.ok { color: var(--ok); border-color: rgba(52, 211, 153, 0.4); }
-  .badge.warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.4); }
-  .auth-bar { display: flex; gap: 8px; align-items: center; }
+  .badge.ok { color: var(--ok); border-color: rgba(52, 211, 153, 0.45); }
+  .badge.warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.45); }
+  .badge.err { color: var(--err); border-color: rgba(251, 113, 133, 0.45); }
+  .auth-bar { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; }
   input, textarea, button {
     font: inherit;
     color: var(--text);
-    background: rgba(2, 6, 23, 0.7);
+    background: rgba(2, 6, 23, 0.72);
     border: 1px solid var(--border);
     border-radius: 8px;
-    padding: 8px 10px;
+    padding: 7px 10px;
     outline: none;
   }
   input:focus, textarea:focus { border-color: var(--accent); }
   button {
     cursor: pointer;
     font-weight: 600;
+    font-size: 0.82rem;
     background: linear-gradient(135deg, rgba(34, 211, 238, 0.2), rgba(167, 139, 250, 0.2));
     transition: transform 0.08s ease, border-color 0.15s ease;
   }
   button:hover { border-color: var(--accent); }
   button:active { transform: translateY(1px); }
+  button.mini { padding: 3px 8px; font-size: 0.72rem; border-radius: 6px; }
+  button.danger { border-color: rgba(251, 113, 133, 0.4); color: var(--err); }
   main {
-    max-width: 1320px;
+    max-width: 1400px;
     margin: 0 auto;
-    padding: 20px 24px 36px;
+    padding: 18px 22px 36px;
     display: grid;
-    grid-template-columns: 1.2fr 0.8fr;
-    gap: 18px;
+    grid-template-columns: 1.25fr 0.75fr;
+    gap: 16px;
   }
-  @media (max-width: 960px) { main { grid-template-columns: 1fr; } }
+  @media (max-width: 980px) { main { grid-template-columns: 1fr; } }
   .card {
     background: var(--panel);
     border: 1px solid var(--border);
     border-radius: 14px;
-    padding: 16px 18px;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+    padding: 14px 16px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.38);
   }
   .card h2 {
-    margin: 0 0 12px;
-    font-size: 0.8rem;
+    margin: 0 0 10px;
+    font-size: 0.76rem;
     letter-spacing: 0.12em;
     text-transform: uppercase;
     color: var(--accent);
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 8px;
   }
   .stats {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
     gap: 10px;
-    margin-bottom: 18px;
     grid-column: 1 / -1;
   }
   .stat {
     background: var(--panel);
     border: 1px solid var(--border);
     border-radius: 12px;
-    padding: 12px 14px;
+    padding: 11px 14px;
   }
-  .stat .k { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; }
-  .stat .v { font-family: var(--mono); font-size: 1.35rem; font-weight: 700; margin-top: 4px; }
+  .stat .k { font-size: 0.7rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; }
+  .stat .v { font-family: var(--mono); font-size: 1.32rem; font-weight: 700; margin-top: 3px; }
   .chat-log {
-    height: 410px;
+    height: 460px;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
     gap: 10px;
     padding-right: 4px;
-    margin-bottom: 12px;
+    margin-bottom: 10px;
   }
   .msg {
     padding: 10px 13px;
-    border-radius: 10px;
-    font-size: 0.92rem;
-    line-height: 1.48;
-    white-space: pre-wrap;
+    border-radius: 11px;
+    font-size: 0.91rem;
+    line-height: 1.5;
     word-break: break-word;
   }
   .msg.user {
@@ -147,39 +143,135 @@
     max-width: 82%;
     background: rgba(34, 211, 238, 0.16);
     border: 1px solid rgba(34, 211, 238, 0.35);
+    white-space: pre-wrap;
   }
   .msg.assistant {
     align-self: flex-start;
-    max-width: 92%;
+    max-width: 94%;
     background: rgba(15, 23, 42, 0.95);
     border: 1px solid rgba(148, 163, 184, 0.25);
-    font-family: var(--sans);
   }
   .msg.err { border-color: rgba(251, 113, 133, 0.5); color: var(--err); }
+  .msg h3, .msg h4 { margin: 8px 0 4px; color: var(--accent); }
+  .msg p { margin: 4px 0; }
+  .msg ul { margin: 4px 0; padding-left: 18px; }
+  .msg code.inline {
+    font-family: var(--mono);
+    font-size: 0.82rem;
+    background: rgba(34, 211, 238, 0.12);
+    padding: 1px 5px;
+    border-radius: 4px;
+    color: #a5f3fc;
+  }
+  .code-wrap {
+    position: relative;
+    margin: 8px 0;
+    background: #020617;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .code-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 4px 10px;
+    font-family: var(--mono);
+    font-size: 0.68rem;
+    color: var(--muted);
+    background: rgba(15, 23, 42, 0.85);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+  }
+  .code-wrap pre {
+    margin: 0;
+    padding: 10px;
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 0.8rem;
+    line-height: 1.45;
+  }
+  .tool-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 7px; }
+  .pill {
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid rgba(251, 191, 36, 0.4);
+    color: var(--warn);
+    background: rgba(251, 191, 36, 0.08);
+  }
+  .pill.ok { color: var(--ok); border-color: rgba(52, 211, 153, 0.45); background: rgba(52, 211, 153, 0.08); }
+  .pill.err { color: var(--err); border-color: rgba(251, 113, 133, 0.45); background: rgba(251, 113, 133, 0.08); }
   .chat-form { display: flex; gap: 8px; }
-  .chat-form textarea { flex: 1; resize: none; height: 46px; font-family: var(--sans); }
-  .stack { display: flex; flex-direction: column; gap: 16px; }
-  ul.list { list-style: none; padding: 0; margin: 0; font-family: var(--mono); font-size: 0.78rem; }
+  .chat-form textarea { flex: 1; resize: none; height: 48px; }
+  .stack { display: flex; flex-direction: column; gap: 14px; }
+  ul.list { list-style: none; padding: 0; margin: 0; font-family: var(--mono); font-size: 0.76rem; }
   ul.list li {
     padding: 6px 0;
     border-bottom: 1px dashed rgba(148, 163, 184, 0.18);
     display: flex;
     justify-content: space-between;
+    align-items: center;
     gap: 8px;
   }
   ul.list li:last-child { border-bottom: none; }
+  ul.list li.click { cursor: pointer; }
+  ul.list li.click:hover { color: var(--accent); }
+  .chips { display: flex; flex-wrap: wrap; gap: 5px; }
+  .chip {
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: rgba(167, 139, 250, 0.1);
+    border: 1px solid rgba(167, 139, 250, 0.3);
+    color: #ddd6fe;
+  }
+  .inline-form { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+  .inline-form input { flex: 1; min-width: 90px; padding: 5px 8px; font-size: 0.76rem; }
+  .token-banner {
+    margin-top: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(52, 211, 153, 0.12);
+    border: 1px solid rgba(52, 211, 153, 0.4);
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    word-break: break-all;
+    display: none;
+  }
   .log-box {
     font-family: var(--mono);
-    font-size: 0.73rem;
+    font-size: 0.71rem;
     line-height: 1.45;
-    max-height: 190px;
+    max-height: 165px;
     overflow-y: auto;
     color: var(--muted);
     background: rgba(2, 6, 23, 0.65);
     border-radius: 8px;
-    padding: 10px;
+    padding: 9px;
     white-space: pre-wrap;
     word-break: break-word;
+  }
+  .modal-bg {
+    position: fixed;
+    inset: 0;
+    background: rgba(2, 6, 23, 0.8);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 50;
+    padding: 20px;
+  }
+  .modal {
+    max-width: 760px;
+    width: 100%;
+    max-height: 82vh;
+    overflow-y: auto;
+    background: #0b1224;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 18px 20px;
   }
   .muted { color: var(--muted); }
   .ok-txt { color: var(--ok); }
@@ -195,12 +287,14 @@
   </div>
   <div class="badges">
     <span id="b-model" class="badge">model: …</span>
+    <span id="b-llm-ms" class="badge">llm: …</span>
     <span id="b-maze" class="badge">maze: …</span>
     <span id="b-desk" class="badge">desk: …</span>
-    <span id="b-ro" class="badge" style="display:none">READ-ONLY</span>
+    <span id="b-ro" class="badge warn" style="display:none">READ-ONLY</span>
   </div>
   <div class="auth-bar">
-    <input id="token" type="password" placeholder="Bearer token (optional)" size="22">
+    <input id="token" type="password" placeholder="Bearer token (optional)" size="20">
+    <button id="btn-doctor" type="button">Doctor</button>
     <button id="refresh" type="button">Refresh</button>
   </div>
 </header>
@@ -215,26 +309,49 @@
     <div class="stat"><div class="k">Sessions</div><div id="s-sess" class="v">–</div></div>
   </section>
 
-  <section class="card">
-    <h2><span>Live Streaming Chat</span><span id="chat-state" class="muted">idle</span></h2>
-    <div id="chat-log" class="chat-log">
-      <div class="msg assistant">Connected to Ariadne Mission Control. Send a prompt below to stream from <code>/v1/chat/completions</code>.</div>
-    </div>
-    <form id="chat-form" class="chat-form">
-      <textarea id="prompt" placeholder="Ask Ariadne anything… (Enter to send, Shift+Enter for newline)"></textarea>
-      <button type="submit">Send</button>
-    </form>
-  </section>
-
   <div class="stack">
     <section class="card">
-      <h2><span>Recent Sessions</span></h2>
-      <ul id="sessions" class="list"><li class="muted">Loading…</li></ul>
+      <h2><span>Live Streaming Chat</span><span id="chat-state" class="muted">idle</span></h2>
+      <div id="chat-log" class="chat-log">
+        <div class="msg assistant">Connected to <strong>Ariadne Mission Control</strong>. Prompts stream live with tool-call pills and Markdown rendering.</div>
+      </div>
+      <form id="chat-form" class="chat-form">
+        <textarea id="prompt" placeholder="Ask Ariadne anything… (Enter send, Shift+Enter newline)"></textarea>
+        <button type="submit">Send</button>
+      </form>
     </section>
 
     <section class="card">
-      <h2><span>Paired Gateway Devices</span></h2>
+      <h2><span>Active Tools</span><span id="tools-count" class="muted">0</span></h2>
+      <div id="tool-chips" class="chips"><span class="muted">Loading…</span></div>
+    </section>
+  </div>
+
+  <div class="stack">
+    <section class="card">
+      <h2><span>Cron Jobs</span></h2>
+      <ul id="cron-list" class="list"><li class="muted">Loading…</li></ul>
+      <form id="cron-form" class="inline-form">
+        <input id="cron-name" placeholder="name" required>
+        <input id="cron-sched" placeholder="every:300" required>
+        <input id="cron-prompt" placeholder="prompt" required>
+        <button class="mini" type="submit">+ Add</button>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2><span>Gateway Devices</span></h2>
       <ul id="devices" class="list"><li class="muted">Loading…</li></ul>
+      <form id="pair-form" class="inline-form">
+        <input id="pair-name" placeholder="device name" required>
+        <button class="mini" type="submit">+ Pair</button>
+      </form>
+      <div id="pair-token" class="token-banner"></div>
+    </section>
+
+    <section class="card">
+      <h2><span>Recent Sessions (click to view)</span></h2>
+      <ul id="sessions" class="list"><li class="muted">Loading…</li></ul>
     </section>
 
     <section class="card">
@@ -243,6 +360,16 @@
     </section>
   </div>
 </main>
+
+<div id="modal-bg" class="modal-bg">
+  <div class="modal">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <strong id="modal-title" style="color:var(--accent)">Session</strong>
+      <button id="modal-close" class="mini" type="button">Close</button>
+    </div>
+    <div id="modal-body" class="stack"></div>
+  </div>
+</div>
 
 <script>
 const $ = (id) => document.getElementById(id);
@@ -255,10 +382,94 @@ function authHeaders(extra = {}) {
   return tok ? { ...extra, Authorization: 'Bearer ' + tok } : { ...extra };
 }
 
-function setBadge(el, label, ok) {
+function setBadge(el, label, state) {
   el.textContent = label;
-  el.className = 'badge ' + (ok ? 'ok' : '');
+  el.className = 'badge ' + (state || '');
 }
+
+function escHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[c]);
+}
+
+function renderMd(raw) {
+  const parts = String(raw).split(/```/);
+  let html = '';
+  for (let i = 0; i < parts.length; i++) {
+    if (i % 2 === 1) {
+      const lines = parts[i].split('\n');
+      const lang = (lines[0] || '').trim() || 'code';
+      const body = lines.slice(1).join('\n');
+      html += '<div class="code-wrap"><div class="code-head"><span>' + escHtml(lang) +
+        '</span><button class="mini copy-btn" type="button">Copy</button></div><pre><code>' +
+        escHtml(body) + '</code></pre></div>';
+    } else {
+      let block = escHtml(parts[i]);
+      block = block.replace(/^### (.+)$/gm, '<h4>$1</h4>');
+      block = block.replace(/^## (.+)$/gm, '<h3>$1</h3>');
+      block = block.replace(/^# (.+)$/gm, '<h3>$1</h3>');
+      block = block.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+      block = block.replace(/`([^`\n]+)`/g, '<code class="inline">$1</code>');
+      block = block.replace(/^- (.+)$/gm, '<li>$1</li>');
+      block = block.replace(/(<li>.*<\/li>\n?)+/g, (m) => '<ul>' + m + '</ul>');
+      block = block.replace(/\n{2,}/g, '</p><p>');
+      block = block.replace(/\n/g, '<br>');
+      html += '<p>' + block + '</p>';
+    }
+  }
+  return html;
+}
+
+document.addEventListener('click', (e) => {
+  if (e.target.classList.contains('copy-btn')) {
+    const code = e.target.closest('.code-wrap').querySelector('code').textContent;
+    navigator.clipboard?.writeText(code);
+    e.target.textContent = 'Copied!';
+    setTimeout(() => (e.target.textContent = 'Copy'), 1200);
+  }
+});
+
+async function runDoctor() {
+  try {
+    const res = await fetch('/api/doctor', { headers: authHeaders() });
+    if (!res.ok) return;
+    const d = await res.json();
+    setBadge(
+      $('b-llm-ms'),
+      d.llm.ok ? `llm:${d.llm.ms}ms` : 'llm:err',
+      d.llm.ok ? 'ok' : 'err'
+    );
+    setBadge(
+      $('b-maze'),
+      d.maze.disabled ? 'maze:off' : (d.maze.ok ? `maze:${d.maze.ms}ms` : 'maze:off'),
+      d.maze.ok ? 'ok' : ''
+    );
+    setBadge($('b-desk'), d.desktop_ready ? 'desk:ready' : 'desk:off', d.desktop_ready ? 'ok' : '');
+  } catch {}
+}
+
+async function openSession(id) {
+  const res = await fetch('/api/sessions/' + encodeURIComponent(id), { headers: authHeaders() });
+  if (!res.ok) return;
+  const s = await res.json();
+  $('modal-title').textContent = (s.title || s.id) + ' (' + s.model + ')';
+  const body = $('modal-body');
+  body.innerHTML = '';
+  for (const m of (s.messages || [])) {
+    if (m.role !== 'user' && m.role !== 'assistant') continue;
+    const div = document.createElement('div');
+    div.className = 'msg ' + m.role;
+    if (m.role === 'assistant') div.innerHTML = renderMd(m.content || '');
+    else div.textContent = m.content || '';
+    body.appendChild(div);
+  }
+  $('modal-bg').style.display = 'flex';
+}
+$('modal-close').addEventListener('click', () => ($('modal-bg').style.display = 'none'));
+$('modal-bg').addEventListener('click', (e) => {
+  if (e.target === $('modal-bg')) $('modal-bg').style.display = 'none';
+});
 
 async function refresh() {
   try {
@@ -272,10 +483,9 @@ async function refresh() {
     const d = await res.json();
     $('b-ver').textContent = 'v' + d.version;
     $('b-model').textContent = d.model;
-    setBadge($('b-maze'), d.maze_ready ? 'maze:ok' : 'maze:off', d.maze_ready);
-    setBadge($('b-desk'), d.desktop_ready ? 'desk:ready' : 'desk:off', d.desktop_ready);
+    setBadge($('b-maze'), d.maze_ready ? 'maze:ok' : 'maze:off', d.maze_ready ? 'ok' : '');
+    setBadge($('b-desk'), d.desktop_ready ? 'desk:ready' : 'desk:off', d.desktop_ready ? 'ok' : '');
     $('b-ro').style.display = d.read_only ? 'inline-block' : 'none';
-    $('b-ro').className = 'badge warn';
 
     $('s-tools').textContent = d.tools;
     $('s-skills').textContent = d.skills;
@@ -285,17 +495,39 @@ async function refresh() {
     $('s-learn').textContent = d.learn ? d.learn.records : 0;
     $('s-sess').textContent = (d.sessions || []).length;
 
-    const sessUl = $('sessions');
-    sessUl.innerHTML = '';
-    if (!d.sessions || !d.sessions.length) {
-      sessUl.innerHTML = '<li class="muted">No saved sessions yet</li>';
+    $('tools-count').textContent = d.tools;
+    const chips = $('tool-chips');
+    chips.innerHTML = '';
+    for (const t of (d.tool_names || [])) {
+      const span = document.createElement('span');
+      span.className = 'chip';
+      span.textContent = t;
+      chips.appendChild(span);
+    }
+
+    const cronUl = $('cron-list');
+    cronUl.innerHTML = '';
+    if (!d.cron_list || !d.cron_list.length) {
+      cronUl.innerHTML = '<li class="muted">No cron jobs yet</li>';
     } else {
-      for (const s of d.sessions.slice(0, 6)) {
+      for (const j of d.cron_list) {
         const li = document.createElement('li');
-        li.innerHTML = '<span></span><span class="muted"></span>';
-        li.children[0].textContent = s.title || s.id;
-        li.children[1].textContent = s.message_count + 'm';
-        sessUl.appendChild(li);
+        const info = document.createElement('span');
+        info.textContent = j.name + ' (' + j.schedule + ')';
+        const act = document.createElement('span');
+        act.style.display = 'flex';
+        act.style.gap = '4px';
+        const tog = document.createElement('button');
+        tog.className = 'mini';
+        tog.textContent = j.enabled ? 'Pause' : 'Resume';
+        tog.onclick = () => cronAction(j.enabled ? 'pause' : 'resume', j.id);
+        const del = document.createElement('button');
+        del.className = 'mini danger';
+        del.textContent = '×';
+        del.onclick = () => cronAction('remove', j.id);
+        act.append(tog, del);
+        li.append(info, act);
+        cronUl.appendChild(li);
       }
     }
 
@@ -306,11 +538,44 @@ async function refresh() {
     } else {
       for (const dev of d.devices) {
         const li = document.createElement('li');
-        li.innerHTML = '<span></span><span></span>';
-        li.children[0].textContent = dev.name + ' (' + dev.id.slice(-6) + ')';
-        li.children[1].textContent = dev.revoked ? 'revoked' : 'active';
-        li.children[1].className = dev.revoked ? 'err-txt' : 'ok-txt';
+        const lbl = document.createElement('span');
+        lbl.textContent = dev.name + ' (' + dev.id.slice(-6) + ')';
+        const right = document.createElement('span');
+        right.style.display = 'flex';
+        right.style.gap = '6px';
+        right.style.alignItems = 'center';
+        const st = document.createElement('span');
+        st.textContent = dev.revoked ? 'revoked' : 'active';
+        st.className = dev.revoked ? 'err-txt' : 'ok-txt';
+        right.appendChild(st);
+        if (!dev.revoked) {
+          const rv = document.createElement('button');
+          rv.className = 'mini danger';
+          rv.textContent = 'Revoke';
+          rv.onclick = () => revokeDevice(dev.id);
+          right.appendChild(rv);
+        }
+        li.append(lbl, right);
         devUl.appendChild(li);
+      }
+    }
+
+    const sessUl = $('sessions');
+    sessUl.innerHTML = '';
+    if (!d.sessions || !d.sessions.length) {
+      sessUl.innerHTML = '<li class="muted">No saved sessions yet</li>';
+    } else {
+      for (const s of d.sessions.slice(0, 6)) {
+        const li = document.createElement('li');
+        li.className = 'click';
+        li.onclick = () => openSession(s.id);
+        const t = document.createElement('span');
+        t.textContent = s.title || s.id;
+        const c = document.createElement('span');
+        c.className = 'muted';
+        c.textContent = s.message_count + 'm';
+        li.append(t, c);
+        sessUl.appendChild(li);
       }
     }
 
@@ -320,7 +585,64 @@ async function refresh() {
   }
 }
 
+async function cronAction(action, id) {
+  await fetch('/api/cron/action', {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ action, id }),
+  });
+  refresh();
+}
+
+async function revokeDevice(id) {
+  await fetch('/api/gateway/revoke', {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ id }),
+  });
+  refresh();
+}
+
+$('cron-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const res = await fetch('/api/cron/create', {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({
+      name: $('cron-name').value.trim(),
+      schedule: $('cron-sched').value.trim(),
+      prompt: $('cron-prompt').value.trim(),
+    }),
+  });
+  if (res.ok) {
+    e.target.reset();
+    refresh();
+  } else {
+    alert(await res.text());
+  }
+});
+
+$('pair-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const res = await fetch('/api/gateway/pair', {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ name: $('pair-name').value.trim() }),
+  });
+  if (res.ok) {
+    const d = await res.json();
+    const banner = $('pair-token');
+    banner.style.display = 'block';
+    banner.textContent = 'Paired ' + d.device.name + ' — token (shown once): ' + d.token;
+    e.target.reset();
+    refresh();
+  } else {
+    alert(await res.text());
+  }
+});
+
 $('refresh').addEventListener('click', refresh);
+$('btn-doctor').addEventListener('click', runDoctor);
 
 const chatLog = $('chat-log');
 const promptEl = $('prompt');
@@ -344,11 +666,17 @@ $('chat-form').addEventListener('submit', async (e) => {
 
   const aDiv = document.createElement('div');
   aDiv.className = 'msg assistant';
-  aDiv.textContent = '…';
+  const pillsDiv = document.createElement('div');
+  pillsDiv.className = 'tool-pills';
+  const bodyDiv = document.createElement('div');
+  bodyDiv.textContent = '…';
+  aDiv.append(pillsDiv, bodyDiv);
   chatLog.appendChild(aDiv);
   chatLog.scrollTop = chatLog.scrollHeight;
   $('chat-state').textContent = 'streaming…';
 
+  let rawText = '';
+  const activePills = {};
   try {
     const res = await fetch('/v1/chat/completions', {
       method: 'POST',
@@ -357,11 +685,11 @@ $('chat-form').addEventListener('submit', async (e) => {
     });
     if (!res.ok) {
       aDiv.className = 'msg assistant err';
-      aDiv.textContent = 'HTTP ' + res.status + ': ' + await res.text();
+      bodyDiv.textContent = 'HTTP ' + res.status + ': ' + await res.text();
       $('chat-state').textContent = 'error';
       return;
     }
-    aDiv.textContent = '';
+    bodyDiv.textContent = '';
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
@@ -377,9 +705,27 @@ $('chat-form').addEventListener('submit', async (e) => {
         if (payload === '[DONE]') continue;
         try {
           const obj = JSON.parse(payload);
-          const delta = obj.choices?.[0]?.delta?.content;
-          if (delta) {
-            aDiv.textContent += delta;
+          const delta = obj.choices?.[0]?.delta || {};
+          if (delta.ariadne_event) {
+            const ev = delta.ariadne_event;
+            if (ev.type === 'tool_call') {
+              const p = document.createElement('span');
+              p.className = 'pill';
+              p.textContent = '▸ ' + ev.name;
+              p.title = ev.args || '';
+              pillsDiv.appendChild(p);
+              activePills[ev.name] = p;
+            } else if (ev.type === 'tool_result') {
+              const p = activePills[ev.name] || document.createElement('span');
+              p.className = 'pill ' + (ev.ok ? 'ok' : 'err');
+              p.textContent = (ev.ok ? '✓ ' : '✗ ') + ev.name;
+              if (!p.parentNode) pillsDiv.appendChild(p);
+            }
+            chatLog.scrollTop = chatLog.scrollHeight;
+          }
+          if (delta.content) {
+            rawText += delta.content;
+            bodyDiv.innerHTML = renderMd(rawText);
             chatLog.scrollTop = chatLog.scrollHeight;
           }
         } catch {}
@@ -389,12 +735,13 @@ $('chat-form').addEventListener('submit', async (e) => {
     refresh();
   } catch (err) {
     aDiv.className = 'msg assistant err';
-    aDiv.textContent = 'Error: ' + err;
+    bodyDiv.textContent = 'Error: ' + err;
     $('chat-state').textContent = 'error';
   }
 });
 
 refresh();
+runDoctor();
 setInterval(refresh, 15000);
 </script>
 </body>

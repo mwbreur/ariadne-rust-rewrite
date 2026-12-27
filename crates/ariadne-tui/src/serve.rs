@@ -9,12 +9,14 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ariadne_agent::{AgentEvent, RunOutcome};
-use ariadne_core::{AriadneHome, Config, Logbook, list_sessions};
+use ariadne_agent::{AgentEvent, RunOutcome, probe_models_endpoint};
+use ariadne_core::{AriadneHome, Config, Logbook, list_sessions, load_session};
+use ariadne_cron::JobStore;
 use ariadne_gateway::DeviceStore;
 use ariadne_learn::Ledger;
+use ariadne_tools::MazeClient;
 use serde_json::{Value, json};
 
 use crate::app::{build_agent, build_registry};
@@ -124,6 +126,20 @@ fn format_sse_chunk(id: &str, model: &str, content: Option<&str>, finish_reason:
             "index": 0,
             "delta": delta,
             "finish_reason": finish_reason,
+        }]
+    });
+    format!("data: {chunk}\n\n")
+}
+
+fn format_sse_event(id: &str, model: &str, event: Value) -> String {
+    let chunk = json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": { "ariadne_event": event },
+            "finish_reason": Value::Null,
         }]
     });
     format!("data: {chunk}\n\n")
@@ -281,6 +297,10 @@ fn handle_conn(
                     })
                 })
                 .collect();
+            let cron_list = JobStore::new(home.cron()).list(true).unwrap_or_default();
+            let mut tool_names: Vec<&str> = reg.names();
+            tool_names.push("delegate_task");
+            tool_names.sort_unstable();
             write_json(
                 &mut stream,
                 "200 OK",
@@ -291,15 +311,158 @@ fn handle_conn(
                     "read_only": info.read_only,
                     "maze_ready": info.maze_ready,
                     "desktop_ready": info.desktop_ready,
-                    "tools": reg.len(),
+                    "tools": tool_names.len(),
+                    "tool_names": tool_names,
                     "skills": info.catalogue.len(),
                     "cron_jobs": info.cron_jobs,
+                    "cron_list": cron_list,
                     "devices": devs,
                     "learn": learn,
                     "sessions": sessions,
                     "logs": logbook.tail(15),
                 }),
             );
+        }
+        ("GET", "/api/doctor") => {
+            let t0 = Instant::now();
+            let llm = match probe_models_endpoint(
+                &cfg.model.base_url,
+                &cfg.model.api_key,
+                Duration::from_secs(3),
+            ) {
+                Ok(status) => json!({
+                    "ok": (200..400).contains(&status),
+                    "status": status,
+                    "ms": t0.elapsed().as_millis() as u64,
+                    "error": Value::Null,
+                }),
+                Err(e) => json!({
+                    "ok": false,
+                    "status": Value::Null,
+                    "ms": t0.elapsed().as_millis() as u64,
+                    "error": e,
+                }),
+            };
+            let maze = if cfg.memory.mazemaker_url.trim().is_empty() {
+                json!({ "ok": false, "ms": 0, "disabled": true })
+            } else {
+                let tm = Instant::now();
+                let ok = MazeClient::new(&cfg.memory.mazemaker_url)
+                    .map(|c| c.probe())
+                    .unwrap_or(false);
+                json!({ "ok": ok, "ms": tm.elapsed().as_millis() as u64, "disabled": false })
+            };
+            let desktop_ready = cfg.desktop.enabled
+                && crate::app::make_desktop_client(&cfg)
+                    .and_then(|c| c.call("health", json!({})).ok())
+                    .is_some_and(|(r, _)| {
+                        r.ok && r.data.get("health").and_then(|v| v.as_str()) == Some("READY")
+                    });
+            write_json(
+                &mut stream,
+                "200 OK",
+                &json!({ "llm": llm, "maze": maze, "desktop_ready": desktop_ready }),
+            );
+        }
+        ("GET", p) if p.starts_with("/api/sessions/") => {
+            let id = p.trim_start_matches("/api/sessions/");
+            match load_session(&home.sessions(), id) {
+                Ok(s) => write_json(
+                    &mut stream,
+                    "200 OK",
+                    &json!({
+                        "id": s.id,
+                        "title": s.title,
+                        "model": s.model,
+                        "messages": s.messages,
+                    }),
+                ),
+                Err(e) => write_json(&mut stream, "404 Not Found", &json!({ "error": e })),
+            }
+        }
+        ("POST", "/api/gateway/pair") => {
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": "invalid JSON" }));
+                return;
+            };
+            let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            match devices.pair(name) {
+                Ok((dev, token)) => {
+                    logbook.info("gateway", &format!("paired {} ({})", dev.id, dev.name));
+                    write_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "device": {
+                                "id": dev.id,
+                                "name": dev.name,
+                                "paired_unix": dev.paired_unix,
+                                "revoked": dev.revoked,
+                            },
+                            "token": token,
+                        }),
+                    );
+                }
+                Err(e) => write_json(&mut stream, "400 Bad Request", &json!({ "error": e.to_string() })),
+            }
+        }
+        ("POST", "/api/gateway/revoke") => {
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": "invalid JSON" }));
+                return;
+            };
+            let id = body.get("id").and_then(Value::as_str).unwrap_or("").trim();
+            match devices.revoke(id) {
+                Ok(Some(dev)) => {
+                    logbook.info("gateway", &format!("revoked {} ({})", dev.id, dev.name));
+                    write_json(&mut stream, "200 OK", &json!({ "ok": true, "id": dev.id }));
+                }
+                Ok(None) => write_json(&mut stream, "404 Not Found", &json!({ "error": "device not found" })),
+                Err(e) => write_json(&mut stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
+            }
+        }
+        ("POST", "/api/cron/create") => {
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": "invalid JSON" }));
+                return;
+            };
+            let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            let schedule = body.get("schedule").and_then(Value::as_str).unwrap_or("").trim();
+            let prompt = body.get("prompt").and_then(Value::as_str).unwrap_or("").trim();
+            match JobStore::new(home.cron()).create(name, schedule, prompt) {
+                Ok(job) => {
+                    logbook.info("cron", &format!("created {} ({})", job.id, job.schedule));
+                    write_json(&mut stream, "200 OK", &serde_json::to_value(job).unwrap_or_default());
+                }
+                Err(e) => write_json(&mut stream, "400 Bad Request", &json!({ "error": e.to_string() })),
+            }
+        }
+        ("POST", "/api/cron/action") => {
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": "invalid JSON" }));
+                return;
+            };
+            let action = body.get("action").and_then(Value::as_str).unwrap_or("");
+            let id = body.get("id").and_then(Value::as_str).unwrap_or("").trim();
+            let store = JobStore::new(home.cron());
+            match action {
+                "pause" => match store.pause(id, None) {
+                    Ok(Some(j)) => write_json(&mut stream, "200 OK", &json!({ "ok": true, "job": j })),
+                    Ok(None) => write_json(&mut stream, "404 Not Found", &json!({ "error": "job not found" })),
+                    Err(e) => write_json(&mut stream, "400 Bad Request", &json!({ "error": e.to_string() })),
+                },
+                "resume" => match store.resume(id) {
+                    Ok(Some(j)) => write_json(&mut stream, "200 OK", &json!({ "ok": true, "job": j })),
+                    Ok(None) => write_json(&mut stream, "404 Not Found", &json!({ "error": "job not found" })),
+                    Err(e) => write_json(&mut stream, "400 Bad Request", &json!({ "error": e.to_string() })),
+                },
+                "remove" => match store.remove(id) {
+                    Ok(true) => write_json(&mut stream, "200 OK", &json!({ "ok": true, "id": id })),
+                    Ok(false) => write_json(&mut stream, "404 Not Found", &json!({ "error": "job not found" })),
+                    Err(e) => write_json(&mut stream, "400 Bad Request", &json!({ "error": e.to_string() })),
+                },
+                _ => write_json(&mut stream, "400 Bad Request", &json!({ "error": "unknown action" })),
+            }
         }
         ("GET", "/v1/models") => {
             write_json(
@@ -360,12 +523,32 @@ fn handle_conn(
                     return;
                 }
                 let _ = stream.flush();
-                let outcome = agent.run(&prompt, &mut |ev| {
-                    if let AgentEvent::Content(chunk) = ev {
+                let outcome = agent.run(&prompt, &mut |ev| match ev {
+                    AgentEvent::Content(chunk) => {
                         let line = format_sse_chunk(&req_id, &cfg.model.name, Some(&chunk), None);
                         let _ = stream.write_all(line.as_bytes());
                         let _ = stream.flush();
                     }
+                    AgentEvent::ToolCall { name, arguments, .. } => {
+                        let preview: String = arguments.chars().take(160).collect();
+                        let line = format_sse_event(
+                            &req_id,
+                            &cfg.model.name,
+                            json!({ "type": "tool_call", "name": name, "args": preview }),
+                        );
+                        let _ = stream.write_all(line.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    AgentEvent::ToolResult { name, ok, .. } => {
+                        let line = format_sse_event(
+                            &req_id,
+                            &cfg.model.name,
+                            json!({ "type": "tool_result", "name": name, "ok": ok }),
+                        );
+                        let _ = stream.write_all(line.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    _ => {}
                 });
                 let fr = if outcome == RunOutcome::Finished { "stop" } else { "length" };
                 let end_chunk = format_sse_chunk(&req_id, &cfg.model.name, None, Some(fr));
@@ -659,6 +842,72 @@ mod tests {
         assert!(ov.starts_with("HTTP/1.1 200 OK"));
         assert!(ov.contains("\"tablet\""));
         assert!(!ov.contains("token_sha256"));
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&home_dir);
+    }
+
+    #[test]
+    fn api_doctor_cron_and_gateway_endpoints_work() {
+        let mut cfg = Config::default();
+        cfg.memory.mazemaker_url.clear();
+        cfg.desktop.enabled = false;
+        let home_dir = std::env::temp_dir().join(format!(
+            "ariadne-serve-api-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home_dir);
+        let home = Arc::new(AriadneHome::new(&home_dir));
+        let cfg = Arc::new(cfg);
+        let key = Arc::new("api-key".to_owned());
+        let devices = Arc::new(DeviceStore::new(home.gateway()));
+        let logbook = Arc::new(Logbook::default_at(&home.logs()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            for _ in 0..4 {
+                let (s, _) = listener.accept().unwrap();
+                handle_conn(
+                    s,
+                    Arc::clone(&home),
+                    Arc::clone(&cfg),
+                    Arc::clone(&key),
+                    Arc::clone(&devices),
+                    Arc::clone(&logbook),
+                );
+            }
+        });
+
+        let pair_body = r#"{"name":"friend-laptop"}"#;
+        let pair_req = format!(
+            "POST /api/gateway/pair HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer api-key\r\nContent-Length: {}\r\n\r\n{pair_body}",
+            pair_body.len()
+        );
+        let pair_resp = send_raw(addr, &pair_req);
+        assert!(pair_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(pair_resp.contains("friend-laptop"));
+        assert!(pair_resp.contains("\"token\":\"ard_"));
+        assert!(!pair_resp.contains("token_sha256"));
+
+        let cron_body = r#"{"name":"ping","schedule":"every:60","prompt":"hi"}"#;
+        let cron_req = format!(
+            "POST /api/cron/create HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer api-key\r\nContent-Length: {}\r\n\r\n{cron_body}",
+            cron_body.len()
+        );
+        let cron_resp = send_raw(addr, &cron_req);
+        assert!(cron_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(cron_resp.contains("\"name\":\"ping\""));
+
+        let bad_sess = send_raw(
+            addr,
+            "GET /api/sessions/../config.yaml HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer api-key\r\n\r\n",
+        );
+        assert!(bad_sess.starts_with("HTTP/1.1 404 Not Found"));
+
+        let unauth_doc = send_raw(addr, "GET /api/doctor HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(unauth_doc.starts_with("HTTP/1.1 401 Unauthorized"));
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&home_dir);
