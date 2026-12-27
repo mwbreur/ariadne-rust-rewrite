@@ -1509,8 +1509,9 @@ impl TuiState {
                     let hdr_line = lines.len();
                     lines.push(Line::from(hdr));
                     raw_hits.push((hdr_line, box_w.saturating_sub(badge_w), CopyTarget::Entry(entry_idx)));
+                    let display_text = format_maze_memories(text).unwrap_or_else(|| text.clone());
                     let mut mem_rows = Vec::new();
-                    for part in text.split('\n') {
+                    for part in display_text.split('\n') {
                         for pair in wrap_spans_to_width(
                             vec![Span::styled(part.to_owned(), Style::default().fg(th.text))],
                             inner_w,
@@ -2598,6 +2599,78 @@ fn summarize_tool_args(name: &str, raw: &str) -> String {
     }
 }
 
+fn format_maze_memories(raw: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(raw.trim()).ok()?;
+    let items: &[Value] = match &val {
+        Value::Array(arr) => arr.as_slice(),
+        Value::Object(map) => map
+            .get("memories")
+            .or_else(|| map.get("results"))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)?,
+        _ => return None,
+    };
+
+    let mut blocks = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if obj.contains_key("_hint") && !obj.contains_key("id") && !obj.contains_key("content") {
+            continue;
+        }
+        let id = obj.get("id").and_then(Value::as_i64);
+        let label = obj
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let sim = obj.get("similarity").and_then(Value::as_f64);
+        let content = obj
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        if id.is_none() && label.is_none() && content.is_empty() {
+            continue;
+        }
+
+        let mut hdr_parts = Vec::new();
+        if let Some(i) = id {
+            hdr_parts.push(format!("#{i}"));
+        }
+        if let Some(l) = label {
+            hdr_parts.push(l.to_owned());
+        }
+        if let Some(s) = sim {
+            hdr_parts.push(format!("(sim {s:.2})"));
+        }
+        let mut block = hdr_parts.join("  ");
+
+        let collapsed = content
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if !collapsed.is_empty() {
+            let preview = clip_chars(&collapsed, 180);
+            if block.is_empty() {
+                block = preview;
+            } else {
+                block.push('\n');
+                block.push_str(&preview);
+            }
+        }
+        blocks.push(block);
+    }
+    if blocks.is_empty() {
+        None
+    } else {
+        Some(blocks.join("\n"))
+    }
+}
+
 fn summarize_tool_result(name: &str, ok: bool, raw: &str) -> String {
     if !ok {
         if let Ok(v) = serde_json::from_str::<Value>(raw)
@@ -2611,6 +2684,46 @@ fn summarize_tool_result(name: &str, ok: bool, raw: &str) -> String {
         return clip_chars(raw.lines().next().unwrap_or(""), 160);
     };
     match name {
+        "mazemaker_recall" | "mazemaker_browse" | "mazemaker_get" | "mazemaker_think" => {
+            if let Some(arr) = v.as_array() {
+                let real: Vec<&Value> = arr
+                    .iter()
+                    .filter(|item| {
+                        item.as_object().is_some_and(|o| {
+                            !(o.contains_key("_hint")
+                                && !o.contains_key("id")
+                                && !o.contains_key("content"))
+                        })
+                    })
+                    .collect();
+                let count = real.len();
+                let previews: Vec<String> = real
+                    .iter()
+                    .take(3)
+                    .map(|item| {
+                        let id = item.get("id").and_then(Value::as_i64);
+                        let label = item
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .map(|l| clip_chars(l, 28));
+                        match (id, label) {
+                            (Some(i), Some(l)) => format!("#{i} {l}"),
+                            (Some(i), None) => format!("#{i}"),
+                            (None, Some(l)) => l,
+                            (None, None) => "item".to_owned(),
+                        }
+                    })
+                    .collect();
+                let noun = if count == 1 { "memory" } else { "memories" };
+                if previews.is_empty() {
+                    format!("0 {noun}")
+                } else {
+                    format!("{count} {noun}: {}", previews.join(", "))
+                }
+            } else {
+                clip_chars(raw, 160)
+            }
+        }
         "read_file" => format!("{} bytes", v.get("bytes").and_then(Value::as_u64).unwrap_or(0)),
         "write_file" => format!("wrote {} bytes", v.get("bytes").and_then(Value::as_u64).unwrap_or(0)),
         "edit_file" => format!(
@@ -3382,11 +3495,14 @@ fn handle_key(
                             } else if let Some(ref client) = state.maze_client {
                                 match client.call_tool(
                                     "mazemaker_browse",
-                                    json!({ "prefix": "ariadne:plan:", "limit": 5 }),
+                                    json!({ "label_prefix": "ariadne:plan:", "limit": 5 }),
                                 ) {
-                                    Ok(out) => state.entries.push(Entry::Notice(format!(
-                                        "no active plan in this session. Recent MazeMaker plans:\n{out}"
-                                    ))),
+                                    Ok(out) => {
+                                        let shown = format_maze_memories(&out).unwrap_or(out);
+                                        state.entries.push(Entry::Notice(format!(
+                                            "no active plan in this session. Recent MazeMaker plans:\n{shown}"
+                                        )));
+                                    }
                                     Err(e) => state.entries.push(Entry::Notice(format!(
                                         "no active plan (MazeMaker browse failed: {e})"
                                     ))),
@@ -3682,12 +3798,13 @@ fn handle_key(
                             match client.call_tool("mazemaker_recall", json!({ "query": query, "limit": 5 })) {
                                 Ok(out) => {
                                     let ms = started.elapsed().as_millis() as u64;
+                                    let formatted = format_maze_memories(&out).unwrap_or(out);
                                     state.entries.push(Entry::Tool {
                                         name: "mazemaker_recall".to_owned(),
                                         args: args_summary,
-                                        result: Some((true, format!("{} chars", out.len()), ms)),
+                                        result: Some((true, format!("{} chars", formatted.len()), ms)),
                                     });
-                                    state.entries.push(Entry::Assistant { text: out, ms });
+                                    state.entries.push(Entry::Assistant { text: formatted, ms });
                                 }
                                 Err(e) => {
                                     let ms = started.elapsed().as_millis() as u64;
@@ -4052,5 +4169,24 @@ mod tests {
             parse_slash("/tab options"),
             Some(SlashCmd::Tab(Some("options".to_owned())))
         );
+    }
+
+    #[test]
+    fn formats_mazemaker_recall_json_cleanly() {
+        let raw = r#"[{"id": 1283, "label": "auto:turn:dd-6b12c93f-a3bb:6b12c9bb", "content": "session:dd-6b12c93f-a3bb @ 2026-12-04T14:10:03Z\n\n=== USER ===\nhello there\n\n=== ASSISTANT ===\nHello! Great to see you.", "similarity": 0.6207, "score": 0.989996, "content_chars": 420, "truncated": true}, {"id": 69800, "label": "auto:reasoning:dd-6b300ebd-1be7:6b306b01", "content": "session:dd-6b300ebd-1be7 @ 2026-12-27T01:33:53Z\n\n=== REASONING ===\nThe user just said hello.", "similarity": 0.5612, "score": 0.000223}, {"_hint": "Snippets shown."}]"#;
+
+        let formatted = format_maze_memories(raw).expect("should format maze array");
+        assert!(formatted.contains("#1283  auto:turn:dd-6b12c93f-a3bb:6b12c9bb  (sim 0.62)"));
+        assert!(formatted.contains("#69800  auto:reasoning:dd-6b300ebd-1be7:6b306b01  (sim 0.56)"));
+        assert!(formatted.contains("hello there · === ASSISTANT === · Hello! Great to see you."));
+        assert!(!formatted.contains("_hint"));
+        assert!(!formatted.contains("\"similarity\""));
+
+        let summary = summarize_tool_result("mazemaker_recall", true, raw);
+        assert!(summary.starts_with("2 memories: #1283 "));
+        assert!(summary.contains("#69800 "));
+
+        let wrapped = format!(r#"{{"memories": {raw}}}"#);
+        assert!(format_maze_memories(&wrapped).is_some());
     }
 }
