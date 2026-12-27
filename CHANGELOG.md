@@ -5,6 +5,17 @@ All notable changes to `ariadne-rust-rewrite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-27
+
+### Added
+- All 7 exact upstream `ITERFORM/Ariadne` skins (`neural`, `sable`, `slate`, `amber`, `mint`, `graphite`, `paper`) with ground-color painting and persistent `<home>/state/skin.txt` storage.
+- Upstream chat card chrome: `you · HH:MM:SS`, dashed `◈ thought` boxes with token/ms pill and 3-state `hide`/`tail`/`full` view (default `tail`), `⟁ ARIADNE ⟁` duration pill, square-cornered boxed tool cards (`┌ ▸ name ─── ✓ ms ┐`), boxed `◈ mazemaker` recall cards, closed `✗ error` cards, and centered `turn N` dividers.
+- Clickable `❐` copy icons (with green `✓` flash) on every chat card and every fenced code block (`render_markdown_with_blocks`).
+- Live MazeMaker `nodes · edges` corpus counts in the `tape · epoch N` sidebar (via non-blocking `mazemaker_health` probe), `verbosity` (`off`/`normal`/`on`) in `OPTIONS` and `/verbose`, and `ariadne` version/target under `about` in `OPTIONS`.
+
+### Fixed
+- Propagated MCP `isError: true` tool failures as `Err` in `maze.rs` and `mcp.rs`, stripped top-level `null` arguments in generic MCP `tools/call` requests, and updated `dashboard.html` to send `label` to `POST /api/maze/remember`.
+
 ## [1.0.1] - 2026-12-27
 
 ### Fixed
