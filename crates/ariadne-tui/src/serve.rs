@@ -12,11 +12,14 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ariadne_agent::{AgentEvent, RunOutcome};
-use ariadne_core::{AriadneHome, Config, Logbook};
+use ariadne_core::{AriadneHome, Config, Logbook, list_sessions};
 use ariadne_gateway::DeviceStore;
+use ariadne_learn::Ledger;
 use serde_json::{Value, json};
 
 use crate::app::{build_agent, build_registry};
+
+const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
 const MAX_CONCURRENT_CONNS: usize = 64;
 const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
@@ -200,6 +203,16 @@ fn handle_conn(
         }
     };
 
+    if req.path == "/" && req.method == "GET" {
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{DASHBOARD_HTML}",
+            DASHBOARD_HTML.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
+
     if req.path == "/health" && req.method == "GET" {
         let (reg, info) = build_registry(&home, &cfg);
         write_json(
@@ -230,6 +243,64 @@ fn handle_conn(
     }
 
     match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/overview") => {
+            let (reg, info) = build_registry(&home, &cfg);
+            let devs: Vec<Value> = devices
+                .list()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| {
+                    json!({
+                        "id": d.id,
+                        "name": d.name,
+                        "paired_unix": d.paired_unix,
+                        "revoked": d.revoked,
+                    })
+                })
+                .collect();
+            let learn = Ledger::load_readonly(&home.learn()).ok().map(|st| {
+                json!({
+                    "records": st.records,
+                    "turns": st.turns,
+                    "turns_ok": st.turns_ok,
+                    "tool_calls": st.tool_calls,
+                    "tool_ok": st.tool_ok,
+                    "pins": st.pins,
+                    "torn_bytes": st.torn_bytes,
+                })
+            });
+            let sessions: Vec<Value> = list_sessions(&home.sessions())
+                .into_iter()
+                .take(10)
+                .map(|s| {
+                    json!({
+                        "id": s.id,
+                        "title": s.title,
+                        "model": s.model,
+                        "message_count": s.message_count,
+                    })
+                })
+                .collect();
+            write_json(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "version": VERSION,
+                    "model": cfg.model.name,
+                    "base_url": cfg.model.base_url,
+                    "read_only": info.read_only,
+                    "maze_ready": info.maze_ready,
+                    "desktop_ready": info.desktop_ready,
+                    "tools": reg.len(),
+                    "skills": info.catalogue.len(),
+                    "cron_jobs": info.cron_jobs,
+                    "devices": devs,
+                    "learn": learn,
+                    "sessions": sessions,
+                    "logs": logbook.tail(15),
+                }),
+            );
+        }
         ("GET", "/v1/models") => {
             write_json(
                 &mut stream,
@@ -359,6 +430,8 @@ pub fn run_serve(home: &AriadneHome, cfg: &Config, bind_addr: &str, api_key: &st
         .map(|a| a.to_string())
         .unwrap_or_else(|_| bind_addr.to_owned());
     println!("ariadne v{VERSION} serving OpenAI-compatible API on http://{actual}");
+    println!("  GET  http://{actual}/ (Web Mission Control UI)");
+    println!("  GET  http://{actual}/api/overview");
     println!("  GET  http://{actual}/health");
     println!("  GET  http://{actual}/v1/models");
     println!("  POST http://{actual}/v1/chat/completions");
@@ -536,5 +609,58 @@ mod tests {
         assert!(is_authorized(&mk_req(Some("Bearer fallback-key".to_owned())), "fallback-key", &store));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serves_dashboard_html_and_protects_api_overview() {
+        let mut cfg = Config::default();
+        cfg.memory.mazemaker_url.clear();
+        cfg.desktop.enabled = false;
+        let home_dir = std::env::temp_dir().join(format!(
+            "ariadne-serve-dash-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home_dir);
+        let home = Arc::new(AriadneHome::new(&home_dir));
+        let cfg = Arc::new(cfg);
+        let key = Arc::new("dash-key".to_owned());
+        let devices = Arc::new(DeviceStore::new(home.gateway()));
+        let (_, _) = devices.pair("tablet").unwrap();
+        let logbook = Arc::new(Logbook::default_at(&home.logs()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (s, _) = listener.accept().unwrap();
+                handle_conn(
+                    s,
+                    Arc::clone(&home),
+                    Arc::clone(&cfg),
+                    Arc::clone(&key),
+                    Arc::clone(&devices),
+                    Arc::clone(&logbook),
+                );
+            }
+        });
+
+        let html = send_raw(addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(html.starts_with("HTTP/1.1 200 OK"));
+        assert!(html.contains("ARIADNE MISSION CONTROL"));
+
+        let unauth = send_raw(addr, "GET /api/overview HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        let ov = send_raw(
+            addr,
+            "GET /api/overview HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer dash-key\r\n\r\n",
+        );
+        assert!(ov.starts_with("HTTP/1.1 200 OK"));
+        assert!(ov.contains("\"tablet\""));
+        assert!(!ov.contains("token_sha256"));
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&home_dir);
     }
 }

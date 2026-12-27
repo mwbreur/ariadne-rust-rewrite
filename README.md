@@ -39,6 +39,7 @@ cargo run --bin ariadne -- doctor
 cargo run --bin ariadne -- logs 40
 cargo run --bin ariadne -- tools
 cargo run --bin ariadne -- --confirm    # TUI with [y/N] mutating-tool approval
+cargo run --bin ariadne -- --serve 127.0.0.1:8090  # API + Web Mission Control UI at /
 cargo run --bin ariadne -- ask "Summarize this repository"
 cargo run --bin ariadne           # starts the interactive TUI
 ```

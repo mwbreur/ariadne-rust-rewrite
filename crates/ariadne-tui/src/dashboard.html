@@ -1,0 +1,401 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ariadne Mission Control</title>
+<style>
+  :root {
+    --bg: #070b14;
+    --panel: rgba(15, 23, 42, 0.88);
+    --border: rgba(94, 234, 212, 0.22);
+    --accent: #22d3ee;
+    --accent2: #a78bfa;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --err: #fb7185;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: var(--sans);
+    background:
+      radial-gradient(circle at 12% 10%, rgba(34, 211, 238, 0.14), transparent 36%),
+      radial-gradient(circle at 88% 85%, rgba(167, 139, 250, 0.14), transparent 36%),
+      var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 16px 24px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(7, 11, 20, 0.82);
+    backdrop-filter: blur(12px);
+    position: sticky;
+    top: 0;
+    z-index: 10;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    font-size: 1.05rem;
+  }
+  .brand .glyph { color: var(--accent); font-size: 1.3rem; }
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .badge {
+    font-family: var(--mono);
+    font-size: 0.74rem;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: rgba(15, 23, 42, 0.7);
+    color: var(--muted);
+  }
+  .badge.ok { color: var(--ok); border-color: rgba(52, 211, 153, 0.4); }
+  .badge.warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.4); }
+  .auth-bar { display: flex; gap: 8px; align-items: center; }
+  input, textarea, button {
+    font: inherit;
+    color: var(--text);
+    background: rgba(2, 6, 23, 0.7);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    outline: none;
+  }
+  input:focus, textarea:focus { border-color: var(--accent); }
+  button {
+    cursor: pointer;
+    font-weight: 600;
+    background: linear-gradient(135deg, rgba(34, 211, 238, 0.2), rgba(167, 139, 250, 0.2));
+    transition: transform 0.08s ease, border-color 0.15s ease;
+  }
+  button:hover { border-color: var(--accent); }
+  button:active { transform: translateY(1px); }
+  main {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 20px 24px 36px;
+    display: grid;
+    grid-template-columns: 1.2fr 0.8fr;
+    gap: 18px;
+  }
+  @media (max-width: 960px) { main { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 16px 18px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  }
+  .card h2 {
+    margin: 0 0 12px;
+    font-size: 0.8rem;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--accent);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
+    gap: 10px;
+    margin-bottom: 18px;
+    grid-column: 1 / -1;
+  }
+  .stat {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px 14px;
+  }
+  .stat .k { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; }
+  .stat .v { font-family: var(--mono); font-size: 1.35rem; font-weight: 700; margin-top: 4px; }
+  .chat-log {
+    height: 410px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-right: 4px;
+    margin-bottom: 12px;
+  }
+  .msg {
+    padding: 10px 13px;
+    border-radius: 10px;
+    font-size: 0.92rem;
+    line-height: 1.48;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .msg.user {
+    align-self: flex-end;
+    max-width: 82%;
+    background: rgba(34, 211, 238, 0.16);
+    border: 1px solid rgba(34, 211, 238, 0.35);
+  }
+  .msg.assistant {
+    align-self: flex-start;
+    max-width: 92%;
+    background: rgba(15, 23, 42, 0.95);
+    border: 1px solid rgba(148, 163, 184, 0.25);
+    font-family: var(--sans);
+  }
+  .msg.err { border-color: rgba(251, 113, 133, 0.5); color: var(--err); }
+  .chat-form { display: flex; gap: 8px; }
+  .chat-form textarea { flex: 1; resize: none; height: 46px; font-family: var(--sans); }
+  .stack { display: flex; flex-direction: column; gap: 16px; }
+  ul.list { list-style: none; padding: 0; margin: 0; font-family: var(--mono); font-size: 0.78rem; }
+  ul.list li {
+    padding: 6px 0;
+    border-bottom: 1px dashed rgba(148, 163, 184, 0.18);
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  ul.list li:last-child { border-bottom: none; }
+  .log-box {
+    font-family: var(--mono);
+    font-size: 0.73rem;
+    line-height: 1.45;
+    max-height: 190px;
+    overflow-y: auto;
+    color: var(--muted);
+    background: rgba(2, 6, 23, 0.65);
+    border-radius: 8px;
+    padding: 10px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .muted { color: var(--muted); }
+  .ok-txt { color: var(--ok); }
+  .err-txt { color: var(--err); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="glyph">◈</span>
+    <span>ARIADNE MISSION CONTROL</span>
+    <span id="b-ver" class="badge">v0.1.0-dev</span>
+  </div>
+  <div class="badges">
+    <span id="b-model" class="badge">model: …</span>
+    <span id="b-maze" class="badge">maze: …</span>
+    <span id="b-desk" class="badge">desk: …</span>
+    <span id="b-ro" class="badge" style="display:none">READ-ONLY</span>
+  </div>
+  <div class="auth-bar">
+    <input id="token" type="password" placeholder="Bearer token (optional)" size="22">
+    <button id="refresh" type="button">Refresh</button>
+  </div>
+</header>
+
+<main>
+  <section class="stats">
+    <div class="stat"><div class="k">Tools</div><div id="s-tools" class="v">–</div></div>
+    <div class="stat"><div class="k">Skills</div><div id="s-skills" class="v">–</div></div>
+    <div class="stat"><div class="k">Cron Jobs</div><div id="s-cron" class="v">–</div></div>
+    <div class="stat"><div class="k">Devices</div><div id="s-devs" class="v">–</div></div>
+    <div class="stat"><div class="k">Learn Recs</div><div id="s-learn" class="v">–</div></div>
+    <div class="stat"><div class="k">Sessions</div><div id="s-sess" class="v">–</div></div>
+  </section>
+
+  <section class="card">
+    <h2><span>Live Streaming Chat</span><span id="chat-state" class="muted">idle</span></h2>
+    <div id="chat-log" class="chat-log">
+      <div class="msg assistant">Connected to Ariadne Mission Control. Send a prompt below to stream from <code>/v1/chat/completions</code>.</div>
+    </div>
+    <form id="chat-form" class="chat-form">
+      <textarea id="prompt" placeholder="Ask Ariadne anything… (Enter to send, Shift+Enter for newline)"></textarea>
+      <button type="submit">Send</button>
+    </form>
+  </section>
+
+  <div class="stack">
+    <section class="card">
+      <h2><span>Recent Sessions</span></h2>
+      <ul id="sessions" class="list"><li class="muted">Loading…</li></ul>
+    </section>
+
+    <section class="card">
+      <h2><span>Paired Gateway Devices</span></h2>
+      <ul id="devices" class="list"><li class="muted">Loading…</li></ul>
+    </section>
+
+    <section class="card">
+      <h2><span>Logbook Tail</span></h2>
+      <div id="logs" class="log-box">Waiting for /api/overview…</div>
+    </section>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const tokenEl = $('token');
+tokenEl.value = sessionStorage.getItem('ariadne_token') || '';
+tokenEl.addEventListener('input', () => sessionStorage.setItem('ariadne_token', tokenEl.value.trim()));
+
+function authHeaders(extra = {}) {
+  const tok = tokenEl.value.trim();
+  return tok ? { ...extra, Authorization: 'Bearer ' + tok } : { ...extra };
+}
+
+function setBadge(el, label, ok) {
+  el.textContent = label;
+  el.className = 'badge ' + (ok ? 'ok' : '');
+}
+
+async function refresh() {
+  try {
+    const res = await fetch('/api/overview', { headers: authHeaders() });
+    if (!res.ok) {
+      $('logs').textContent = res.status === 401
+        ? '401 Unauthorized — enter your --serve-key or paired ard_* device token above.'
+        : 'HTTP ' + res.status;
+      return;
+    }
+    const d = await res.json();
+    $('b-ver').textContent = 'v' + d.version;
+    $('b-model').textContent = d.model;
+    setBadge($('b-maze'), d.maze_ready ? 'maze:ok' : 'maze:off', d.maze_ready);
+    setBadge($('b-desk'), d.desktop_ready ? 'desk:ready' : 'desk:off', d.desktop_ready);
+    $('b-ro').style.display = d.read_only ? 'inline-block' : 'none';
+    $('b-ro').className = 'badge warn';
+
+    $('s-tools').textContent = d.tools;
+    $('s-skills').textContent = d.skills;
+    $('s-cron').textContent = d.cron_jobs;
+    const activeDevs = (d.devices || []).filter(x => !x.revoked).length;
+    $('s-devs').textContent = activeDevs + '/' + (d.devices || []).length;
+    $('s-learn').textContent = d.learn ? d.learn.records : 0;
+    $('s-sess').textContent = (d.sessions || []).length;
+
+    const sessUl = $('sessions');
+    sessUl.innerHTML = '';
+    if (!d.sessions || !d.sessions.length) {
+      sessUl.innerHTML = '<li class="muted">No saved sessions yet</li>';
+    } else {
+      for (const s of d.sessions.slice(0, 6)) {
+        const li = document.createElement('li');
+        li.innerHTML = '<span></span><span class="muted"></span>';
+        li.children[0].textContent = s.title || s.id;
+        li.children[1].textContent = s.message_count + 'm';
+        sessUl.appendChild(li);
+      }
+    }
+
+    const devUl = $('devices');
+    devUl.innerHTML = '';
+    if (!d.devices || !d.devices.length) {
+      devUl.innerHTML = '<li class="muted">No paired devices</li>';
+    } else {
+      for (const dev of d.devices) {
+        const li = document.createElement('li');
+        li.innerHTML = '<span></span><span></span>';
+        li.children[0].textContent = dev.name + ' (' + dev.id.slice(-6) + ')';
+        li.children[1].textContent = dev.revoked ? 'revoked' : 'active';
+        li.children[1].className = dev.revoked ? 'err-txt' : 'ok-txt';
+        devUl.appendChild(li);
+      }
+    }
+
+    $('logs').textContent = (d.logs && d.logs.length) ? d.logs.join('\n') : '(logbook empty)';
+  } catch (e) {
+    $('logs').textContent = 'Error: ' + e;
+  }
+}
+
+$('refresh').addEventListener('click', refresh);
+
+const chatLog = $('chat-log');
+const promptEl = $('prompt');
+promptEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    $('chat-form').requestSubmit();
+  }
+});
+
+$('chat-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const text = promptEl.value.trim();
+  if (!text) return;
+  promptEl.value = '';
+
+  const uDiv = document.createElement('div');
+  uDiv.className = 'msg user';
+  uDiv.textContent = text;
+  chatLog.appendChild(uDiv);
+
+  const aDiv = document.createElement('div');
+  aDiv.className = 'msg assistant';
+  aDiv.textContent = '…';
+  chatLog.appendChild(aDiv);
+  chatLog.scrollTop = chatLog.scrollHeight;
+  $('chat-state').textContent = 'streaming…';
+
+  try {
+    const res = await fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ model: 'ariadne', stream: true, messages: [{ role: 'user', content: text }] }),
+    });
+    if (!res.ok) {
+      aDiv.className = 'msg assistant err';
+      aDiv.textContent = 'HTTP ' + res.status + ': ' + await res.text();
+      $('chat-state').textContent = 'error';
+      return;
+    }
+    aDiv.textContent = '';
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const parts = buf.split('\n');
+      buf = parts.pop() || '';
+      for (const line of parts) {
+        if (!line.startsWith('data: ')) continue;
+        const payload = line.slice(6).trim();
+        if (payload === '[DONE]') continue;
+        try {
+          const obj = JSON.parse(payload);
+          const delta = obj.choices?.[0]?.delta?.content;
+          if (delta) {
+            aDiv.textContent += delta;
+            chatLog.scrollTop = chatLog.scrollHeight;
+          }
+        } catch {}
+      }
+    }
+    $('chat-state').textContent = 'done';
+    refresh();
+  } catch (err) {
+    aDiv.className = 'msg assistant err';
+    aDiv.textContent = 'Error: ' + err;
+    $('chat-state').textContent = 'error';
+  }
+});
+
+refresh();
+setInterval(refresh, 15000);
+</script>
+</body>
+</html>

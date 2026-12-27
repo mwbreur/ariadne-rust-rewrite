@@ -10,7 +10,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ariadne_agent::{AgentEvent, RunOutcome};
+use ariadne_agent::{AgentEvent, RunOutcome, probe_models_endpoint};
 use ariadne_core::{
     AriadneHome, Config, Message, Session, derive_title, list_sessions, load_session,
     new_session_id, now_unix, save_session,
@@ -29,7 +29,7 @@ use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use serde_json::{Value, json};
 use unicode_width::UnicodeWidthStr;
 
@@ -46,6 +46,7 @@ const SLASH_COMMANDS: &[&str] = &[
     "/confirm",
     "/copy",
     "/cron",
+    "/doctor",
     "/exit",
     "/gateway",
     "/help",
@@ -301,6 +302,7 @@ enum SlashCmd {
     Copy,
     Save(String),
     Cron(Option<String>),
+    Doctor,
     Gateway(Option<String>),
     Model(Option<String>),
     ToggleReasoning,
@@ -333,6 +335,7 @@ fn parse_slash(raw: &str) -> Option<SlashCmd> {
         "/copy" => Some(SlashCmd::Copy),
         "/save" => arg.map(|p| SlashCmd::Save(p.to_owned())),
         "/cron" => Some(SlashCmd::Cron(arg.map(str::to_owned))),
+        "/doctor" => Some(SlashCmd::Doctor),
         "/gateway" => Some(SlashCmd::Gateway(arg.map(str::to_owned))),
         "/model" => Some(SlashCmd::Model(arg.map(str::to_owned))),
         "/reasoning" => Some(SlashCmd::ToggleReasoning),
@@ -371,6 +374,7 @@ struct TuiState {
     turn_chars: usize,
     spinner_tick: usize,
     show_reasoning: bool,
+    show_help_modal: bool,
     sidebar_override: Option<bool>,
     auto_scroll: bool,
     scroll: u16,
@@ -386,6 +390,7 @@ struct TuiState {
     tool_started_at: Option<Instant>,
     model: String,
     base_url: String,
+    api_key: String,
     cwd: String,
     desktop_ready: bool,
     maze_ready: bool,
@@ -411,6 +416,7 @@ impl TuiState {
     fn new(
         model: String,
         base_url: String,
+        api_key: String,
         info: RuntimeInfo,
         tool_list: Vec<String>,
         ledger: Option<Ledger>,
@@ -464,6 +470,7 @@ impl TuiState {
             turn_chars: 0,
             spinner_tick: 0,
             show_reasoning: false,
+            show_help_modal: false,
             sidebar_override: None,
             auto_scroll: true,
             scroll: 0,
@@ -479,6 +486,7 @@ impl TuiState {
             tool_started_at: None,
             model,
             base_url,
+            api_key,
             cwd,
             desktop_ready: info.desktop_ready,
             maze_ready: info.maze_ready,
@@ -1100,6 +1108,58 @@ impl TuiState {
         let cursor_x = chunks[2].x + 1 + (cursor_col as u16).saturating_sub(h_scroll);
         let cursor_y = chunks[2].y + 1 + (cursor_line as u16).saturating_sub(v_scroll);
         frame.set_cursor_position(Position::new(cursor_x, cursor_y));
+
+        if self.show_help_modal {
+            let mw = area.width.saturating_sub(6).min(72);
+            let mh = area.height.saturating_sub(4).min(20);
+            let modal = Rect::new(
+                area.x + (area.width.saturating_sub(mw)) / 2,
+                area.y + (area.height.saturating_sub(mh)) / 2,
+                mw,
+                mh,
+            );
+            frame.render_widget(Clear, modal);
+            let lines = vec![
+                Line::from(Span::styled(
+                    "KEYBOARD SHORTCUTS",
+                    Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
+                )),
+                Line::from("  F1            Toggle this help overlay"),
+                Line::from("  Ctrl+L        Cycle color skin (neural/ember/matrix/mono)"),
+                Line::from("  Ctrl+B        Toggle live Inspector sidebar"),
+                Line::from("  Ctrl+R        Toggle reasoning trace display"),
+                Line::from("  Shift/Alt+↵   Insert newline in prompt"),
+                Line::from("  Tab           Autocomplete /slash command"),
+                Line::from("  ↑ / ↓         Prompt history (persisted)"),
+                Line::from("  PageUp/Down   Scroll transcript"),
+                Line::from("  Esc / Ctrl+C  Close modal / interrupt active turn"),
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "SLASH COMMANDS",
+                    Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
+                )),
+                Line::from("  /doctor  /status  /tools  /model [name]  /confirm  /compact"),
+                Line::from("  /skills [q]  /cron [...]  /gateway [...]  /sessions  /resume <id>"),
+                Line::from("  /learn  /pin <note>  /maze <q>  /copy  /save <path>  /clear  /quit"),
+                Line::raw(""),
+                Line::from(Span::styled(
+                    "Press F1 or Esc to close",
+                    Style::default().fg(th.muted).add_modifier(Modifier::ITALIC),
+                )),
+            ];
+            let overlay = Paragraph::new(lines)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(th.accent))
+                        .title(Span::styled(
+                            " Ariadne Help ",
+                            Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
+                        )),
+                )
+                .wrap(Wrap { trim: false });
+            frame.render_widget(overlay, modal);
+        }
     }
 }
 
@@ -1317,6 +1377,7 @@ pub fn run_tui(
     let mut state = TuiState::new(
         model,
         cfg.model.base_url.clone(),
+        cfg.model.api_key.clone(),
         info,
         tool_list,
         ledger,
@@ -1469,8 +1530,13 @@ fn handle_key(
         KeyCode::Char('u') if ctrl => {
             state.input.clear();
         }
+        KeyCode::F(1) => {
+            state.show_help_modal = !state.show_help_modal;
+        }
         KeyCode::Esc => {
-            if state.busy {
+            if state.show_help_modal {
+                state.show_help_modal = false;
+            } else if state.busy {
                 interrupt.store(true, Ordering::SeqCst);
             }
         }
@@ -1498,9 +1564,42 @@ fn handle_key(
             if let Some(sc) = parse_slash(trimmed) {
                 match sc {
                     SlashCmd::Help => state.entries.push(Entry::Notice(
-                        "Commands: /help, /status, /tools, /model [name], /confirm, /compact, /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|ember|matrix|mono] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /clear (/new), /quit"
+                        "Commands: /help (or F1), /doctor, /status, /tools, /model [name], /confirm, /compact, /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|ember|matrix|mono] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /clear (/new), /quit"
                             .to_owned(),
                     )),
+                    SlashCmd::Doctor => {
+                        let t0 = Instant::now();
+                        let llm_line = match probe_models_endpoint(
+                            &state.base_url,
+                            &state.api_key,
+                            Duration::from_secs(3),
+                        ) {
+                            Ok(code) => format!("llm: HTTP {code} ({}ms)", t0.elapsed().as_millis()),
+                            Err(e) => format!("llm: ERROR ({e})"),
+                        };
+                        let maze_line = match &state.maze_client {
+                            Some(c) => {
+                                let tm = Instant::now();
+                                let ok = c.probe();
+                                format!(
+                                    "maze: {} ({}ms)",
+                                    if ok { "ok" } else { "offline" },
+                                    tm.elapsed().as_millis()
+                                )
+                            }
+                            None => "maze: off".to_owned(),
+                        };
+                        let desk_line = if state.desktop_ready { "desk: ready" } else { "desk: off" };
+                        let learn_line = match &state.ledger {
+                            Some(l) => format!("learn: {} rec", l.stats().records),
+                            None => "learn: off".to_owned(),
+                        };
+                        state.entries.push(Entry::Notice(format!(
+                            "doctor — {llm_line} | {maze_line} | {desk_line} | {learn_line} | skills={} | tools={}",
+                            state.catalogue.len(),
+                            state.tool_list.len()
+                        )));
+                    }
                     SlashCmd::Confirm => {
                         state.confirm_mode = !state.confirm_mode;
                         confirm_flag.store(state.confirm_mode, Ordering::Relaxed);
@@ -1934,6 +2033,7 @@ mod tests {
         assert_eq!(parse_slash("/save"), None);
         assert_eq!(parse_slash("/cron"), Some(SlashCmd::Cron(None)));
         assert_eq!(parse_slash("/cron list"), Some(SlashCmd::Cron(Some("list".to_owned()))));
+        assert_eq!(parse_slash("/doctor"), Some(SlashCmd::Doctor));
         assert_eq!(parse_slash("/gateway"), Some(SlashCmd::Gateway(None)));
         assert_eq!(parse_slash("/gateway pair laptop"), Some(SlashCmd::Gateway(Some("pair laptop".to_owned()))));
         assert_eq!(parse_slash("/model"), Some(SlashCmd::Model(None)));
@@ -1990,6 +2090,7 @@ mod tests {
         let mut st = TuiState::new(
             "m".to_owned(),
             "http://x/v1".to_owned(),
+            String::new(),
             info,
             vec![],
             None,
