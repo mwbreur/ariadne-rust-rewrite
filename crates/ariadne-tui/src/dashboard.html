@@ -1031,7 +1031,7 @@ $('maze-rem-form').addEventListener('submit', async (e) => {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({
-      title: $('maze-title').value.trim(),
+      label: $('maze-title').value.trim(),
       content: $('maze-content').value.trim(),
     }),
   });

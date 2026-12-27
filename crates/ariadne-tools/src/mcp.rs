@@ -82,6 +82,17 @@ fn extract_tool_text(result: &Value) -> String {
     result.to_string()
 }
 
+fn strip_null_args(args: Value) -> Value {
+    match args {
+        Value::Object(m) => Value::Object(
+            m.into_iter()
+                .filter(|(_, v)| !v.is_null())
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 pub struct McpClient {
     url: String,
     http: reqwest::blocking::Client,
@@ -242,11 +253,15 @@ impl McpClient {
         let sid = self.ensure_session()?;
         let params = json!({
             "name": name,
-            "arguments": arguments,
+            "arguments": strip_null_args(arguments),
         });
         let rpc = self.send_rpc("tools/call", params, sid.as_deref())?;
         let result = extract_rpc_result(&rpc)?;
-        Ok(extract_tool_text(result))
+        let text = extract_tool_text(result);
+        if result.get("isError").and_then(Value::as_bool) == Some(true) {
+            return Err(text);
+        }
+        Ok(text)
     }
 }
 
@@ -385,6 +400,65 @@ mod tests {
         assert_eq!(entries[0].toolset, "mcp:demo");
         let out = (entries[0].handler.as_ref().unwrap())(&json!({ "msg": "hi" })).unwrap();
         assert_eq!(out, "pong:hi");
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn strip_null_args_drops_only_null_object_fields() {
+        let cleaned = strip_null_args(json!({ "a": 1, "b": null, "c": "ok" }));
+        assert_eq!(cleaned, json!({ "a": 1, "c": "ok" }));
+        assert_eq!(strip_null_args(json!("scalar")), json!("scalar"));
+    }
+
+    #[test]
+    fn call_tool_returns_err_when_is_error_is_true() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for i in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let body = read_http_body(&mut s);
+                let req: Value = serde_json::from_str(&body).unwrap();
+                let id = req["id"].clone();
+                let payload = match req["method"].as_str().unwrap() {
+                    "initialize" => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {} }
+                    }),
+                    "tools/call" => {
+                        assert!(req["params"]["arguments"].get("opt").is_none());
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "isError": true,
+                                "content": [{ "type": "text", "text": "bad arg" }]
+                            }
+                        })
+                    }
+                    other => panic!("unexpected method {other} at step {i}"),
+                };
+                let body_out = payload.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_out}",
+                    body_out.len()
+                );
+                s.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let client = McpClient::new(
+            &format!("http://{addr}/mcp"),
+            &BTreeMap::new(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let err = client
+            .call_tool("demo", json!({ "msg": "hi", "opt": null }))
+            .unwrap_err();
+        assert_eq!(err, "bad arg");
 
         server.join().unwrap();
     }

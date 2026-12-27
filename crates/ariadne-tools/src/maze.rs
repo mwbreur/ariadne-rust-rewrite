@@ -57,16 +57,23 @@ fn extract_mcp_text(rpc: &Value) -> Result<String, String> {
     let Some(result) = rpc.get("result") else {
         return Ok(rpc.to_string());
     };
-    if let Some(items) = result.get("content").and_then(Value::as_array) {
+    let text = if let Some(items) = result.get("content").and_then(Value::as_array) {
         let texts: Vec<&str> = items
             .iter()
             .filter_map(|item| item.get("text").and_then(Value::as_str))
             .collect();
         if !texts.is_empty() {
-            return Ok(texts.join("\n"));
+            texts.join("\n")
+        } else {
+            result.to_string()
         }
+    } else {
+        result.to_string()
+    };
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        return Err(text);
     }
-    Ok(result.to_string())
+    Ok(text)
 }
 
 pub struct MazeClient {
@@ -372,5 +379,18 @@ mod tests {
         let only_body = build_remember_params(&json!({ "content": "only body" })).unwrap();
         assert_eq!(only_body, json!({ "content": "only body" }));
         assert!(only_body.get("label").is_none());
+    }
+
+    #[test]
+    fn treats_mcp_is_error_result_as_err() {
+        let rpc = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "result": {
+                "isError": true,
+                "content": [{ "type": "text", "text": "Invalid arguments" }]
+            }
+        });
+        assert_eq!(extract_mcp_text(&rpc).unwrap_err(), "Invalid arguments");
     }
 }
