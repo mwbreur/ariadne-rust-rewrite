@@ -628,3 +628,129 @@ pub fn run_due_cron_jobs(home: &AriadneHome, cfg: &Config) -> Result<usize, Stri
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn run_due_cron_jobs_surfaces_partial_persistence_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "ariadne-cron-fault-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = AriadneHome::new(&root);
+
+        // Minimal mock server returning 404 for /props and a JSON completion for /v1/chat/completions.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let header_end = loop {
+                    let Ok(n) = s.read(&mut buf) else {
+                        break None;
+                    };
+                    if n == 0 {
+                        break None;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(pos);
+                    }
+                };
+                let Some(pos) = header_end else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&raw[..pos]).into_owned();
+                let content_len = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while raw.len() < pos + 4 + content_len {
+                    match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                    }
+                }
+                if head.starts_with("POST /v1/chat/completions") {
+                    let sse = concat!(
+                        "data: {\"id\":\"chatcmpl-cron-test\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"all systems nominal\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"id\":\"chatcmpl-cron-test\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{sse}"
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                    break;
+                } else {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        // Seed a due job by backdating next_run_unix in jobs.json.
+        let store = JobStore::new(home.cron());
+        let job = store.create("healthcheck", "every:60", "report status").unwrap();
+        let jobs_path = home.cron().join("jobs.json");
+        let mut jobs: Vec<Value> =
+            serde_json::from_str(&std::fs::read_to_string(&jobs_path).unwrap()).unwrap();
+        jobs[0]["next_run_unix"] = json!(1);
+        std::fs::write(&jobs_path, serde_json::to_vec_pretty(&jobs).unwrap()).unwrap();
+
+        // Inject a failure specifically on session persistence by creating a file at home.sessions().
+        std::fs::create_dir_all(home.sessions().parent().unwrap()).unwrap();
+        std::fs::write(home.sessions(), b"not-a-directory").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.model.base_url = format!("http://{addr}/v1");
+        cfg.memory.mazemaker_url.clear();
+        cfg.desktop.enabled = false;
+        cfg.learn.enabled = false;
+
+        let err = run_due_cron_jobs(&home, &cfg).expect_err("expected persistence error");
+        assert!(err.contains("save session"), "unexpected error: {err}");
+
+        // Output write must still succeed despite session write failure.
+        let out_dir = home.cron().join("outputs").join(&job.id);
+        let out_file = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .next()
+            .expect("job output file should exist")
+            .path();
+        assert!(
+            std::fs::read_to_string(out_file)
+                .unwrap()
+                .contains("all systems nominal")
+        );
+
+        // Job state must record the run and surface the bookkeeping failure.
+        let after = store.list(true).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].run_count, 1);
+        let last_err = after[0].last_error.as_deref().unwrap_or("");
+        assert!(last_err.contains("save session"), "last_error={last_err}");
+
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
