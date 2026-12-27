@@ -2403,7 +2403,7 @@ impl TuiState {
                     let visible_count = tiles.len().min(cols * max_rows);
                     let rows = visible_count.div_ceil(cols);
                     let row_constraints: Vec<Constraint> = (0..rows)
-                        .map(|_| Constraint::Min(7))
+                        .map(|_| Constraint::Ratio(1, rows as u32))
                         .collect();
                     let row_rects = Layout::vertical(row_constraints).split(layout[1]);
 
@@ -2431,11 +2431,9 @@ impl TuiState {
                             .finished_ms
                             .unwrap_or_else(|| tile.started_at.elapsed().as_millis() as u64);
                         let title = format!(
-                            " #{} · {glyph} {} · turn {}/{} · {} ",
+                            " #{} · {glyph} {} · {} ",
                             tile.id,
                             tile.status.label(),
-                            tile.iteration,
-                            tile.max_iterations,
                             fmt_ms(elapsed_ms)
                         );
                         let block = Block::default()
@@ -2449,66 +2447,51 @@ impl TuiState {
                         let inner = block.inner(cell);
                         frame.render_widget(block, cell);
 
-                        let text_w = inner.width.saturating_sub(7).max(8) as usize;
-                        let full_w = inner.width.saturating_sub(1).max(8) as usize;
-                        let state_line = if let Some(ref tool) = tile.current_tool {
-                            format!("⚙ {tool}…")
+                        if inner.width == 0 || inner.height == 0 {
+                            continue;
+                        }
+                        let w = inner.width.max(8) as usize;
+                        if inner.height > 7 {
+                            let sections = Layout::vertical([
+                                Constraint::Length(6),
+                                Constraint::Length(1),
+                                Constraint::Min(0),
+                            ])
+                            .split(inner);
+                            let (fixed_lines, output_lines) = build_subagent_tile_parts(
+                                &tile,
+                                w,
+                                sections[2].height as usize,
+                                &th,
+                            );
+                            frame.render_widget(Paragraph::new(fixed_lines), sections[0]);
+                            frame.render_widget(
+                                Paragraph::new(Line::from(Span::styled(
+                                    "─".repeat(inner.width as usize),
+                                    Style::default().fg(th.dim),
+                                ))),
+                                sections[1],
+                            );
+                            frame.render_widget(Paragraph::new(output_lines), sections[2]);
+                        } else if inner.height == 7 {
+                            let sections = Layout::vertical([
+                                Constraint::Length(6),
+                                Constraint::Min(0),
+                            ])
+                            .split(inner);
+                            let (fixed_lines, output_lines) = build_subagent_tile_parts(
+                                &tile,
+                                w,
+                                sections[1].height as usize,
+                                &th,
+                            );
+                            frame.render_widget(Paragraph::new(fixed_lines), sections[0]);
+                            frame.render_widget(Paragraph::new(output_lines), sections[1]);
                         } else {
-                            format!(
-                                "{} tool{}",
-                                tile.tool_calls,
-                                if tile.tool_calls == 1 { "" } else { "s" }
-                            )
-                        };
-                        let mut body = vec![
-                            Line::from(vec![
-                                Span::styled("goal:  ", Style::default().fg(th.label)),
-                                Span::styled(
-                                    clip_chars(&tile.goal, text_w),
-                                    Style::default().fg(th.text).add_modifier(Modifier::BOLD),
-                                ),
-                            ]),
-                            Line::from(vec![
-                                Span::styled("state: ", Style::default().fg(th.label)),
-                                Span::styled(
-                                    clip_chars(&state_line, text_w),
-                                    Style::default().fg(if tile.current_tool.is_some() {
-                                        th.gold
-                                    } else {
-                                        th.muted
-                                    }),
-                                ),
-                            ]),
-                        ];
-                        for entry in tile.recent_log.iter().rev().take(3).rev() {
-                            body.push(Line::from(Span::styled(
-                                clip_chars(entry, full_w),
-                                Style::default().fg(th.muted),
-                            )));
+                            let (mut fixed_lines, _) = build_subagent_tile_parts(&tile, w, 0, &th);
+                            fixed_lines.truncate(inner.height as usize);
+                            frame.render_widget(Paragraph::new(fixed_lines), inner);
                         }
-                        if let Some(ref err) = tile.error {
-                            body.push(Line::from(Span::styled(
-                                clip_chars(&format!("err: {err}"), full_w),
-                                Style::default().fg(th.err),
-                            )));
-                        } else if !tile.summary.is_empty() {
-                            let flat = tile.summary.replace('\n', " ");
-                            let tail: String = {
-                                let chars: Vec<char> = flat.chars().collect();
-                                if chars.len() > full_w {
-                                    let start = chars.len() - (full_w.saturating_sub(1));
-                                    let s: String = chars[start..].iter().collect();
-                                    format!("…{s}")
-                                } else {
-                                    flat
-                                }
-                            };
-                            body.push(Line::from(Span::styled(
-                                tail,
-                                Style::default().fg(th.text),
-                            )));
-                        }
-                        frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), inner);
                     }
                 }
             }
@@ -3187,6 +3170,134 @@ fn summarize_tool_result(name: &str, ok: bool, raw: &str) -> String {
         }
         _ => clip_chars(raw, 160),
     }
+}
+
+fn build_subagent_tile_parts(
+    tile: &SubagentTile,
+    width: usize,
+    output_height: usize,
+    th: &Theme,
+) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
+    let val_w = width.saturating_sub(8).max(8);
+    let status_col = match tile.status {
+        SubagentStatus::Running => th.hot,
+        SubagentStatus::Completed => th.ok,
+        SubagentStatus::MaxIterations => th.warn,
+        SubagentStatus::Failed | SubagentStatus::Interrupted => th.err,
+    };
+    let (state_text, state_col) = if let Some(ref tool) = tile.current_tool {
+        (format!("⚙ {tool}…"), th.gold)
+    } else {
+        (
+            format!(
+                "{} · {} tool{}",
+                tile.status.label(),
+                tile.tool_calls,
+                if tile.tool_calls == 1 { "" } else { "s" }
+            ),
+            status_col,
+        )
+    };
+    let action_0 = tile.recent_actions.first().map(String::as_str).unwrap_or("—");
+    let action_1 = tile.recent_actions.get(1).map(String::as_str).unwrap_or("—");
+    let elapsed_ms = tile
+        .finished_ms
+        .unwrap_or_else(|| tile.started_at.elapsed().as_millis() as u64);
+    let fixed_lines = vec![
+        Line::from(vec![
+            Span::styled("goal:   ", Style::default().fg(th.label)),
+            Span::styled(
+                clip_chars(&tile.goal, val_w),
+                Style::default().fg(th.text).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("folder: ", Style::default().fg(th.label)),
+            Span::styled(
+                clip_chars(&tile.folder, val_w),
+                Style::default().fg(th.muted),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("state:  ", Style::default().fg(th.label)),
+            Span::styled(clip_chars(&state_text, val_w), Style::default().fg(state_col)),
+        ]),
+        Line::from(vec![
+            Span::styled("action: ", Style::default().fg(th.label)),
+            Span::styled(
+                clip_chars(action_0, val_w),
+                Style::default().fg(if tile.recent_actions.is_empty() {
+                    th.muted
+                } else {
+                    th.accent
+                }),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("action: ", Style::default().fg(th.label)),
+            Span::styled(
+                clip_chars(action_1, val_w),
+                Style::default().fg(if tile.recent_actions.len() < 2 {
+                    th.muted
+                } else {
+                    th.accent
+                }),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("turn:   ", Style::default().fg(th.label)),
+            Span::styled(
+                clip_chars(
+                    &format!(
+                        "{}/{} · {}",
+                        tile.iteration,
+                        tile.max_iterations,
+                        fmt_ms(elapsed_ms)
+                    ),
+                    val_w,
+                ),
+                Style::default().fg(th.muted),
+            ),
+        ]),
+    ];
+
+    if output_height == 0 {
+        return (fixed_lines, Vec::new());
+    }
+    let source = if !tile.output_stream.trim().is_empty() {
+        tile.output_stream.as_str()
+    } else if let Some(ref err) = tile.error {
+        err.as_str()
+    } else {
+        tile.summary.as_str()
+    };
+    let wrap_w = width.max(8);
+    let mut wrapped: Vec<Line<'static>> = Vec::new();
+    for raw in source.split('\n') {
+        let style = if raw.starts_with("◈ ") {
+            Style::default().fg(th.muted).add_modifier(Modifier::ITALIC)
+        } else if raw.starts_with("▸ ") {
+            Style::default().fg(th.accent)
+        } else if raw.starts_with("◂ ") {
+            Style::default().fg(th.muted)
+        } else if raw.starts_with("✗ ") {
+            Style::default().fg(th.err)
+        } else {
+            Style::default().fg(th.text)
+        };
+        for (spans, _) in wrap_spans_to_width(vec![Span::styled(raw.to_owned(), style)], wrap_w) {
+            wrapped.push(Line::from(spans));
+        }
+    }
+    while wrapped
+        .last()
+        .is_some_and(|l| l.to_string().trim().is_empty())
+    {
+        wrapped.pop();
+    }
+    let skip = wrapped.len().saturating_sub(output_height);
+    let output_lines: Vec<Line<'static>> = wrapped.into_iter().skip(skip).collect();
+    (fixed_lines, output_lines)
 }
 
 fn wrap_spans_to_width(spans: Vec<Span<'static>>, max_w: usize) -> Vec<(Vec<Span<'static>>, usize)> {
@@ -5180,6 +5291,7 @@ mod tests {
         st.subagents.lock().unwrap().push(SubagentTile {
             id: 1,
             goal: "audit auth flow".to_owned(),
+            folder: "E:\\Iterform\\ariadne".to_owned(),
             status: SubagentStatus::Running,
             iteration: 2,
             max_iterations: 12,
@@ -5187,7 +5299,9 @@ mod tests {
             tool_calls: 3,
             started_at: Instant::now(),
             finished_ms: None,
+            recent_actions: vec!["▸ read_file src/auth.rs".to_owned(), "✓ list_dir".to_owned()],
             recent_log: vec!["spawned".to_owned(), "turn 2/12".to_owned(), "▸ read_file".to_owned()],
+            output_stream: String::new(),
             summary: String::new(),
             error: None,
         });
@@ -5215,5 +5329,50 @@ mod tests {
         assert!(text.contains("running 1 subagent"), "got:\n{text}");
         assert!(text.contains("#1 turn 2/12 (read_file)"), "got:\n{text}");
         assert!(text.contains("F3 for AGENTS"), "got:\n{text}");
+    }
+
+    #[test]
+    fn subagent_tile_keeps_fixed_header_and_scrolls_output_tail() {
+        let th = Skin::Neural.theme();
+        let stream = (1..=20)
+            .map(|i| format!("output line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tile = SubagentTile {
+            id: 2,
+            goal: "scan crates for panics".to_owned(),
+            folder: "E:\\Iterform\\ariadne".to_owned(),
+            status: SubagentStatus::Running,
+            iteration: 3,
+            max_iterations: 12,
+            current_tool: Some("run_terminal".to_owned()),
+            tool_calls: 4,
+            started_at: Instant::now(),
+            finished_ms: Some(1234),
+            recent_actions: vec![
+                "▸ read_file src/main.rs".to_owned(),
+                "▸ run_terminal cargo test".to_owned(),
+            ],
+            recent_log: Vec::new(),
+            output_stream: stream,
+            summary: String::new(),
+            error: None,
+        };
+        let (fixed, output) = build_subagent_tile_parts(&tile, 60, 4, &th);
+        assert_eq!(fixed.len(), 6);
+        assert!(fixed[0].to_string().starts_with("goal:"));
+        assert!(fixed[1].to_string().starts_with("folder:"));
+        assert!(fixed[2].to_string().starts_with("state:"));
+        assert!(fixed[3].to_string().starts_with("action:"));
+        assert!(fixed[4].to_string().starts_with("action:"));
+        assert!(fixed[5].to_string().starts_with("turn:"));
+        assert_eq!(output.len(), 4);
+        let out_text: String = output
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(out_text.contains("output line 20"), "got:\n{out_text}");
+        assert!(!out_text.contains("output line 1\n") && out_text != "output line 1");
     }
 }

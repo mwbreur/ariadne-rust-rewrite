@@ -47,6 +47,7 @@ impl SubagentStatus {
 pub struct SubagentTile {
     pub id: usize,
     pub goal: String,
+    pub folder: String,
     pub status: SubagentStatus,
     pub iteration: usize,
     pub max_iterations: usize,
@@ -54,7 +55,9 @@ pub struct SubagentTile {
     pub tool_calls: usize,
     pub started_at: Instant,
     pub finished_ms: Option<u64>,
+    pub recent_actions: Vec<String>,
     pub recent_log: Vec<String>,
+    pub output_stream: String,
     pub summary: String,
     pub error: Option<String>,
 }
@@ -168,11 +171,63 @@ fn skills_tool_entries(
     ]
 }
 
+const SUBAGENT_OUTPUT_CAP_BYTES: usize = 16_384;
+
 fn push_subagent_log(tile: &mut SubagentTile, line: String) {
     tile.recent_log.push(line);
     if tile.recent_log.len() > 12 {
         tile.recent_log.remove(0);
     }
+}
+
+fn push_subagent_action(tile: &mut SubagentTile, action: String) {
+    tile.recent_actions.push(action);
+    while tile.recent_actions.len() > 2 {
+        tile.recent_actions.remove(0);
+    }
+}
+
+fn append_subagent_output(tile: &mut SubagentTile, chunk: &str) {
+    if chunk.is_empty() {
+        return;
+    }
+    tile.output_stream.push_str(chunk);
+    if tile.output_stream.len() > SUBAGENT_OUTPUT_CAP_BYTES {
+        let mut cut = tile.output_stream.len() - SUBAGENT_OUTPUT_CAP_BYTES;
+        while cut < tile.output_stream.len() && !tile.output_stream.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tile.output_stream.drain(..cut);
+    }
+}
+
+fn clip_single_line(s: &str, max_chars: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = flat.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let trimmed: String = head.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{trimmed}…")
+    } else {
+        head
+    }
+}
+
+fn compact_tool_arg_preview(arguments: &str) -> String {
+    let raw = arguments.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(raw) {
+        for key in ["path", "file", "command", "cmd", "query", "pattern", "url", "goal"] {
+            if let Some(val) = v.get(key).and_then(Value::as_str)
+                && !val.trim().is_empty()
+            {
+                return clip_single_line(val, 48);
+            }
+        }
+    }
+    clip_single_line(raw, 48)
 }
 
 fn run_one_subagent(
@@ -185,12 +240,16 @@ fn run_one_subagent(
     max_iterations: usize,
 ) -> Result<Value, String> {
     let started_at = Instant::now();
+    let folder = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| ".".to_owned());
     let id = {
         let mut tiles = subagents.lock().unwrap_or_else(|p| p.into_inner());
         let id = tiles.len() + 1;
         tiles.push(SubagentTile {
             id,
             goal: goal.to_owned(),
+            folder,
             status: SubagentStatus::Running,
             iteration: 0,
             max_iterations,
@@ -198,7 +257,9 @@ fn run_one_subagent(
             tool_calls: 0,
             started_at,
             finished_ms: None,
+            recent_actions: Vec::new(),
             recent_log: vec!["spawned".to_owned()],
+            output_stream: String::new(),
             summary: String::new(),
             error: None,
         });
@@ -253,6 +314,7 @@ fn run_one_subagent(
     let mut summary = String::new();
     let mut iterations = 0usize;
     let mut last_err = None;
+    let mut in_reasoning = false;
     let outcome = child.run_subagent(&prompt, &mut |ev| match ev {
         AgentEvent::TurnStarted { iteration } => {
             iterations = iteration;
@@ -262,36 +324,90 @@ fn run_one_subagent(
                 push_subagent_log(tile, format!("turn {iteration}/{max_iterations}"));
             });
         }
+        AgentEvent::Reasoning(chunk) => {
+            let enter = !in_reasoning;
+            in_reasoning = true;
+            update(&|tile| {
+                if enter {
+                    let pfx = if tile.output_stream.is_empty() || tile.output_stream.ends_with('\n') {
+                        "◈ "
+                    } else {
+                        "\n◈ "
+                    };
+                    append_subagent_output(tile, pfx);
+                }
+                append_subagent_output(tile, &chunk);
+            });
+        }
         AgentEvent::ToolCallStarted { name } => {
             update(&|tile| {
                 tile.current_tool = Some(name.clone());
             });
         }
-        AgentEvent::ToolCall { name, .. } => {
+        AgentEvent::ToolCall { name, arguments, .. } => {
+            in_reasoning = false;
+            let preview = compact_tool_arg_preview(&arguments);
+            let action = if preview.is_empty() {
+                format!("▸ {name}")
+            } else {
+                format!("▸ {name} {preview}")
+            };
             update(&|tile| {
                 tile.current_tool = Some(name.clone());
                 tile.tool_calls += 1;
                 push_subagent_log(tile, format!("▸ {name}"));
+                push_subagent_action(tile, action.clone());
+                let sep = if tile.output_stream.is_empty() || tile.output_stream.ends_with('\n') {
+                    ""
+                } else {
+                    "\n"
+                };
+                append_subagent_output(tile, &format!("{sep}{action}\n"));
             });
         }
-        AgentEvent::ToolResult { name, ok, .. } => {
+        AgentEvent::ToolResult { name, ok, output, .. } => {
+            in_reasoning = false;
             let glyph = if ok { "✓" } else { "✗" };
+            let first_line = output
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(|l| clip_single_line(l, 120))
+                .unwrap_or_default();
             update(&|tile| {
                 tile.current_tool = None;
                 push_subagent_log(tile, format!("{glyph} {name}"));
+                push_subagent_action(tile, format!("{glyph} {name}"));
+                if !first_line.is_empty() {
+                    append_subagent_output(tile, &format!("◂ {first_line}\n"));
+                }
             });
         }
         AgentEvent::Content(chunk) => {
+            let exit_reasoning = in_reasoning;
+            in_reasoning = false;
             summary.push_str(&chunk);
             update(&|tile| {
+                if exit_reasoning {
+                    append_subagent_output(tile, "\n");
+                }
                 tile.summary.push_str(&chunk);
+                append_subagent_output(tile, &chunk);
             });
         }
         AgentEvent::Error(e) => {
+            in_reasoning = false;
             last_err = Some(e.clone());
             update(&|tile| {
                 tile.error = Some(e.clone());
                 push_subagent_log(tile, format!("✗ {e}"));
+                push_subagent_action(tile, "✗ error".to_owned());
+                let sep = if tile.output_stream.is_empty() || tile.output_stream.ends_with('\n') {
+                    ""
+                } else {
+                    "\n"
+                };
+                append_subagent_output(tile, &format!("{sep}✗ {e}\n"));
             });
         }
         _ => {}
@@ -1090,9 +1206,11 @@ mod tests {
         assert_eq!(tiles.len(), 3);
         for tile in tiles.iter() {
             assert_eq!(tile.status, SubagentStatus::Completed);
+            assert!(!tile.folder.is_empty());
             assert!(tile.iteration >= 1);
             assert!(tile.finished_ms.is_some());
             assert!(tile.summary.contains("ok"));
+            assert!(tile.output_stream.contains("ok"));
         }
 
         let _ = server.join();

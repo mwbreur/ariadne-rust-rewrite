@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.8] - 2026-12-28
+
+### Changed
+- **Fixed-header, down-scrolling `AGENTS` tiles**: locked the 6-row header (`goal`, `folder`, `state`, 2 recent `action` lines, `turn`) + divider at the top of each subagent tile and streamed live reasoning, tool call/result previews, and output into a rolling 16 KB down-scrolling pane below it (158 workspace tests).
+- **Dependencies**: upgraded `ratatui` `0.29.0` → `0.30.2` (updating transitive `lru` `0.12.5` → `0.18.5` and `crossterm` `0.28.1` → `0.29.0`), clearing Dependabot alert `#1` (`GHSA-rhfx-m35p-ff5j`) and closing `#9`.
+
 ## [1.3.7] - 2026-12-27
 
 ### Added
