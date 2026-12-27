@@ -347,7 +347,7 @@
   <div class="brand">
     <span class="glyph">◈</span>
     <span>ARIADNE MISSION CONTROL</span>
-    <span id="b-ver" class="badge">v1.1.1</span>
+    <span id="b-ver" class="badge">v1.2.0</span>
   </div>
   <div class="badges">
     <select id="model-select" title="Switch model"><option value="">model: …</option></select>
@@ -429,6 +429,22 @@
   </div>
 
   <div class="stack">
+    <section id="desktop-card" class="card" style="display:none">
+      <h2>
+        <span>Live Desktop Preview <span id="desk-meta" class="muted" style="font-weight:400"></span></span>
+        <span style="display:flex;gap:8px;align-items:center">
+          <label class="muted" style="font-size:0.7rem;display:flex;gap:4px;align-items:center;cursor:pointer">
+            <input id="desk-auto" type="checkbox" style="padding:0"> Auto (3s)
+          </label>
+          <button id="btn-desk-snap" class="mini" type="button">Snapshot</button>
+        </span>
+      </h2>
+      <div id="desk-wrap" style="text-align:center;background:#020617;border-radius:8px;padding:6px;border:1px solid var(--border)">
+        <img id="desk-img" alt="desktop preview" style="max-width:100%;max-height:260px;border-radius:6px;cursor:pointer;display:none">
+        <div id="desk-empty" class="muted" style="font-size:0.74rem;padding:12px">Click Snapshot to capture the Linux desktop</div>
+      </div>
+    </section>
+
     <section class="card">
       <h2>
         <span>Learn Ledger</span>
@@ -614,6 +630,7 @@ async function refresh() {
     }
     setBadge($('b-maze'), d.maze_ready ? 'maze:ok' : 'maze:off', d.maze_ready ? 'ok' : '');
     setBadge($('b-desk'), d.desktop_ready ? 'desk:ready' : 'desk:off', d.desktop_ready ? 'ok' : '');
+    $('desktop-card').style.display = d.desktop_ready ? 'block' : 'none';
     $('b-ro').style.display = d.read_only ? 'inline-block' : 'none';
 
     $('s-tools').textContent = d.tools;
@@ -1216,6 +1233,43 @@ $('chat-form').addEventListener('submit', async (e) => {
     $('btn-stop').style.display = 'none';
     activeAbort = null;
   }
+});
+
+let deskTimer = null;
+async function fetchDesktopSnapshot() {
+  const meta = $('desk-meta');
+  meta.textContent = 'capturing…';
+  try {
+    const res = await fetch('/api/desktop/snapshot', { headers: authHeaders() });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok || !d.ok) {
+      meta.textContent = d.error || ('HTTP ' + res.status);
+      return;
+    }
+    meta.textContent = `rev ${d.revision ?? '?'} · ${d.windows ?? 0} win`;
+    if (d.image) {
+      $('desk-img').src = d.image;
+      $('desk-img').style.display = 'inline-block';
+      $('desk-empty').style.display = 'none';
+    }
+  } catch (e) {
+    meta.textContent = String(e);
+  }
+}
+$('btn-desk-snap').addEventListener('click', fetchDesktopSnapshot);
+$('desk-auto').addEventListener('change', (e) => {
+  if (deskTimer) { clearInterval(deskTimer); deskTimer = null; }
+  if (e.target.checked) {
+    fetchDesktopSnapshot();
+    deskTimer = setInterval(fetchDesktopSnapshot, 3000);
+  }
+});
+$('desk-img').addEventListener('click', () => {
+  const src = $('desk-img').src;
+  if (!src) return;
+  $('modal-title').textContent = 'Desktop Snapshot ' + $('desk-meta').textContent;
+  $('modal-body').innerHTML = '<img src="' + src + '" style="width:100%;border-radius:8px;border:1px solid var(--border)">';
+  $('modal-bg').style.display = 'flex';
 });
 
 refresh();

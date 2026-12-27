@@ -56,6 +56,7 @@ impl Default for AgentOptions {
 }
 
 pub type RecallHook = Box<dyn Fn(&str) -> Option<String> + Send>;
+pub type SoakHook = Box<dyn Fn(&str, &str) + Send>;
 pub type ApprovalHook = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 pub struct Agent {
@@ -65,6 +66,7 @@ pub struct Agent {
     opts: AgentOptions,
     interrupt: Arc<AtomicBool>,
     recall_hook: Option<RecallHook>,
+    soak_hook: Option<SoakHook>,
     approval_hook: Option<ApprovalHook>,
 }
 
@@ -207,6 +209,7 @@ impl Agent {
             opts,
             interrupt: Arc::new(AtomicBool::new(false)),
             recall_hook: None,
+            soak_hook: None,
             approval_hook: None,
         }
     }
@@ -214,6 +217,11 @@ impl Agent {
     /// Attach an optional turn-start memory recall hook (e.g. MazeMaker).
     pub fn set_recall_hook(&mut self, hook: RecallHook) {
         self.recall_hook = Some(hook);
+    }
+
+    /// Attach an optional post-turn background memory soak hook `(prompt, reply)`.
+    pub fn set_soak_hook(&mut self, hook: SoakHook) {
+        self.soak_hook = Some(hook);
     }
 
     /// Attach an optional pre-execution approval hook `(tool_name, args_json) -> allow`.
@@ -293,6 +301,26 @@ impl Agent {
         let changed = self.tape.force_compact();
         let after = self.tape.estimate();
         (before, after, changed)
+    }
+
+    /// Configure the known server KV context window size.
+    pub fn set_window(&mut self, window: i64) {
+        self.tape.set_window(window);
+    }
+
+    /// Known server KV context window size (0 if unknown).
+    pub fn window(&self) -> i64 {
+        self.tape.window()
+    }
+
+    /// Configured watermark percentage before proactive compaction.
+    pub fn watermark_pct(&self) -> u8 {
+        self.tape.watermark_pct()
+    }
+
+    /// Rebase the transcript into a fresh epoch with an optional context/plan note.
+    pub fn rebase(&mut self, note: Option<String>) -> (i64, i64, u64) {
+        self.tape.rebase(note)
     }
 
     fn interrupted(&self) -> bool {
@@ -401,8 +429,18 @@ impl Agent {
             };
 
             let calls = reply.tool_calls.clone();
+            let final_reply = if calls.is_empty() {
+                Some(reply.content.clone())
+            } else {
+                None
+            };
             self.tape.push(reply);
-            if calls.is_empty() {
+            if let Some(ans) = final_reply {
+                if let Some(hook) = &self.soak_hook
+                    && ans.trim().len() >= 40
+                {
+                    hook(prompt, &ans);
+                }
                 sink(AgentEvent::Finished { iterations: iteration });
                 return RunOutcome::Finished;
             }
@@ -733,5 +771,49 @@ mod tests {
         assert!(out.contains("[REDACTED_PRIVATE_KEY]"));
         assert!(out.contains("Bearer [REDACTED]"));
         assert!(out.contains("fn main() {}"));
+    }
+
+    #[test]
+    fn soak_hook_fires_only_for_substantive_finished_replies() {
+        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen_c = Arc::clone(&seen);
+        let long_reply = "This is a substantive completed engineering answer with details.";
+        let llm = FakeLlm::boxed(vec![
+            Ok(Message::assistant("ok")),
+            Ok(Message::assistant(long_reply)),
+        ]);
+        let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
+        agent.set_soak_hook(Box::new(move |p, r| {
+            seen_c.lock().unwrap().push((p.to_owned(), r.to_owned()));
+        }));
+
+        assert_eq!(agent.run("hi", &mut |_| {}), RunOutcome::Finished);
+        assert!(seen.lock().unwrap().is_empty());
+
+        assert_eq!(agent.run("explain", &mut |_| {}), RunOutcome::Finished);
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, "explain");
+        assert_eq!(got[0].1, long_reply);
+    }
+
+    #[test]
+    fn agent_rebase_updates_epoch_and_preserves_window() {
+        let llm = FakeLlm::boxed(vec![
+            Ok(Message::assistant("first reply")),
+            Ok(Message::assistant("second reply")),
+        ]);
+        let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
+        agent.set_window(16_384);
+        assert_eq!(agent.window(), 16_384);
+        assert_eq!(agent.watermark_pct(), 85);
+        assert_eq!(agent.run("q1", &mut |_| {}), RunOutcome::Finished);
+        assert_eq!(agent.run("q2", &mut |_| {}), RunOutcome::Finished);
+        let (_, _, epoch) = agent.rebase(Some("plan: ship it".to_owned()));
+        assert_eq!(epoch, 1);
+        assert_eq!(agent.epoch(), 1);
+        assert_eq!(agent.transcript()[0].content, "sys");
+        assert!(agent.transcript()[1].content.contains("plan: ship it"));
+        assert_eq!(agent.transcript().last().unwrap().content, "second reply");
     }
 }

@@ -160,6 +160,7 @@ impl Default for DesktopConfig {
 pub struct MemoryConfig {
     pub mazemaker_url: String,
     pub auto_recall: bool,
+    pub auto_soak: bool,
 }
 
 impl Default for MemoryConfig {
@@ -167,6 +168,7 @@ impl Default for MemoryConfig {
         Self {
             mazemaker_url: "http://127.0.0.1:8765".to_owned(),
             auto_recall: true,
+            auto_soak: true,
         }
     }
 }
@@ -261,6 +263,15 @@ impl Config {
         {
             self.model.reasoning_effort = v;
         }
+        if let Ok(v) = std::env::var("DD_NO_SOAK") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("0")
+                && !trimmed.eq_ignore_ascii_case("false")
+            {
+                self.memory.auto_soak = false;
+            }
+        }
         if let Ok(v) = std::env::var("DESKTOPD_SOCKET")
             && !v.is_empty()
         {
@@ -313,6 +324,7 @@ desktop:
         assert_eq!(cfg.desktop.tcp_addr, "127.0.0.1:19443");
         assert_eq!(cfg.memory.mazemaker_url, "http://127.0.0.1:8765");
         assert!(cfg.memory.auto_recall);
+        assert!(cfg.memory.auto_soak);
         assert!(cfg.learn.enabled && cfg.learn.shared);
     }
 

@@ -66,6 +66,7 @@ const SLASH_COMMANDS: &[&str] = &[
     "/clear",
     "/compact",
     "/confirm",
+    "/context",
     "/copy",
     "/cron",
     "/doctor",
@@ -78,8 +79,10 @@ const SLASH_COMMANDS: &[&str] = &[
     "/model",
     "/new",
     "/pin",
+    "/plan",
     "/quit",
     "/reasoning",
+    "/rebase",
     "/resume",
     "/save",
     "/sessions",
@@ -87,6 +90,7 @@ const SLASH_COMMANDS: &[&str] = &[
     "/skills",
     "/skin",
     "/status",
+    "/tab",
     "/tools",
     "/verbose",
 ];
@@ -126,6 +130,7 @@ enum UiCmd {
     SetModel(String),
     SetEffort(String),
     Compact,
+    Rebase(Option<String>),
     Reset,
     Quit,
 }
@@ -260,6 +265,7 @@ enum WorkerMsg {
     Event(AgentEvent),
     Done(RunOutcome, Vec<Message>, i64, u64),
     Compacted { before: i64, after: i64, changed: bool },
+    Rebased { before: i64, after: i64, epoch: u64 },
     ApprovalRequest { name: String, args: String, reply: mpsc::Sender<bool> },
     MazeCounts(u64, u64),
 }
@@ -501,12 +507,16 @@ enum SlashCmd {
     Help,
     Clear,
     Compact,
+    Context,
     Confirm,
     Tools,
     Status,
     Sidebar,
     Learn,
     Pin(String),
+    Plan(Option<String>),
+    Rebase(Option<String>),
+    Tab(Option<String>),
     Skills(Option<String>),
     Sessions,
     Resume(String),
@@ -536,12 +546,16 @@ fn parse_slash(raw: &str) -> Option<SlashCmd> {
         "/help" => Some(SlashCmd::Help),
         "/clear" | "/new" => Some(SlashCmd::Clear),
         "/compact" => Some(SlashCmd::Compact),
+        "/context" => Some(SlashCmd::Context),
         "/confirm" => Some(SlashCmd::Confirm),
         "/tools" => Some(SlashCmd::Tools),
         "/status" => Some(SlashCmd::Status),
         "/sidebar" => Some(SlashCmd::Sidebar),
         "/learn" => Some(SlashCmd::Learn),
         "/pin" => arg.map(|n| SlashCmd::Pin(n.to_owned())),
+        "/plan" => Some(SlashCmd::Plan(arg.map(str::to_owned))),
+        "/rebase" => Some(SlashCmd::Rebase(arg.map(str::to_owned))),
+        "/tab" => Some(SlashCmd::Tab(arg.map(str::to_owned))),
         "/skills" => Some(SlashCmd::Skills(arg.map(str::to_owned))),
         "/sessions" => Some(SlashCmd::Sessions),
         "/resume" => arg.map(|id| SlashCmd::Resume(id.to_owned())),
@@ -623,6 +637,7 @@ struct TuiState {
     ledger: Option<Ledger>,
     session_id: String,
     session_created: u64,
+    active_plan: Option<(u32, String)>,
     est_tokens: i64,
     n_ctx: u64,
     epoch: u64,
@@ -748,6 +763,7 @@ impl TuiState {
             ledger,
             session_id,
             session_created,
+            active_plan: None,
             est_tokens: 0,
             n_ctx,
             epoch: 0,
@@ -2416,9 +2432,10 @@ impl TuiState {
                     Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
                 )),
                 Line::from("  /doctor  /status  /tools  /model [name]  /confirm  /compact"),
-                Line::from("  /skills [q]  /cron [...]  /gateway [...]  /sessions  /resume <id>"),
-                Line::from("  /reasoning [hide|tail|full]  /verbose [off|normal|on]  /skin [name]"),
-                Line::from("  /learn  /pin <note>  /maze <q>  /copy  /save <path>  /clear  /quit"),
+                Line::from("  /plan [show|clear|<text>]  /rebase [note]  /context  /tab <name>"),
+                Line::from("  /effort [level]  /skills [q]  /cron [...]  /gateway [...]"),
+                Line::from("  /sessions  /resume <id>  /reasoning [hide|tail|full]  /verbose"),
+                Line::from("  /skin [name]  /learn  /pin <note>  /maze <q>  /copy  /save <path>"),
                 Line::raw(""),
                 Line::from(Span::styled(
                     "Press F5 or Esc to close",
@@ -2763,6 +2780,10 @@ pub fn run_tui(
                     let (before, after, changed) = agent.compact();
                     let _ = ev_tx.send(WorkerMsg::Compacted { before, after, changed });
                 }
+                UiCmd::Rebase(note) => {
+                    let (before, after, epoch) = agent.rebase(note);
+                    let _ = ev_tx.send(WorkerMsg::Rebased { before, after, epoch });
+                }
                 UiCmd::Reset => {
                     agent.reset();
                 }
@@ -2831,6 +2852,14 @@ pub fn run_tui(
                             "nothing to compact (~{before} est tokens)"
                         )));
                     }
+                }
+                WorkerMsg::Rebased { before, after, epoch } => {
+                    state.est_tokens = after;
+                    state.epoch = epoch;
+                    state.entries.push(Entry::Notice(format!(
+                        "rebased context -> epoch {epoch} (~{before} -> ~{after} est tokens)"
+                    )));
+                    state.status_note = format!("rebased (epoch {epoch})");
                 }
                 WorkerMsg::ApprovalRequest { name, args, reply } => {
                     state.pending_approval = Some(PendingApproval { name, args, reply });
@@ -3104,7 +3133,7 @@ fn handle_key(
             if let Some(sc) = parse_slash(trimmed) {
                 match sc {
                     SlashCmd::Help => state.entries.push(Entry::Notice(
-                        "Commands: /help (or F5), F1–F4 / Alt+1–4 switch tabs, /doctor, /status, /tools, /model [name], /confirm, /compact, /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|sable|slate|amber|mint|graphite|paper] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /clear (/new), /quit"
+                        "Commands: /help (or F5), F1–F4 / Alt+1–4 / /tab <chat|cpp|agents|options>, /doctor, /status, /context, /tools, /model [name], /effort [level], /confirm, /compact, /plan [show|clear|<text>], /rebase [note], /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|sable|slate|amber|mint|graphite|paper] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /verbose [off|normal|on], /clear (/new), /quit"
                             .to_owned(),
                     )),
                     SlashCmd::Doctor => {
@@ -3309,6 +3338,125 @@ fn handle_key(
                             ));
                         } else {
                             let _ = cmd_tx.send(UiCmd::Compact);
+                        }
+                    }
+                    SlashCmd::Context => {
+                        let pct = if state.n_ctx > 0 && state.est_tokens > 0 {
+                            format!(
+                                "{:.1}%",
+                                (state.est_tokens as f64) * 100.0 / (state.n_ctx as f64)
+                            )
+                        } else {
+                            "n/a".to_owned()
+                        };
+                        let ctx_str = if state.n_ctx > 0 {
+                            state.n_ctx.to_string()
+                        } else {
+                            "unknown".to_owned()
+                        };
+                        let plan_str = match &state.active_plan {
+                            Some((rev, text)) => format!("rev {rev} ({} chars)", text.len()),
+                            None => "none".to_owned(),
+                        };
+                        state.entries.push(Entry::Notice(format!(
+                            "context: ~{} / {ctx_str} est tokens ({pct}) | epoch {} | {} messages | plan: {plan_str}",
+                            state.est_tokens, state.epoch, state.msg_count
+                        )));
+                    }
+                    SlashCmd::Tab(arg) => match arg.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
+                        Some("chat") | Some("ariadne") | Some("1") => state.tab = Tab::Chat,
+                        Some("cpp") | Some("c++") | Some("2") => state.tab = Tab::Cpp,
+                        Some("agents") | Some("3") => state.tab = Tab::Agents,
+                        Some("options") | Some("opts") | Some("4") => state.tab = Tab::Options,
+                        _ => state.entries.push(Entry::Error(
+                            "usage: /tab <chat|cpp|agents|options>".to_owned(),
+                        )),
+                    },
+                    SlashCmd::Plan(arg) => match arg.as_deref().map(str::trim) {
+                        None | Some("show") => {
+                            if let Some((rev, ref text)) = state.active_plan {
+                                state.entries.push(Entry::Notice(format!(
+                                    "plan rev {rev} (session {}):\n{text}",
+                                    state.session_id
+                                )));
+                            } else if let Some(ref client) = state.maze_client {
+                                match client.call_tool(
+                                    "mazemaker_browse",
+                                    json!({ "prefix": "ariadne:plan:", "limit": 5 }),
+                                ) {
+                                    Ok(out) => state.entries.push(Entry::Notice(format!(
+                                        "no active plan in this session. Recent MazeMaker plans:\n{out}"
+                                    ))),
+                                    Err(e) => state.entries.push(Entry::Notice(format!(
+                                        "no active plan (MazeMaker browse failed: {e})"
+                                    ))),
+                                }
+                            } else {
+                                state.entries.push(Entry::Notice(
+                                    "no active plan (use /plan <text> to set one)".to_owned(),
+                                ));
+                            }
+                        }
+                        Some("clear") => {
+                            state.active_plan = None;
+                            state.entries.push(Entry::Notice("cleared active plan".to_owned()));
+                        }
+                        Some(raw) => {
+                            let body = raw
+                                .strip_prefix("set ")
+                                .map(str::trim)
+                                .unwrap_or(raw)
+                                .to_owned();
+                            if body.is_empty() {
+                                state.entries.push(Entry::Error("usage: /plan <text>".to_owned()));
+                            } else {
+                                let rev = state.active_plan.as_ref().map_or(1, |(r, _)| r + 1);
+                                let label = format!("ariadne:plan:{}:{rev}", state.session_id);
+                                state.active_plan = Some((rev, body.clone()));
+                                if !state.read_only
+                                    && let Some(ref client) = state.maze_client
+                                {
+                                    let mc = Arc::clone(client);
+                                    let lbl = label.clone();
+                                    let content = body.clone();
+                                    let _ = thread::Builder::new().spawn(move || {
+                                        let _ = mc.call_tool(
+                                            "mazemaker_remember",
+                                            json!({ "label": lbl, "content": content }),
+                                        );
+                                    });
+                                    state.entries.push(Entry::Notice(format!(
+                                        "saved plan rev {rev} ({label})"
+                                    )));
+                                } else {
+                                    state.entries.push(Entry::Notice(format!(
+                                        "set local plan rev {rev} (not persisted to MazeMaker)"
+                                    )));
+                                }
+                            }
+                        }
+                    },
+                    SlashCmd::Rebase(note) => {
+                        if state.busy {
+                            state.entries.push(Entry::Notice(
+                                "Wait for the current turn to finish before running /rebase.".to_owned(),
+                            ));
+                        } else {
+                            let mut parts = Vec::new();
+                            if let Some((rev, ref plan)) = state.active_plan {
+                                parts.push(format!("Active plan (rev {rev}):\n{plan}"));
+                            }
+                            if let Some(n) = note
+                                && !n.trim().is_empty()
+                            {
+                                parts.push(n);
+                            }
+                            let combined = if parts.is_empty() {
+                                None
+                            } else {
+                                Some(parts.join("\n\n"))
+                            };
+                            let _ = cmd_tx.send(UiCmd::Rebase(combined));
                         }
                     }
                     SlashCmd::Sessions => {
@@ -3885,5 +4033,24 @@ mod tests {
         input.insert_str("a\r\nb\rc");
         assert_eq!(input.text, "a\nb\nc");
         assert_eq!(input.line_count(), 3);
+    }
+
+    #[test]
+    fn parses_plan_rebase_context_and_tab_slash_commands() {
+        assert_eq!(parse_slash("/context"), Some(SlashCmd::Context));
+        assert_eq!(parse_slash("/plan"), Some(SlashCmd::Plan(None)));
+        assert_eq!(
+            parse_slash("/plan ship v1.2.0"),
+            Some(SlashCmd::Plan(Some("ship v1.2.0".to_owned())))
+        );
+        assert_eq!(parse_slash("/rebase"), Some(SlashCmd::Rebase(None)));
+        assert_eq!(
+            parse_slash("/rebase keep focus"),
+            Some(SlashCmd::Rebase(Some("keep focus".to_owned())))
+        );
+        assert_eq!(
+            parse_slash("/tab options"),
+            Some(SlashCmd::Tab(Some("options".to_owned())))
+        );
     }
 }

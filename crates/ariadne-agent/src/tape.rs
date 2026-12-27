@@ -106,6 +106,14 @@ impl TapeWindow {
         self.watermark_pct = pct.clamp(50, 98);
     }
 
+    pub fn watermark_pct(&self) -> u8 {
+        self.watermark_pct
+    }
+
+    pub fn set_window(&mut self, w: i64) {
+        self.window = w.max(0);
+    }
+
     pub fn push(&mut self, m: Message) {
         self.items.push(m);
     }
@@ -260,6 +268,57 @@ impl TapeWindow {
     pub fn force_compact(&mut self) -> bool {
         self.adjust()
     }
+
+    /// Rebase the conversation into a fresh prefix epoch, preserving the leading
+    /// system message, an optional rebase summary/plan note, and the latest
+    /// user+assistant exchange as the live tail.
+    pub fn rebase(&mut self, note: Option<String>) -> (i64, i64, u64) {
+        let before = self.estimate();
+        let has_sys = self.items.first().is_some_and(|m| m.role == "system");
+        let head = if has_sys {
+            Some(self.items[0].clone())
+        } else {
+            None
+        };
+        let body_start = usize::from(has_sys);
+        let body = &self.items[body_start..];
+
+        // Find the last user message and keep it (and its trailing assistant reply if present).
+        let tail_start = body
+            .iter()
+            .rposition(|m| m.role == "user" && !is_collapse_note(m))
+            .unwrap_or(body.len());
+        let tail: Vec<Message> = body[tail_start..]
+            .iter()
+            .filter(|m| m.role == "user" || (m.role == "assistant" && m.tool_calls.is_empty()))
+            .cloned()
+            .collect();
+        let collapsed = tail_start;
+
+        let mut next = Vec::with_capacity(tail.len() + 2);
+        if let Some(sys) = head {
+            next.push(sys);
+        }
+        let extra = note
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if collapsed > 0 || extra.is_some() {
+            let mut summary = format!(
+                "[rebased context] Collapsed {collapsed} earlier message{}.",
+                if collapsed == 1 { "" } else { "s" }
+            );
+            if let Some(n) = extra {
+                summary.push('\n');
+                summary.push_str(&n);
+            }
+            next.push(Message::user(summary));
+        }
+        next.extend(tail);
+        self.items = next;
+        self.prompt_seen = 0;
+        self.epoch += 1;
+        (before, self.estimate(), self.epoch)
+    }
 }
 
 #[cfg(test)]
@@ -326,5 +385,28 @@ mod tests {
         assert_eq!(tw.limit(), 7500);
         tw.set_watermark_pct(95);
         assert_eq!(tw.limit(), 8976);
+    }
+
+    #[test]
+    fn rebase_preserves_system_note_and_latest_exchange() {
+        let mut tw = TapeWindow::new();
+        tw.set_window(32_768);
+        assert_eq!(tw.window(), 32_768);
+        assert_eq!(tw.watermark_pct(), 85);
+
+        tw.push(Message::system("sys"));
+        tw.push(Message::user("old question 1 with lots of detail"));
+        tw.push(Message::assistant("old answer 1 with lots of detail"));
+        tw.push(Message::user("latest question"));
+        tw.push(Message::assistant("latest answer"));
+
+        let (before, after, epoch) = tw.rebase(Some("active plan: finish v1.2.0".to_owned()));
+        assert_eq!(epoch, 1);
+        assert!(before > 0 && after > 0);
+        assert_eq!(tw.payload()[0].role, "system");
+        assert!(tw.payload()[1].content.contains("[rebased context] Collapsed 2 earlier messages."));
+        assert!(tw.payload()[1].content.contains("active plan: finish v1.2.0"));
+        assert_eq!(tw.payload()[2].content, "latest question");
+        assert_eq!(tw.payload()[3].content, "latest answer");
     }
 }

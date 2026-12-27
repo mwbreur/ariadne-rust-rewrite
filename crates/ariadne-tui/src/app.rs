@@ -447,9 +447,9 @@ pub fn build_agent(home: &AriadneHome, cfg: &Config) -> Result<(Agent, RuntimeIn
         cfg.agent.system_prompt.clone()
     };
     let mut vision = cfg.model.vision;
-    if let Some(props) = probe_server_props(&cfg.model.base_url, &cfg.model.api_key, Duration::from_secs(2))
-        && props.vision == Some(false)
-    {
+    let probed_props =
+        probe_server_props(&cfg.model.base_url, &cfg.model.api_key, Duration::from_secs(2));
+    if probed_props.as_ref().and_then(|p| p.vision) == Some(false) {
         vision = false;
     }
     let opts = AgentOptions {
@@ -458,6 +458,11 @@ pub fn build_agent(home: &AriadneHome, cfg: &Config) -> Result<(Agent, RuntimeIn
     };
     let mut agent =
         Agent::new(Box::new(llm), Arc::new(parent_reg), sys, opts).with_interrupt(interrupt);
+    if let Some(n_ctx) = probed_props.and_then(|p| p.n_ctx)
+        && n_ctx > 0
+    {
+        agent.set_window(n_ctx as i64);
+    }
     if cfg.memory.auto_recall
         && let Some(ref client) = info.maze_client
     {
@@ -471,6 +476,27 @@ pub fn build_agent(home: &AriadneHome, cfg: &Config) -> Result<(Agent, RuntimeIn
                 Ok(text) if !text.trim().is_empty() && !text.contains("\"count\":0") => Some(text),
                 _ => None,
             }
+        }));
+    }
+    if cfg.memory.auto_soak
+        && !cfg.tools.read_only
+        && let Some(ref client) = info.maze_client
+    {
+        let c = Arc::clone(client);
+        agent.set_soak_hook(Box::new(move |prompt: &str, reply: &str| {
+            let p_clip: String = prompt.chars().take(600).collect();
+            let r_clip: String = reply.chars().take(1400).collect();
+            let body = ariadne_agent::redact_secrets(&format!(
+                "=== USER ===\n{p_clip}\n\n=== ASSISTANT ===\n{r_clip}"
+            ));
+            let label = format!("auto:turn:{}", ariadne_core::now_unix());
+            let mc = Arc::clone(&c);
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _ = mc.call_tool(
+                    "mazemaker_remember",
+                    json!({ "label": label, "content": body }),
+                );
+            });
         }));
     }
     Ok((agent, info))

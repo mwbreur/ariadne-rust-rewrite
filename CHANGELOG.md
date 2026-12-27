@@ -5,6 +5,22 @@ All notable changes to `ariadne-rust-rewrite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-27
+
+### Added
+- Tool output secret redaction (`redact_secrets`) scrubbing PEM private key blocks, `Bearer` tokens, and prefixed API keys (`sk-`, `ghp_`, `github_pat_`, `AKIA`, `xox*-`, `AIza`).
+- Server `/props` capability probing (`ServerProps` / `probe_server_props`) for automatic vision gating and KV context window (`n_ctx`) fallback.
+- Reasoning effort ladder (`off`/`low`/`medium`/`high`/`xhigh`/`max`/`ultra`), OpenRouter attribution headers (`HTTP-Referer`, `X-Title`), `model.extra` passthrough, `/effort [level]` slash command, and `DD_WIRE_TOTAL_MS` / `DD_MAX_TURNS` / `DD_REASONING_EFFORT` / `DD_NO_SOAK` env overrides.
+- Retry-After total budget (`retry_after_total_ms`, default 240s) and raised cap default (300s).
+- Aligned Unicode box-drawn Markdown tables in the TUI.
+- Background post-turn memory soak (`MemoryConfig.auto_soak`, disabled via `DD_NO_SOAK`) asynchronously persisting redacted substantive turns to MazeMaker.
+- `TapeWindow::rebase` / `Agent::rebase` with epoch advancement, plan/note retention, and new `/plan [show|clear|<text>]`, `/rebase [note]`, `/context`, and `/tab <name>` slash commands (plans persisted in MazeMaker as `ariadne:plan:<session>:<rev>`).
+- Replay protection in `--serve` (`NonceCache` + `X-Ariadne-Nonce` / `X-Ariadne-Timestamp` skew enforcement returning `401 Unauthorized` on stale or replayed requests).
+- `GET /api/desktop/snapshot` endpoint and collapsible Live Desktop Preview panel (manual snapshot, 3s auto-poll, full-size modal) in Web Mission Control (`dashboard.html`).
+
+### Ops
+- Persisted `desktopd` TCP-to-Unix bridge on `192.168.1.15` (`127.0.0.1:19443` → `desktop.sock`) as `ariadne-desktop-bridge.service` under `systemd --user`.
+
 ## [1.1.1] - 2026-12-27
 
 ### Added

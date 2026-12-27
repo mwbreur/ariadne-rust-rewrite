@@ -17,7 +17,10 @@ use ariadne_core::{
     load_session, new_session_id, now_unix, save_session, validate_session_id,
 };
 use ariadne_cron::JobStore;
-use ariadne_gateway::{DeviceStore, sha256_hex};
+use ariadne_gateway::{
+    DEFAULT_MAX_SKEW_SECS, DeviceStore, NonceCache, sha256_hex, verify_timestamp_skew,
+};
+use base64::Engine as _;
 use ariadne_know::Catalogue;
 use ariadne_learn::{Ledger, RecordKind};
 use ariadne_tools::MazeClient;
@@ -49,6 +52,8 @@ struct ParsedRequest {
     method: String,
     path: String,
     auth: Option<String>,
+    nonce: Option<String>,
+    timestamp: Option<String>,
     body: Vec<u8>,
 }
 
@@ -82,6 +87,8 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, &'static s
 
     let mut content_len = 0usize;
     let mut auth = None;
+    let mut nonce = None;
+    let mut timestamp = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
@@ -93,6 +100,10 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, &'static s
                 }
             } else if key == "authorization" {
                 auth = Some(val.to_owned());
+            } else if key == "x-ariadne-nonce" {
+                nonce = Some(val.to_owned());
+            } else if key == "x-ariadne-timestamp" {
+                timestamp = Some(val.to_owned());
             }
         }
     }
@@ -114,6 +125,8 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, &'static s
         method,
         path,
         auth,
+        nonce,
+        timestamp,
         body: buf[body_start..body_end].to_vec(),
     })
 }
@@ -270,12 +283,32 @@ fn extract_conversation(body: &Value) -> Option<(Vec<Message>, String, Vec<Image
     Some((history, prompt, images))
 }
 
+fn verify_replay_headers(
+    req: &ParsedRequest,
+    nonces: &NonceCache,
+    now: u64,
+) -> Result<(), &'static str> {
+    if let Some(ref raw_ts) = req.timestamp {
+        let ts = raw_ts.parse::<i64>().map_err(|_| "invalid timestamp")?;
+        if !verify_timestamp_skew(ts, now as i64, DEFAULT_MAX_SKEW_SECS) {
+            return Err("timestamp skew exceeded");
+        }
+    }
+    if let Some(ref n) = req.nonce {
+        nonces
+            .check_and_record(n, now, DEFAULT_MAX_SKEW_SECS as u64)
+            .map_err(|_| "replayed or invalid nonce")?;
+    }
+    Ok(())
+}
+
 fn handle_conn(
     mut stream: TcpStream,
     home: Arc<AriadneHome>,
     cfg: Arc<Config>,
     api_key: Arc<String>,
     devices: Arc<DeviceStore>,
+    nonces: Arc<NonceCache>,
     logbook: Arc<Logbook>,
 ) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
@@ -324,6 +357,16 @@ fn handle_conn(
             &mut stream,
             "401 Unauthorized",
             &json!({ "error": { "message": "unauthorized", "type": "auth_error" } }),
+        );
+        return;
+    }
+
+    if let Err(reason) = verify_replay_headers(&req, &nonces, now_unix()) {
+        logbook.warn("serve", &format!("401 {reason} {} {}", req.method, req.path));
+        write_json(
+            &mut stream,
+            "401 Unauthorized",
+            &json!({ "error": { "message": reason, "type": "auth_error" } }),
         );
         return;
     }
@@ -685,6 +728,59 @@ fn handle_conn(
                 &json!({ "active": cfg.model.name, "models": models }),
             );
         }
+        ("GET", "/api/desktop/snapshot") => {
+            if !cfg.desktop.enabled {
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": "desktop is disabled" }),
+                );
+                return;
+            }
+            let Some(client) = crate::app::make_desktop_client(&cfg) else {
+                write_json(
+                    &mut stream,
+                    "502 Bad Gateway",
+                    &json!({ "error": "no desktop transport configured" }),
+                );
+                return;
+            };
+            match client.call("desktop_snapshot", json!({})) {
+                Ok((resp, binary)) if resp.ok => {
+                    let windows = resp
+                        .data
+                        .get("windows")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    let revision = resp.data.get("revision").cloned().unwrap_or(Value::Null);
+                    let capture_id = resp.data.get("capture_id").cloned().unwrap_or(Value::Null);
+                    let image = if binary.is_empty() {
+                        Value::Null
+                    } else {
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&binary);
+                        json!(format!("data:image/png;base64,{b64}"))
+                    };
+                    write_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({
+                            "ok": true,
+                            "capture_id": capture_id,
+                            "revision": revision,
+                            "windows": windows,
+                            "image": image,
+                        }),
+                    );
+                }
+                Ok((resp, _)) => {
+                    let msg = resp
+                        .error
+                        .map_or_else(|| "desktop_snapshot failed".to_owned(), |e| e.message);
+                    write_json(&mut stream, "502 Bad Gateway", &json!({ "error": msg }));
+                }
+                Err(e) => write_json(&mut stream, "502 Bad Gateway", &json!({ "error": e.message })),
+            }
+        }
         ("GET", "/api/git") => {
             use std::process::Command;
             let branch_out = Command::new("git")
@@ -953,6 +1049,7 @@ pub fn run_serve(home: &AriadneHome, cfg: &Config, bind_addr: &str, api_key: &st
     let cfg = Arc::new(cfg.clone());
     let key = Arc::new(api_key.to_owned());
     let devices = Arc::new(DeviceStore::new(home.gateway()));
+    let nonces = Arc::new(NonceCache::new());
     let logbook = Arc::new(Logbook::default_at(&home.logs()));
     let live = Arc::new(AtomicUsize::new(0));
     logbook.info("serve", &format!("started on http://{actual} model={}", cfg.model.name));
@@ -996,11 +1093,12 @@ pub fn run_serve(home: &AriadneHome, cfg: &Config, bind_addr: &str, api_key: &st
         let cfg_c = Arc::clone(&cfg);
         let key_c = Arc::clone(&key);
         let dev_c = Arc::clone(&devices);
+        let nonces_c = Arc::clone(&nonces);
         let log_c = Arc::clone(&logbook);
         let live_c = Arc::clone(&live);
         let spawned = thread::Builder::new().spawn(move || {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                handle_conn(stream, home_c, cfg_c, key_c, dev_c, log_c);
+                handle_conn(stream, home_c, cfg_c, key_c, dev_c, nonces_c, log_c);
             }));
             live_c.fetch_sub(1, Ordering::AcqRel);
         });
@@ -1035,6 +1133,7 @@ mod tests {
         let cfg = Arc::new(cfg);
         let key = Arc::new("secret-token".to_owned());
         let devices = Arc::new(DeviceStore::new(home.gateway()));
+        let nonces = Arc::new(NonceCache::new());
         let logbook = Arc::new(Logbook::default_at(&home.logs()));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1049,6 +1148,7 @@ mod tests {
                     Arc::clone(&cfg),
                     Arc::clone(&key),
                     Arc::clone(&devices),
+                    Arc::clone(&nonces),
                     Arc::clone(&logbook),
                 );
             }
@@ -1106,6 +1206,8 @@ mod tests {
             method: "GET".to_owned(),
             path: "/v1/models".to_owned(),
             auth,
+            nonce: None,
+            timestamp: None,
             body: Vec::new(),
         };
 
@@ -1135,6 +1237,7 @@ mod tests {
         let cfg = Arc::new(cfg);
         let key = Arc::new("dash-key".to_owned());
         let devices = Arc::new(DeviceStore::new(home.gateway()));
+        let nonces = Arc::new(NonceCache::new());
         let (_, _) = devices.pair("tablet").unwrap();
         let logbook = Arc::new(Logbook::default_at(&home.logs()));
 
@@ -1150,6 +1253,7 @@ mod tests {
                     Arc::clone(&cfg),
                     Arc::clone(&key),
                     Arc::clone(&devices),
+                    Arc::clone(&nonces),
                     Arc::clone(&logbook),
                 );
             }
@@ -1188,6 +1292,7 @@ mod tests {
         let cfg = Arc::new(cfg);
         let key = Arc::new("api-key".to_owned());
         let devices = Arc::new(DeviceStore::new(home.gateway()));
+        let nonces = Arc::new(NonceCache::new());
         let logbook = Arc::new(Logbook::default_at(&home.logs()));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1202,6 +1307,7 @@ mod tests {
                     Arc::clone(&cfg),
                     Arc::clone(&key),
                     Arc::clone(&devices),
+                    Arc::clone(&nonces),
                     Arc::clone(&logbook),
                 );
             }
@@ -1291,6 +1397,7 @@ mod tests {
         let cfg = Arc::new(cfg);
         let key = Arc::new("gm".to_owned());
         let devices = Arc::new(DeviceStore::new(home.gateway()));
+        let nonces = Arc::new(NonceCache::new());
         let logbook = Arc::new(Logbook::default_at(&home.logs()));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1304,6 +1411,7 @@ mod tests {
                     Arc::clone(&cfg),
                     Arc::clone(&key),
                     Arc::clone(&devices),
+                    Arc::clone(&nonces),
                     Arc::clone(&logbook),
                 );
             }
@@ -1332,6 +1440,7 @@ mod tests {
         let cfg = Arc::new(cfg);
         let key = Arc::new("lk".to_owned());
         let devices = Arc::new(DeviceStore::new(home.gateway()));
+        let nonces = Arc::new(NonceCache::new());
         let logbook = Arc::new(Logbook::default_at(&home.logs()));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1345,6 +1454,7 @@ mod tests {
                     Arc::clone(&cfg),
                     Arc::clone(&key),
                     Arc::clone(&devices),
+                    Arc::clone(&nonces),
                     Arc::clone(&logbook),
                 );
             }
@@ -1392,6 +1502,7 @@ mod tests {
         let cfg = Arc::new(cfg);
         let key = Arc::new("sk".to_owned());
         let devices = Arc::new(DeviceStore::new(home.gateway()));
+        let nonces = Arc::new(NonceCache::new());
         let logbook = Arc::new(Logbook::default_at(&home.logs()));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1405,6 +1516,7 @@ mod tests {
                     Arc::clone(&cfg),
                     Arc::clone(&key),
                     Arc::clone(&devices),
+                    Arc::clone(&nonces),
                     Arc::clone(&logbook),
                 );
             }
@@ -1425,6 +1537,79 @@ mod tests {
         );
         assert!(vresp.starts_with("HTTP/1.1 200 OK"));
         assert!(vresp.contains("Hello ops!"));
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&home_dir);
+    }
+
+    #[test]
+    fn replay_headers_and_desktop_snapshot_guard_work() {
+        let mut cfg = Config::default();
+        cfg.memory.mazemaker_url.clear();
+        cfg.desktop.enabled = false;
+        let home_dir = std::env::temp_dir().join(format!(
+            "ariadne-serve-replay-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home_dir);
+        let home = Arc::new(AriadneHome::new(&home_dir));
+        let cfg = Arc::new(cfg);
+        let key = Arc::new("rk".to_owned());
+        let devices = Arc::new(DeviceStore::new(home.gateway()));
+        let nonces = Arc::new(NonceCache::new());
+        let logbook = Arc::new(Logbook::default_at(&home.logs()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..5 {
+                let (s, _) = listener.accept().unwrap();
+                handle_conn(
+                    s,
+                    Arc::clone(&home),
+                    Arc::clone(&cfg),
+                    Arc::clone(&key),
+                    Arc::clone(&devices),
+                    Arc::clone(&nonces),
+                    Arc::clone(&logbook),
+                );
+            }
+        });
+
+        let now = now_unix();
+        let ok = send_raw(
+            addr,
+            &format!(
+                "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer rk\r\nX-Ariadne-Timestamp: {now}\r\nX-Ariadne-Nonce: n-fresh-1\r\n\r\n"
+            ),
+        );
+        assert!(ok.starts_with("HTTP/1.1 200 OK"));
+
+        let replay = send_raw(
+            addr,
+            &format!(
+                "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer rk\r\nX-Ariadne-Timestamp: {now}\r\nX-Ariadne-Nonce: n-fresh-1\r\n\r\n"
+            ),
+        );
+        assert!(replay.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        let stale = send_raw(
+            addr,
+            "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer rk\r\nX-Ariadne-Timestamp: 1000\r\nX-Ariadne-Nonce: n-fresh-2\r\n\r\n",
+        );
+        assert!(stale.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        let desk_unauth = send_raw(
+            addr,
+            "GET /api/desktop/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(desk_unauth.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        let desk_off = send_raw(
+            addr,
+            "GET /api/desktop/snapshot HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer rk\r\n\r\n",
+        );
+        assert!(desk_off.starts_with("HTTP/1.1 400 Bad Request"));
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&home_dir);
