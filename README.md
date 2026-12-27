@@ -1,69 +1,149 @@
 <p align="center">
-  <img src="assets/ariadne.png" alt="Ariadne logo" width="128" />
+  <img src="assets/ariadne.png" alt="Ariadne (Rust) logo" width="144" />
 </p>
 
-# ariadne-rust-rewrite
+<h1 align="center">ARIADNE (Rust)</h1>
 
-Host-side Rust rewrite of [ITERFORM/Ariadne](https://github.com/ITERFORM/Ariadne) targeting **Windows** and **Linux** (TUI, headless agent, and server). **macOS is out of scope for now.**
+<h3 align="center">A native Rust agent harness built to outgrow its own assumptions.</h3>
 
-This rewrite intentionally **reuses the existing pods and daemons** (`desktopd` in Podman, `strata`/`limbo`/OpenAI `/v1` inference servers, MazeMaker, and MCP servers) so development stays focused solely on the host `ariadne` executable.
+<p align="center">
+  <strong>One native binary. A live inference engine. A context architecture that knows when to forget.</strong><br />
+  <em>Host-side Rust rewrite of <a href="https://github.com/ITERFORM/Ariadne">ITERFORM/Ariadne</a> (C++20) — reusing the existing pods and daemons while targeting Windows &amp; Linux first.</em>
+</p>
 
-## Status
+<p align="center">
+  <code>Rust 2024</code> · <code>Cargo Workspace (9 crates)</code> · <code>ratatui</code> · <code>reqwest + rustls</code> · <code>OpenAI-compatible /v1</code> · <code>Windows &amp; Linux</code>
+</p>
 
-**v1.1.1** release: interactive `ratatui` TUI cloned to match upstream C++20 `ITERFORM/Ariadne` (exact `neural` palette, top tab bar `ARIADNE` / `C++` / `AGENTS` / `OPTIONS`, gradient logo splash, rounded `⟁ ARIADNE ⟁` cards, 4-box right sidebar with live `gen`/`prefill` `t/s` and `tape · epoch N` stats, `F5` help modal, 4 skins via `Ctrl+L`, multi-line input, `/compact`, `/cron`, `/gateway`, `/model`, `/copy`, `/save`), embedded **Web Mission Control UI** (`--serve <ADDR>` with streaming SSE chat, multi-turn history, vision paste, Voice Mic, live Git diff viewer, model switcher, Doctor/Cron/Gateway/MazeMaker/Learn/Skills CRUD, paired device auth, and rotating `Logbook`), headless runner (`ask` / `-p` / piped stdin), full CLI (`init`, `status`, `doctor`, `logs`, `tools`, `learn`, `skills`, `cron`, `gateway`, `sessions`, `desktop-health`), OpenAI-compatible `/v1` SSE streaming client (`reqwest` + `rustls`), `Agent::run` loop with prefix-stable `TapeWindow` epochs & watermarks, `ToolGate` (`--read-only` / `tools.disabled`), coding/vision/web tools (`WebsitePolicy` + SSRF guard), live MazeMaker MCP integration, and `desktopd` v1 protocol client + tool handlers.
+---
 
-See [PLAN.md](PLAN.md) for the roadmap and [CHANGELOG.md](CHANGELOG.md) for history.
+**Quick links:** [`PLAN.md`](PLAN.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`docs/PODS.md`](docs/PODS.md)
+
+## What is Ariadne (Rust)?
+
+**Ariadne (Rust)** is a standalone, single-binary Rust rewrite of upstream C++20 `ITERFORM/Ariadne`. It intentionally **reuses the existing pods and daemons** (`desktopd` in Podman, `strata`/`limbo`/OpenAI `/v1` inference servers, MazeMaker, and MCP servers) so development stays focused on the host `ariadne` executable.
+
+It combines:
+
+- A shared native agent execution loop across the TUI, headless CLI, and HTTP server.
+- Live OpenAI-compatible `/v1` SSE streaming with `/props` probing, reasoning effort ladder, OpenRouter attribution headers, `model.extra` passthrough, and `Retry-After` total-budget handling.
+- Runtime-discovered Model Context Protocol (MCP) tools and native coding, patch, shell, vision, web, skills, cron, MazeMaker, and `desktopd` tools.
+- An append-oriented `TapeWindow` designed for inference-prefix reuse, explicit epochs, KV watermarks, and `/rebase`.
+- External long-term memory through MazeMaker (auto-recall, redacted background turn soak, revisioned `/plan` ledger).
+- A concurrent `ratatui` TUI matching the upstream look and feel, with 7 skins and clickable copy icons.
+- An embedded **Web Mission Control** UI launchable in one step via `ariadne web` or `/web`.
+
+No Python or Node runtime is required to run `ariadne`.
+
+## Architecture
+
+```mermaid
+flowchart TB
+    OP["Operator"] --> UI["TUI / CLI / Web Mission Control"]
+    UI --> AGENT["Rust Agent Runtime (ariadne)"]
+
+    AGENT --> KNOW["Knowledge Router (BM25F + Priors)"]
+    AGENT --> TAPE["TapeWindow Context Engine"]
+    AGENT --> TOOLS["Tool Registry & Gate"]
+    AGENT --> WIRE["OpenAI /v1 Transport (rustls)"]
+
+    KNOW --> LOCAL["Local SKILL.md Catalogue"]
+    KNOW --> MAZE["MazeMaker Memory Graph"]
+
+    TAPE --> EPOCH["Context Epochs"]
+    EPOCH --> PREFIX["Stable Prompt Prefix"]
+    EPOCH --> REBASE["Watermark /plan Rebase"]
+
+    TOOLS --> FS["Filesystem & apply_patch"]
+    TOOLS --> SHELL["Terminal (interruptible)"]
+    TOOLS --> DESK["desktopd v1 Pod"]
+    TOOLS --> MCP["MCP Servers"]
+    TOOLS --> DEL["Bounded delegate_task"]
+
+    WIRE <--> LLM["Inference Endpoint (/v1 + /props)"]
+
+    AGENT --> SOAK["Background Turn Soak"]
+    SOAK --> MAZE
+
+    style AGENT fill:#241b38,stroke:#bf9cff,color:#fff
+    style TAPE fill:#172b3b,stroke:#6dd6ff,color:#fff
+    style MAZE fill:#20352b,stroke:#8be0a2,color:#fff
+```
+
+| Component | Responsibility |
+|---|---|
+| **Agent Runtime** | Runs the single `Agent::run` loop, coordinates tools, enforces approvals, redacts secrets, handles instant `Esc` / `Ctrl+C` interrupts |
+| **Context Engine** | Prefix-stable `TapeWindow`, `/props` KV sizing, window-refusal collapse, `/compact`, and epoch-bumping `/rebase` |
+| **Knowledge & Memory** | BM25F skill routing with `ariadne-learn` priors, MazeMaker auto-recall (upstream row format), redacted auto-soak, and `/plan` ledger |
+| **Transport & Gateway** | `reqwest` SSE streaming, `/props` capability gating, `model.extra` + effort ladder, `fs2`-locked device pairing, and nonce replay cache |
+
+## Highlights
+
+- **Upstream-faithful TUI (`ratatui`)**: `ARIADNE` / `C++` / `AGENTS` / `OPTIONS` tabs, gradient splash logo, 4-box telemetry sidebar (`gen`/`prefill` `t/s`, `ctx`, `reuse`, `tape · epoch N`, live MazeMaker `nodes · edges`), all **7 exact upstream skins** (`neural`, `sable`, `slate`, `amber`, `mint`, `graphite`, `paper`), dashed `◈ thought` boxes (`hide`/`tail`/`full`), boxed tool & `◈ mazemaker` recall cards, aligned Unicode Markdown tables, clickable `❐` copy icons on every card and code block, `turn N` dividers, bracketed paste, and instant `Esc` interrupt (≤50ms).
+- **Rich slash commands**: `/web [port]`, `/plan [show|clear|<text>]`, `/rebase [note]`, `/context`, `/effort [level]`, `/tab <name>`, `/compact`, `/confirm`, `/doctor`, `/status`, `/tools`, `/model [name]`, `/skills [q]`, `/cron [...]`, `/gateway [...]`, `/sessions`, `/resume <id>`, `/learn`, `/pin <note>`, `/maze <q>`, `/reasoning`, `/verbose`, `/skin [name]`, `/copy`, `/save <path>`, `/clear`, `/help` (`F5`).
+- **One-step Web Mission Control**: launch via `ariadne web`, `/web` inside the TUI, or `ariadne --serve 127.0.0.1:8090 --open`. Includes streaming SSE chat, vision paste, Voice Mic, live Git diff viewer, model switcher, Doctor/Cron/Gateway/MazeMaker/Learn/Skills CRUD, collapsible **Live Desktop Preview** (`GET /api/desktop/snapshot`), and `X-Ariadne-Nonce` / `X-Ariadne-Timestamp` replay protection.
+- **Native Windows & Linux polish**: embedded Windows app icon (`assets/ariadne.ico` via `winresource`), UTF-16LE BOM clipboard copy, UTF-8 `cmd.exe` (`chcp 65001` + `PYTHONUTF8`), CRLF-preserving edits/patches, key repeat, transient rename retries, and `GetLocalTime` local timestamps.
+- **Security & reliability invariants**: tool-output secret redaction (PEM keys, `Bearer`, `sk-`, `ghp_`, `github_pat_`, `AKIA`, `xox*-`, `AIza`), canonicalized SSRF guard + `WebsitePolicy`, `ToolGate` (`--read-only` / `--confirm` / `tools.disabled`), constant-time Bearer token & device hash verification, and `NonceCache` replay defense.
+
+## Quick Start
+
+Requires Rust `1.85+` (edition 2024).
+
+```bash
+# Build & test
+cargo test --workspace
+cargo build --release --bin ariadne
+
+# Interactive TUI (default when stdin is a TTY)
+./target/release/ariadne
+
+# Launch Web Mission Control and open your browser (auto-falls back if 8090 is busy)
+./target/release/ariadne web
+./target/release/ariadne web 8095
+./target/release/ariadne --serve 127.0.0.1:8090 --open --desktop
+
+# Headless & diagnostics
+./target/release/ariadne ask "Summarize this repository"
+./target/release/ariadne init
+./target/release/ariadne status
+./target/release/ariadne doctor
+./target/release/ariadne tools
+./target/release/ariadne desktop-health
+```
+
+Release binaries:
+
+- **Windows:** `target/release/ariadne.exe` (with embedded Ariadne icon)
+- **Linux:** `target/release/ariadne`
 
 ## Workspace Layout
 
 | Crate | Purpose |
 |---|---|
-| `ariadne-core` | Wire message model (`Message`, `ToolCall`, `ImageRef`), invariant helpers, YAML config + env overrides, session storage, home paths |
+| `ariadne-core` | Wire message model (`Message`, `ToolCall`, `ImageRef`), invariant helpers, YAML config + `DD_*` env overrides, sessions, rotating `Logbook`, home paths |
 | `ariadne-desktop` | `desktopd` v1 binary framing, JSON envelopes, error codes, action verification states, Unix & TCP clients |
-| `ariadne-agent` | `TapeWindow` + refusal parser, SSE accumulator, `OpenAiClient`, and shared `Agent` loop |
+| `ariadne-agent` | `TapeWindow` + refusal parser + `rebase`, SSE accumulator, `OpenAiClient` + `/props` + retry budget, secret redaction, shared `Agent` loop |
 | `ariadne-cron` | Cross-platform `fs2`-locked cron job store, schedule parser, and `cron_*` tools |
-| `ariadne-gateway` | Cross-platform `fs2`-locked device registry, CSPRNG pairing, constant-time verification |
+| `ariadne-gateway` | Cross-platform `fs2`-locked device registry, CSPRNG pairing, constant-time verification, and bounded `NonceCache` |
 | `ariadne-know` | Local `SKILL.md` catalogue with BM25F search (prior-boosted) and strict path-contained `view()` |
 | `ariadne-learn` | Cross-platform multi-instance safe shared learning ledger (`fs2` file locks + rotating CRC32C journal + priors) |
-| `ariadne-tools` | `ToolRegistry` (`execute`, `openai_tools`), `fs`/`apply_patch`/`shell`/`vision`/`web`/`maze` tools, and executable `desktop_*` handlers |
-| `ariadne-tui` | Binary crate producing the **`ariadne`** executable (interactive TUI + headless CLI) |
+| `ariadne-tools` | `ToolRegistry` (`execute`, `openai_tools`), `fs`/`apply_patch`/`shell`/`vision`/`web`/`maze`/`mcp` tools, and executable `desktop_*` handlers |
+| `ariadne-tui` | Binary crate producing the **`ariadne`** executable (TUI, Web Mission Control server, headless CLI, Windows icon `build.rs`) |
 
-## Build & Test
+## Platform Support & CI
 
-Requires Rust `1.85+` (edition 2024).
-
-```bash
-cargo build
-cargo test
-cargo run --bin ariadne -- --version
-cargo run --bin ariadne -- --help
-cargo run --bin ariadne -- init
-cargo run --bin ariadne -- status
-cargo run --bin ariadne -- doctor
-cargo run --bin ariadne -- logs 40
-cargo run --bin ariadne -- tools
-cargo run --bin ariadne -- --confirm    # TUI with [y/N] mutating-tool approval
-cargo run --bin ariadne -- --serve 127.0.0.1:8090  # API + Web Mission Control UI at /
-cargo run --bin ariadne -- ask "Summarize this repository"
-cargo run --bin ariadne           # starts the interactive TUI
-```
-
-Release binary:
-
-```bash
-cargo build --release --bin ariadne
-# Linux:   target/release/ariadne
-# Windows: target/release/ariadne.exe
-```
+- **Windows & Linux (primary):** tested and released via [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and [`.github/workflows/release.yml`](.github/workflows/release.yml).
+- **macOS (best-effort, non-blocking):** runs in a separate workflow ([`.github/workflows/macos.yml`](.github/workflows/macos.yml)) triggered on release tags (`v*`) and manual dispatch so it never blocks Windows or Linux CI/releases.
 
 ## Using Existing Pods
 
 Read [docs/PODS.md](docs/PODS.md) for how `ariadne` connects to:
-- **`ariadne-desktop` (`desktopd`)** over Unix socket (Linux) or planned TCP/SSH tunnel (Windows / remote)
+
+- **`ariadne-desktop` (`desktopd`)** over Unix socket (Linux) or TCP/SSH tunnel (Windows / remote)
 - **Inference servers** (`strata` / `limbo` / any OpenAI-compatible `/v1` endpoint)
-- **MazeMaker** (external long-term memory)
-- **MCP servers** (external tool servers)
+- **MazeMaker** (external long-term semantic memory graph)
+- **MCP servers** (external Streamable HTTP tool servers)
 
 ## License
 
-AGPL-3.0-or-later (matching upstream `ITERFORM/Ariadne` and `ariadne-desktop`).
+AGPL-3.0-or-later (matching upstream [`ITERFORM/Ariadne`](https://github.com/ITERFORM/Ariadne) and `ariadne-desktop`).

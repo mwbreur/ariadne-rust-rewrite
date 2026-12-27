@@ -1,0 +1,56 @@
+name: macOS
+
+# Separate, non-blocking macOS workflow so it never holds up Windows or Linux CI/releases.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: ariadne-macos-aarch64
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release --bin ariadne
+
+      - name: Stage artifact and checksum
+        run: |
+          mkdir -p dist
+          cp target/release/ariadne dist/ariadne-macos-aarch64
+          cd dist
+          shasum -a 256 ariadne-macos-aarch64 > SHA256SUMS-macos.txt
+          cat SHA256SUMS-macos.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ariadne-macos-aarch64
+          path: |
+            dist/ariadne-macos-aarch64
+            dist/SHA256SUMS-macos.txt
+
+      - name: Attach macOS artifact to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/ariadne-macos-aarch64
+            dist/SHA256SUMS-macos.txt
+          generate_release_notes: false

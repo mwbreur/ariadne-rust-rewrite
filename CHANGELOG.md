@@ -5,6 +5,22 @@ All notable changes to `ariadne-rust-rewrite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **App logo & Windows icon**: generated Ariadne obsidian/cyan/gold labyrinth icon (`assets/ariadne.png`, `assets/ariadne-128.png`, multi-resolution `assets/ariadne.ico`), embedded into `ariadne.exe` on Windows via `winresource` (`crates/ariadne-tui/build.rs`), and added matching inline SVG favicon/header emblem in Web Mission Control (`dashboard.html`).
+- **One-step Web Mission Control launching**: added `/web [port]` slash command inside the TUI (spawns server in background thread with free-port fallback and opens default browser), `ariadne web [ADDR|PORT]` CLI subcommand, and `--open` flag on `--serve`.
+- **Separate non-blocking macOS workflow**: added `.github/workflows/macos.yml` (runs independently on `v*` tags and `workflow_dispatch`, attaching `ariadne-macos-aarch64` without delaying Windows or Linux CI/releases).
+- **Documentation**: refreshed `README.md` with upstream-inspired layout, Rust branding, architecture Mermaid diagram, highlights, and quick-start guide.
+
+### Changed
+- **Upstream MazeMaker recall format**: formatted MazeMaker recall rows to match upstream C++ `ITERFORM/Ariadne` (`#id thought/turn MM-DD HH:MM  “user” → assistant`), stripping `session:` headers, `(sim ...)` clutter, and `_hint` entries.
+- Formatted MazeMaker JSON arrays cleanly on ingest in `apply_agent_event` (so `❐` copy and `/save` export match display) and in Web Mission Control (`dashboard.html`).
+
+### Fixed
+- Stopped truncating `AgentEvent::MemoryRecalled.summary` at 2,000 characters in `agent.rs` so full ~4 KB MazeMaker JSON arrays parse and format reliably.
+- Fixed `/plan` MazeMaker browse parameter name from `prefix` to `label_prefix` to match the live MazeMaker schema.
+
 ## [1.2.0] - 2026-12-27
 
 ### Added
