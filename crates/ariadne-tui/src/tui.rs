@@ -23,7 +23,7 @@ use ariadne_tools::{MazeClient, ToolGate, write_file_atomic};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseEventKind,
+    KeyModifiers, MouseButton, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -125,6 +125,14 @@ enum UiCmd {
     Compact,
     Reset,
     Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Chat,
+    Cpp,
+    Agents,
+    Options,
 }
 
 struct PendingApproval {
@@ -413,6 +421,9 @@ struct TuiState {
     spinner_tick: usize,
     show_reasoning: bool,
     show_help_modal: bool,
+    tab: Tab,
+    opt_sel: usize,
+    tab_hits: Vec<(u16, u16, Tab)>,
     sidebar_override: Option<bool>,
     auto_scroll: bool,
     scroll: u16,
@@ -518,6 +529,9 @@ impl TuiState {
             spinner_tick: 0,
             show_reasoning: false,
             show_help_modal: false,
+            tab: Tab::Chat,
+            opt_sel: 0,
+            tab_hits: Vec::new(),
             sidebar_override: None,
             auto_scroll: true,
             scroll: 0,
@@ -1266,28 +1280,278 @@ impl TuiState {
         };
 
         let is_splash = self.entries.len() == 1 && matches!(self.entries[0], Entry::Welcome);
-        if is_splash {
-            let lines = self.build_splash(transcript_area.width, transcript_area.height);
-            frame.render_widget(Paragraph::new(lines), transcript_area);
-        } else {
-            let lines = self.build_lines(transcript_area.width.saturating_sub(1) as usize);
-            let inner_width = transcript_area.width.max(1) as usize;
-            let inner_height = transcript_area.height;
-            let visual_lines: usize = lines
-                .iter()
-                .map(|l| {
-                    let w = l.width();
-                    if w == 0 { 1 } else { w.div_ceil(inner_width) }
-                })
-                .sum();
-            self.max_scroll = visual_lines.saturating_sub(inner_height as usize) as u16;
-            if self.auto_scroll || self.scroll > self.max_scroll {
-                self.scroll = self.max_scroll;
+
+        // Build exact upstream top tab bar: ┤ ⟁ ARIADNE ├─┤ C++ ├─┤ AGENTS ├─┤ OPTIONS ├
+        let delegates_running = 0usize;
+        let tab_specs: [(Tab, String); 4] = [
+            (Tab::Chat, "⟁ ARIADNE".to_owned()),
+            (Tab::Cpp, "C++".to_owned()),
+            (
+                Tab::Agents,
+                if delegates_running > 0 {
+                    format!("AGENTS ●{delegates_running}")
+                } else {
+                    "AGENTS".to_owned()
+                },
+            ),
+            (Tab::Options, "OPTIONS".to_owned()),
+        ];
+        let b_st = Style::default().fg(th.border);
+        let mut title_spans: Vec<Span<'static>> = Vec::new();
+        self.tab_hits.clear();
+        let mut cx = transcript_area.x.saturating_add(2);
+        for (idx, (t, label)) in tab_specs.iter().enumerate() {
+            let lw = UnicodeWidthStr::width(label.as_str()) as u16;
+            let tw = lw + 4;
+            if cx + tw > transcript_area.x + transcript_area.width.saturating_sub(2) {
+                break;
             }
-            let transcript = Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .scroll((self.scroll, 0));
-            frame.render_widget(transcript, transcript_area);
+            if idx == 0 {
+                title_spans.push(Span::styled("─", b_st));
+            }
+            title_spans.push(Span::styled("┤ ", b_st));
+            if *t == self.tab {
+                title_spans.extend(tri_gradient_spans(label, th.border, th.title, th.gold, true));
+            } else {
+                title_spans.push(Span::styled(label.clone(), Style::default().fg(th.muted)));
+            }
+            title_spans.push(Span::styled(" ├", b_st));
+            self.tab_hits.push((cx, cx + tw, *t));
+            cx += tw;
+            if idx + 1 < tab_specs.len() {
+                title_spans.push(Span::styled("─", b_st));
+                cx += 1;
+            }
+        }
+
+        let main_block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(b_st)
+            .title_top(Line::from(title_spans));
+        let main_inner = main_block.inner(transcript_area);
+        frame.render_widget(main_block, transcript_area);
+
+        match self.tab {
+            Tab::Chat => {
+                if is_splash {
+                    let lines = self.build_splash(main_inner.width, main_inner.height);
+                    frame.render_widget(Paragraph::new(lines), main_inner);
+                } else {
+                    let lines = self.build_lines(main_inner.width.saturating_sub(1) as usize);
+                    let inner_width = main_inner.width.max(1) as usize;
+                    let inner_height = main_inner.height;
+                    let visual_lines: usize = lines
+                        .iter()
+                        .map(|l| {
+                            let w = l.width();
+                            if w == 0 { 1 } else { w.div_ceil(inner_width) }
+                        })
+                        .sum();
+                    self.max_scroll = visual_lines.saturating_sub(inner_height as usize) as u16;
+                    if self.auto_scroll || self.scroll > self.max_scroll {
+                        self.scroll = self.max_scroll;
+                    }
+                    let transcript = Paragraph::new(lines)
+                        .wrap(Wrap { trim: false })
+                        .scroll((self.scroll, 0));
+                    frame.render_widget(transcript, main_inner);
+                }
+            }
+            Tab::Cpp => {
+                let m = &self.last_metrics;
+                let lab = Style::default().fg(th.label);
+                let val = Style::default().fg(th.text);
+                let head = Style::default()
+                    .fg(th.session_label)
+                    .add_modifier(Modifier::BOLD);
+                let kv = |k: &'static str, v: String| {
+                    Line::from(vec![
+                        Span::styled(format!("  {k:<14}"), lab),
+                        Span::styled(v, val),
+                    ])
+                };
+                let lines = vec![
+                    Line::from(Span::styled("ENGINE", head)),
+                    kv("model", self.model.clone()),
+                    kv("endpoint", self.base_url.clone()),
+                    kv(
+                        "context",
+                        if self.n_ctx > 0 {
+                            format!("{} tokens", fmt_tok(self.n_ctx))
+                        } else {
+                            "unknown".to_owned()
+                        },
+                    ),
+                    kv("gen", format!("{:.1} t/s", m.gen_tps)),
+                    kv("prefill", format!("{:.1} t/s", m.pp_tps)),
+                    kv(
+                        "last call",
+                        format!(
+                            "in {} · out {} · cached {} · {}",
+                            fmt_tok(m.prompt_tokens),
+                            fmt_tok(m.completion_tokens),
+                            fmt_tok(m.cached_tokens),
+                            fmt_ms(m.latency_ms)
+                        ),
+                    ),
+                    Line::raw(""),
+                    Line::from(Span::styled("HARNESS", head)),
+                    kv("runtime", "ariadne-rust-rewrite (9 crates)".to_owned()),
+                    kv("epoch", self.epoch.to_string()),
+                    kv("tools", format!("{} active · {} deferred", self.tool_list.len(), self.deferred_tools)),
+                    kv("skills", self.catalogue.len().to_string()),
+                    kv("cron / mcp", format!("{} / {}", self.cron_jobs, self.mcp_tools)),
+                    kv(
+                        "pods",
+                        format!(
+                            "maze:{}  desktop:{}",
+                            if self.maze_ready { "ok" } else { "off" },
+                            if self.desktop_ready { "ready" } else { "off" }
+                        ),
+                    ),
+                    kv(
+                        "mode",
+                        format!(
+                            "read_only={}  confirm={}",
+                            self.read_only, self.confirm_mode
+                        ),
+                    ),
+                    kv(
+                        "learn",
+                        self.ledger
+                            .as_ref()
+                            .map(|l| format!("{} records", l.stats().records))
+                            .unwrap_or_else(|| "disabled".to_owned()),
+                    ),
+                ];
+                frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), main_inner);
+            }
+            Tab::Agents => {
+                let mut lines = vec![
+                    Line::from(Span::styled(
+                        "DELEGATED SUBAGENT LANES",
+                        Style::default().fg(th.session_label).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::raw(""),
+                ];
+                let delegates: Vec<_> = self
+                    .recent_tools
+                    .iter()
+                    .filter(|(n, _, _)| n == "delegate_task")
+                    .collect();
+                if delegates.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        "  no delegated subagents yet — ask Ariadne to use delegate_task",
+                        Style::default().fg(th.muted).add_modifier(Modifier::ITALIC),
+                    )));
+                } else {
+                    for (name, ok, ms) in delegates.iter().rev() {
+                        let (g, c) = if *ok { ("✓", th.ok) } else { ("✗", th.err) };
+                        lines.push(Line::from(vec![
+                            Span::styled(format!("  {g} "), Style::default().fg(c)),
+                            Span::styled((*name).clone(), Style::default().fg(th.text)),
+                            Span::styled(format!("  {}", fmt_ms(*ms)), Style::default().fg(th.muted)),
+                        ]));
+                    }
+                }
+                frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), main_inner);
+            }
+            Tab::Options => {
+                let mut lines = vec![
+                    Line::from(Span::styled(
+                        "↑↓ choose · ←→ or enter changes · F1–F4 or Alt+1–4 switch tabs",
+                        Style::default().fg(th.muted),
+                    )),
+                    Line::raw(""),
+                ];
+                let opts: [(&str, &[&str], usize, &str); 4] = [
+                    (
+                        "reasoning",
+                        &["hide", "show"],
+                        usize::from(self.show_reasoning),
+                        "toggle reasoning trace boxes in chat transcript",
+                    ),
+                    (
+                        "sidebar",
+                        &["auto", "hidden"],
+                        usize::from(self.sidebar_override == Some(false)),
+                        "right-side session / engine / tape / tools panel",
+                    ),
+                    (
+                        "confirm",
+                        &["off", "on"],
+                        usize::from(self.confirm_mode),
+                        "prompt [y/N] before running mutating tools",
+                    ),
+                    (
+                        "skin",
+                        &["neural", "ember", "matrix", "mono"],
+                        match th.skin {
+                            Skin::Neural => 0,
+                            Skin::Ember => 1,
+                            Skin::Matrix => 2,
+                            Skin::Mono => 3,
+                        },
+                        "live color palette (same as Ctrl+L / /skin)",
+                    ),
+                ];
+                for (i, (name, choices, cur, help)) in opts.iter().enumerate() {
+                    let sel = i == self.opt_sel;
+                    let mut spans = vec![
+                        Span::styled(
+                            if sel { "▸ " } else { "  " },
+                            Style::default().fg(th.hot).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("{name:<12}"),
+                            if sel {
+                                Style::default().fg(th.text).add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(th.label)
+                            },
+                        ),
+                    ];
+                    for (ci, ch) in choices.iter().enumerate() {
+                        let st = if ci == *cur {
+                            Style::default()
+                                .fg(th.bar_bg)
+                                .bg(th.accent)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(th.muted)
+                        };
+                        spans.push(Span::styled(format!(" {ch} "), st));
+                        spans.push(Span::raw(" "));
+                    }
+                    lines.push(Line::from(spans));
+                    lines.push(Line::from(Span::styled(
+                        format!("              {help}"),
+                        Style::default().fg(th.dim),
+                    )));
+                    lines.push(Line::raw(""));
+                }
+                lines.push(Line::from(Span::styled(
+                    "about",
+                    Style::default().fg(th.session_label).add_modifier(Modifier::BOLD),
+                )));
+                lines.push(Line::from(vec![
+                    Span::styled("  model     ", Style::default().fg(th.label)),
+                    Span::styled(self.model.clone(), Style::default().fg(th.text)),
+                ]));
+                lines.push(Line::from(vec![
+                    Span::styled("  endpoint  ", Style::default().fg(th.label)),
+                    Span::styled(self.base_url.clone(), Style::default().fg(th.text)),
+                ]));
+                lines.push(Line::from(vec![
+                    Span::styled("  tools     ", Style::default().fg(th.label)),
+                    Span::styled(
+                        format!("{} active · max 64 turns", self.tool_list.len()),
+                        Style::default().fg(th.text),
+                    ),
+                ]));
+                frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), main_inner);
+            }
         }
 
         if let Some(sb) = sidebar_area {
@@ -1463,7 +1727,9 @@ impl TuiState {
                     "KEYBOARD SHORTCUTS",
                     Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
                 )),
-                Line::from("  F1            Toggle this help overlay"),
+                Line::from("  F1–F4         Switch tabs (ARIADNE / C++ / AGENTS / OPTIONS)"),
+                Line::from("  Alt+1–4       Switch tabs directly"),
+                Line::from("  F5            Toggle this help overlay"),
                 Line::from("  Ctrl+L        Cycle color skin (neural/ember/matrix/mono)"),
                 Line::from("  Ctrl+B        Toggle live Inspector sidebar"),
                 Line::from("  Ctrl+R        Toggle reasoning trace display"),
@@ -1482,7 +1748,7 @@ impl TuiState {
                 Line::from("  /learn  /pin <note>  /maze <q>  /copy  /save <path>  /clear  /quit"),
                 Line::raw(""),
                 Line::from(Span::styled(
-                    "Press F1 or Esc to close",
+                    "Press F5 or Esc to close",
                     Style::default().fg(th.muted).add_modifier(Modifier::ITALIC),
                 )),
             ];
@@ -1823,6 +2089,16 @@ pub fn run_tui(
             Event::Mouse(m) => match m.kind {
                 MouseEventKind::ScrollUp => state.scroll_up(3),
                 MouseEventKind::ScrollDown => state.scroll_down(3),
+                MouseEventKind::Down(MouseButton::Left) if m.row == 0 => {
+                    if let Some((_, _, tab)) = state
+                        .tab_hits
+                        .iter()
+                        .copied()
+                        .find(|(x0, x1, _)| m.column >= *x0 && m.column < *x1)
+                    {
+                        state.tab = tab;
+                    }
+                }
                 _ => {}
             },
             Event::Key(key) => {
@@ -1913,9 +2189,17 @@ fn handle_key(
         KeyCode::Char('u') if ctrl => {
             state.input.clear();
         }
-        KeyCode::F(1) => {
+        KeyCode::F(1) => state.tab = Tab::Chat,
+        KeyCode::F(2) => state.tab = Tab::Cpp,
+        KeyCode::F(3) => state.tab = Tab::Agents,
+        KeyCode::F(4) => state.tab = Tab::Options,
+        KeyCode::F(5) => {
             state.show_help_modal = !state.show_help_modal;
         }
+        KeyCode::Char('1') if alt => state.tab = Tab::Chat,
+        KeyCode::Char('2') if alt => state.tab = Tab::Cpp,
+        KeyCode::Char('3') if alt => state.tab = Tab::Agents,
+        KeyCode::Char('4') if alt => state.tab = Tab::Options,
         KeyCode::Esc => {
             if state.show_help_modal {
                 state.show_help_modal = false;
@@ -1927,6 +2211,30 @@ fn handle_key(
         KeyCode::PageDown => state.scroll_down(10),
         KeyCode::Up if shift => state.scroll_up(3),
         KeyCode::Down if shift => state.scroll_down(3),
+        KeyCode::Up if state.tab == Tab::Options => {
+            state.opt_sel = (state.opt_sel + 3) % 4;
+        }
+        KeyCode::Down if state.tab == Tab::Options => {
+            state.opt_sel = (state.opt_sel + 1) % 4;
+        }
+        KeyCode::Left | KeyCode::Right if state.tab == Tab::Options => {
+            match state.opt_sel {
+                0 => state.show_reasoning = !state.show_reasoning,
+                1 => {
+                    let hide = state.sidebar_override != Some(false);
+                    state.sidebar_override = Some(!hide);
+                }
+                2 => {
+                    state.confirm_mode = !state.confirm_mode;
+                    confirm_flag.store(state.confirm_mode, Ordering::Relaxed);
+                }
+                3 => {
+                    let next = state.theme.skin.next();
+                    state.theme = next.theme();
+                }
+                _ => {}
+            }
+        }
         KeyCode::Up => state.input.history_prev(),
         KeyCode::Down => state.input.history_next(),
         KeyCode::Left => state.input.move_left(),
@@ -1937,6 +2245,24 @@ fn handle_key(
         KeyCode::Backspace => state.input.backspace(),
         KeyCode::Delete => state.input.delete(),
         KeyCode::Enter if shift || alt => state.input.insert_char('\n'),
+        KeyCode::Enter if state.tab == Tab::Options && state.input.text.is_empty() => {
+            match state.opt_sel {
+                0 => state.show_reasoning = !state.show_reasoning,
+                1 => {
+                    let hide = state.sidebar_override != Some(false);
+                    state.sidebar_override = Some(!hide);
+                }
+                2 => {
+                    state.confirm_mode = !state.confirm_mode;
+                    confirm_flag.store(state.confirm_mode, Ordering::Relaxed);
+                }
+                3 => {
+                    let next = state.theme.skin.next();
+                    state.theme = next.theme();
+                }
+                _ => {}
+            }
+        }
         KeyCode::Enter => {
             let text = state.input.take();
             save_history(&state.history_path, &state.input.history);
@@ -1947,7 +2273,7 @@ fn handle_key(
             if let Some(sc) = parse_slash(trimmed) {
                 match sc {
                     SlashCmd::Help => state.entries.push(Entry::Notice(
-                        "Commands: /help (or F1), /doctor, /status, /tools, /model [name], /confirm, /compact, /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|ember|matrix|mono] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /clear (/new), /quit"
+                        "Commands: /help (or F5), F1–F4 / Alt+1–4 switch tabs, /doctor, /status, /tools, /model [name], /confirm, /compact, /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|ember|matrix|mono] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /clear (/new), /quit"
                             .to_owned(),
                     )),
                     SlashCmd::Doctor => {
@@ -2506,6 +2832,51 @@ mod tests {
                 assert_eq!(line.width(), w, "width mismatch at box_w={w}");
             }
         }
+    }
+
+    #[test]
+    fn tab_bar_switches_via_f_keys_and_options_toggles() {
+        let info = RuntimeInfo {
+            desktop_ready: false,
+            maze_ready: false,
+            maze_client: None,
+            catalogue: Arc::new(Catalogue::empty()),
+            mcp_tools: 0,
+            cron_jobs: 0,
+            read_only: false,
+        };
+        let mut st = TuiState::new(
+            "m".to_owned(),
+            "http://x/v1".to_owned(),
+            String::new(),
+            info,
+            vec![],
+            None,
+            std::env::temp_dir().join("ariadne-tui-tab-sessions"),
+            std::env::temp_dir().join("ariadne-tui-tab-cron"),
+            std::env::temp_dir().join("ariadne-tui-tab-gateway"),
+            std::env::temp_dir().join("ariadne-tui-tab-history.txt"),
+            None,
+            false,
+            102_400,
+        );
+        let (tx, _rx) = mpsc::channel();
+        let interrupt = AtomicBool::new(false);
+        let confirm = AtomicBool::new(false);
+        let mut quit = false;
+
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        handle_key(press(KeyCode::F(2)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert_eq!(st.tab, Tab::Cpp);
+        handle_key(press(KeyCode::F(3)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert_eq!(st.tab, Tab::Agents);
+        handle_key(press(KeyCode::F(4)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert_eq!(st.tab, Tab::Options);
+        assert!(!st.show_reasoning);
+        handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert!(st.show_reasoning);
+        handle_key(press(KeyCode::F(1)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert_eq!(st.tab, Tab::Chat);
     }
 
     #[test]
