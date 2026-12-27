@@ -5,7 +5,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ariadne_core::{Message, collapse_system_messages, drop_image_parts, extract_tool_images};
+use ariadne_core::{
+    ImageRef, Message, collapse_system_messages, drop_image_parts, extract_tool_images,
+};
 use ariadne_tools::ToolRegistry;
 
 use crate::llm::{LlmClient, LlmError, LlmEvent};
@@ -191,16 +193,31 @@ impl Agent {
 
     /// Run one user turn to completion, resetting the interrupt flag first.
     pub fn run(&mut self, prompt: &str, sink: &mut dyn FnMut(AgentEvent)) -> RunOutcome {
+        self.run_with_images(prompt, Vec::new(), sink)
+    }
+
+    /// Run one user turn with optional attached images (multimodal vision).
+    pub fn run_with_images(
+        &mut self,
+        prompt: &str,
+        images: Vec<ImageRef>,
+        sink: &mut dyn FnMut(AgentEvent),
+    ) -> RunOutcome {
         self.interrupt.store(false, Ordering::SeqCst);
-        self.run_inner(prompt, sink)
+        self.run_inner(prompt, images, sink)
     }
 
     /// Run a delegated child turn without clearing a shared parent interrupt flag.
     pub fn run_subagent(&mut self, prompt: &str, sink: &mut dyn FnMut(AgentEvent)) -> RunOutcome {
-        self.run_inner(prompt, sink)
+        self.run_inner(prompt, Vec::new(), sink)
     }
 
-    fn run_inner(&mut self, prompt: &str, sink: &mut dyn FnMut(AgentEvent)) -> RunOutcome {
+    fn run_inner(
+        &mut self,
+        prompt: &str,
+        images: Vec<ImageRef>,
+        sink: &mut dyn FnMut(AgentEvent),
+    ) -> RunOutcome {
         let user_content = if let Some(hook) = &self.recall_hook
             && let Some(ctx) = hook(prompt)
             && !ctx.trim().is_empty()
@@ -210,7 +227,9 @@ impl Agent {
         } else {
             prompt.to_owned()
         };
-        self.tape.push(Message::user(user_content));
+        let mut user_msg = Message::user(user_content);
+        user_msg.images = images;
+        self.tape.push(user_msg);
         let tools = self.tools.openai_tools();
         let max = self.opts.max_iterations.max(1);
 
@@ -572,5 +591,20 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert!(!results[0].0);
         assert!(results[0].1.contains("denied by user"));
+    }
+
+    #[test]
+    fn run_with_images_attaches_images_to_user_message() {
+        let llm = FakeLlm::boxed(vec![Ok(Message::assistant("nice screenshot"))]);
+        let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
+        let img = ImageRef {
+            digest: "abc123".to_owned(),
+            mime: "image/png".to_owned(),
+            b64: "iVBORw0KGgo=".to_owned(),
+        };
+        let outcome = agent.run_with_images("what is this?", vec![img], &mut |_| {});
+        assert_eq!(outcome, RunOutcome::Finished);
+        assert_eq!(agent.transcript()[1].images.len(), 1);
+        assert_eq!(agent.transcript()[1].images[0].digest, "abc123");
     }
 }

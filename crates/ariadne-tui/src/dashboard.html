@@ -268,6 +268,55 @@
   }
   details.think summary { cursor: pointer; color: var(--accent2); font-family: var(--mono); font-size: 0.72rem; }
   details.think pre { margin: 6px 0 2px; white-space: pre-wrap; font-family: var(--mono); font-size: 0.72rem; }
+  select {
+    font: inherit;
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    color: var(--text);
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 4px 10px;
+    outline: none;
+    max-width: 240px;
+  }
+  .attach-strip { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+  .thumb {
+    position: relative;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+    width: 66px;
+    height: 52px;
+    background: #020617;
+  }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; }
+  .thumb button {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    padding: 0 5px;
+    font-size: 0.68rem;
+    border-radius: 999px;
+    background: rgba(2, 6, 23, 0.85);
+  }
+  .msg img.shot { max-width: 260px; max-height: 180px; border-radius: 8px; display: block; margin-bottom: 6px; border: 1px solid var(--border); }
+  .diff-box {
+    font-family: var(--mono);
+    font-size: 0.7rem;
+    line-height: 1.4;
+    max-height: 180px;
+    overflow: auto;
+    background: #020617;
+    border-radius: 8px;
+    padding: 8px;
+    white-space: pre;
+  }
+  .d-add { color: #39ffb6; background: rgba(18, 48, 36, 0.7); display: block; }
+  .d-del { color: #ff5c7e; background: rgba(46, 16, 34, 0.7); display: block; }
+  .d-hunk { color: #ffe66d; display: block; }
+  @keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(251, 113, 133, 0.55); } 50% { box-shadow: 0 0 0 6px rgba(251, 113, 133, 0); } }
+  .mic-on { border-color: var(--err) !important; color: var(--err) !important; animation: pulse 1.2s infinite; }
   .modal-bg {
     position: fixed;
     inset: 0;
@@ -301,7 +350,7 @@
     <span id="b-ver" class="badge">v0.1.0-dev</span>
   </div>
   <div class="badges">
-    <span id="b-model" class="badge">model: …</span>
+    <select id="model-select" title="Switch model"><option value="">model: …</option></select>
     <span id="b-llm-ms" class="badge">llm: …</span>
     <span id="b-maze" class="badge">maze: …</span>
     <span id="b-desk" class="badge">desk: …</span>
@@ -337,8 +386,12 @@
       <div id="chat-log" class="chat-log">
         <div class="msg assistant">Connected to <strong>Ariadne Mission Control</strong>. Prompts stream live with tool-call pills and Markdown rendering.</div>
       </div>
+      <div id="attach-strip" class="attach-strip" style="display:none"></div>
       <form id="chat-form" class="chat-form">
-        <textarea id="prompt" placeholder="Ask Ariadne anything… (Enter send, Shift+Enter newline)"></textarea>
+        <input id="file-input" type="file" accept="image/*" multiple style="display:none">
+        <button id="btn-attach" type="button" title="Attach image (or Ctrl+V screenshot)">📎</button>
+        <button id="btn-mic" type="button" title="Voice input (Web Speech API)">🎤</button>
+        <textarea id="prompt" placeholder="Ask Ariadne anything… (Enter send · Shift+Enter newline · Ctrl+V paste screenshot)"></textarea>
         <button type="submit">Send</button>
       </form>
     </section>
@@ -346,6 +399,18 @@
     <section class="card">
       <h2><span>Active Tools</span><span id="tools-count" class="muted">0</span></h2>
       <div id="tool-chips" class="chips"><span class="muted">Loading…</span></div>
+    </section>
+
+    <section class="card">
+      <h2>
+        <span>Git Workspace Diff <span id="git-branch" class="muted"></span></span>
+        <span style="display:flex;gap:5px">
+          <button id="btn-git-expand" class="mini" type="button">Expand</button>
+          <button id="btn-git-refresh" class="mini" type="button">Refresh</button>
+        </span>
+      </h2>
+      <ul id="git-files" class="list" style="margin-bottom:8px"><li class="muted">Loading…</li></ul>
+      <div id="git-diff" class="diff-box muted">No unstaged changes</div>
     </section>
 
     <section class="card">
@@ -539,7 +604,14 @@ async function refresh() {
     }
     const d = await res.json();
     $('b-ver').textContent = 'v' + d.version;
-    $('b-model').textContent = d.model;
+    const ms = $('model-select');
+    if (ms.options.length <= 1 && d.model) {
+      ms.innerHTML = '';
+      const o = document.createElement('option');
+      o.value = d.model;
+      o.textContent = d.model;
+      ms.appendChild(o);
+    }
     setBadge($('b-maze'), d.maze_ready ? 'maze:ok' : 'maze:off', d.maze_ready ? 'ok' : '');
     setBadge($('b-desk'), d.desktop_ready ? 'desk:ready' : 'desk:off', d.desktop_ready ? 'ok' : '');
     $('b-ro').style.display = d.read_only ? 'inline-block' : 'none';
@@ -771,8 +843,145 @@ $('skill-route-form').addEventListener('submit', async (e) => {
 });
 
 let chatHistory = [];
+let pendingImages = [];
+let lastGitDiff = '';
 let webSessionId = 'web-' + Math.floor(Date.now() / 1000);
 let activeAbort = null;
+
+async function loadModels() {
+  try {
+    const res = await fetch('/api/models', { headers: authHeaders() });
+    if (!res.ok) return;
+    const d = await res.json();
+    const sel = $('model-select');
+    const prev = sel.value || d.active;
+    sel.innerHTML = '';
+    for (const m of (d.models || [d.active])) {
+      const opt = document.createElement('option');
+      opt.value = m;
+      opt.textContent = m;
+      if (m === prev) opt.selected = true;
+      sel.appendChild(opt);
+    }
+  } catch {}
+}
+
+function renderDiffHtml(diff) {
+  if (!diff || !diff.trim()) return '<span class="muted">Working tree clean</span>';
+  return diff.split('\n').map(line => {
+    const e = escHtml(line);
+    if (line.startsWith('+') && !line.startsWith('+++')) return '<span class="d-add">' + e + '</span>';
+    if (line.startsWith('-') && !line.startsWith('---')) return '<span class="d-del">' + e + '</span>';
+    if (line.startsWith('@@')) return '<span class="d-hunk">' + e + '</span>';
+    return e + '\n';
+  }).join('');
+}
+
+async function refreshGit() {
+  try {
+    const res = await fetch('/api/git', { headers: authHeaders() });
+    if (!res.ok) return;
+    const d = await res.json();
+    if (!d.ok) {
+      $('git-branch').textContent = '';
+      $('git-files').innerHTML = '<li class="muted">' + escHtml(d.error || 'unavailable') + '</li>';
+      return;
+    }
+    $('git-branch').textContent = '(' + d.branch + ')';
+    const ul = $('git-files');
+    ul.innerHTML = '';
+    const st = d.status || [];
+    if (!st.length) {
+      ul.innerHTML = '<li class="muted">Clean working tree</li>';
+    } else {
+      for (const line of st.slice(0, 12)) {
+        const li = document.createElement('li');
+        li.textContent = line;
+        ul.appendChild(li);
+      }
+    }
+    lastGitDiff = d.diff || '';
+    $('git-diff').innerHTML = renderDiffHtml(lastGitDiff);
+  } catch {}
+}
+$('btn-git-refresh').addEventListener('click', refreshGit);
+$('btn-git-expand').addEventListener('click', () => {
+  $('modal-title').textContent = 'Git Diff ' + $('git-branch').textContent;
+  const body = $('modal-body');
+  body.innerHTML = '<div class="diff-box" style="max-height:66vh">' + renderDiffHtml(lastGitDiff) + '</div>';
+  $('modal-bg').style.display = 'flex';
+});
+
+function renderThumbs() {
+  const strip = $('attach-strip');
+  strip.innerHTML = '';
+  if (!pendingImages.length) { strip.style.display = 'none'; return; }
+  strip.style.display = 'flex';
+  pendingImages.forEach((uri, idx) => {
+    const d = document.createElement('div');
+    d.className = 'thumb';
+    const img = document.createElement('img');
+    img.src = uri;
+    const rm = document.createElement('button');
+    rm.type = 'button';
+    rm.textContent = '×';
+    rm.onclick = () => { pendingImages.splice(idx, 1); renderThumbs(); };
+    d.append(img, rm);
+    strip.appendChild(d);
+  });
+}
+
+function addImageFile(file) {
+  if (!file || !file.type.startsWith('image/')) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    if (typeof reader.result === 'string') {
+      pendingImages.push(reader.result);
+      renderThumbs();
+    }
+  };
+  reader.readAsDataURL(file);
+}
+
+$('btn-attach').addEventListener('click', () => $('file-input').click());
+$('file-input').addEventListener('change', (e) => {
+  for (const f of (e.target.files || [])) addImageFile(f);
+  e.target.value = '';
+});
+$('prompt').addEventListener('paste', (e) => {
+  const items = e.clipboardData?.items || [];
+  for (const it of items) {
+    if (it.type && it.type.startsWith('image/')) {
+      addImageFile(it.getAsFile());
+    }
+  }
+});
+
+// Voice input via browser Web Speech API (zero dependencies)
+const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null;
+const micBtn = $('btn-mic');
+if (!SpeechRec) {
+  micBtn.disabled = true;
+  micBtn.title = 'Voice input unavailable in this browser';
+} else {
+  micBtn.addEventListener('click', () => {
+    if (rec) { rec.stop(); return; }
+    rec = new SpeechRec();
+    rec.continuous = false;
+    rec.interimResults = true;
+    micBtn.classList.add('mic-on');
+    const base = $('prompt').value ? $('prompt').value.trimEnd() + ' ' : '';
+    rec.onresult = (ev) => {
+      let spoken = '';
+      for (const r of ev.results) spoken += r[0].transcript;
+      $('prompt').value = base + spoken;
+    };
+    rec.onend = () => { micBtn.classList.remove('mic-on'); rec = null; };
+    rec.onerror = () => { micBtn.classList.remove('mic-on'); rec = null; };
+    rec.start();
+  });
+}
 
 $('btn-new').addEventListener('click', () => {
   if (activeAbort) activeAbort.abort();
@@ -872,7 +1081,9 @@ promptEl.addEventListener('keydown', (e) => {
 $('chat-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const text = promptEl.value.trim();
-  if (!text) return;
+  const imgs = pendingImages.splice(0, pendingImages.length);
+  renderThumbs();
+  if (!text && !imgs.length) return;
   promptEl.value = '';
   if (activeAbort) activeAbort.abort();
   activeAbort = new AbortController();
@@ -880,7 +1091,17 @@ $('chat-form').addEventListener('submit', async (e) => {
 
   const uDiv = document.createElement('div');
   uDiv.className = 'msg user';
-  uDiv.textContent = text;
+  for (const uri of imgs) {
+    const im = document.createElement('img');
+    im.className = 'shot';
+    im.src = uri;
+    uDiv.appendChild(im);
+  }
+  if (text) {
+    const sp = document.createElement('span');
+    sp.textContent = text;
+    uDiv.appendChild(sp);
+  }
   chatLog.appendChild(uDiv);
 
   const aDiv = document.createElement('div');
@@ -901,17 +1122,24 @@ $('chat-form').addEventListener('submit', async (e) => {
   chatLog.scrollTop = chatLog.scrollHeight;
   $('chat-state').textContent = 'streaming…';
 
-  chatHistory.push({ role: 'user', content: text });
+  const msgContent = imgs.length
+    ? [
+        ...(text ? [{ type: 'text', text }] : []),
+        ...imgs.map(url => ({ type: 'image_url', image_url: { url } })),
+      ]
+    : text;
+  chatHistory.push({ role: 'user', content: msgContent });
   let rawText = '';
   let rawThink = '';
   const activePills = {};
+  const chosenModel = $('model-select').value || 'ariadne';
   try {
     const res = await fetch('/v1/chat/completions', {
       method: 'POST',
       signal: activeAbort.signal,
       headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
-        model: 'ariadne',
+        model: chosenModel,
         stream: true,
         save_session: true,
         session_id: webSessionId,
@@ -992,7 +1220,9 @@ $('chat-form').addEventListener('submit', async (e) => {
 
 refresh();
 runDoctor();
-setInterval(refresh, 15000);
+loadModels();
+refreshGit();
+setInterval(() => { refresh(); refreshGit(); }, 15000);
 </script>
 </body>
 </html>

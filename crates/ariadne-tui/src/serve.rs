@@ -11,13 +11,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ariadne_agent::{AgentEvent, RunOutcome, probe_models_endpoint};
+use ariadne_agent::{AgentEvent, RunOutcome, fetch_models_list, probe_models_endpoint};
 use ariadne_core::{
-    AriadneHome, Config, Logbook, Message, Session, derive_title, list_sessions, load_session,
-    new_session_id, now_unix, save_session, validate_session_id,
+    AriadneHome, Config, ImageRef, Logbook, Message, Session, derive_title, list_sessions,
+    load_session, new_session_id, now_unix, save_session, validate_session_id,
 };
 use ariadne_cron::JobStore;
-use ariadne_gateway::DeviceStore;
+use ariadne_gateway::{DeviceStore, sha256_hex};
 use ariadne_know::Catalogue;
 use ariadne_learn::{Ledger, RecordKind};
 use ariadne_tools::MazeClient;
@@ -28,7 +28,8 @@ use crate::app::{build_agent, build_registry};
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
 const MAX_CONCURRENT_CONNS: usize = 64;
-const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+const MAX_REQUEST_BYTES: usize = 12 * 1024 * 1024;
+const MAX_DATA_URI_B64_BYTES: usize = 11 * 1024 * 1024; // ~8 MiB decoded
 const IO_TIMEOUT: Duration = Duration::from_secs(120);
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -200,13 +201,58 @@ fn message_text(m: &Value) -> Option<String> {
     }
 }
 
-/// Split OpenAI `messages` into `(prior_history, latest_user_prompt)`.
-fn extract_conversation(body: &Value) -> Option<(Vec<Message>, String)> {
+fn parse_image_data_uri(raw: &str) -> Option<ImageRef> {
+    let rest = raw.strip_prefix("data:")?;
+    let (mime_raw, b64) = rest.split_once(";base64,")?;
+    let mime = mime_raw.trim().to_ascii_lowercase();
+    if !matches!(
+        mime.as_str(),
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+    ) {
+        return None;
+    }
+    let clean_b64 = b64.trim();
+    if clean_b64.is_empty() || clean_b64.len() > MAX_DATA_URI_B64_BYTES {
+        return None;
+    }
+    let digest = sha256_hex(clean_b64.as_bytes());
+    Some(ImageRef {
+        digest,
+        mime,
+        b64: clean_b64.to_owned(),
+    })
+}
+
+fn message_images(m: &Value) -> Vec<ImageRef> {
+    let Some(parts) = m.get("content").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    parts
+        .iter()
+        .filter_map(|p| {
+            let ty = p.get("type").and_then(Value::as_str)?;
+            if ty != "image_url" {
+                return None;
+            }
+            let url = p
+                .pointer("/image_url/url")
+                .or_else(|| p.get("image_url"))
+                .and_then(Value::as_str)?;
+            parse_image_data_uri(url)
+        })
+        .collect()
+}
+
+/// Split OpenAI `messages` into `(prior_history, latest_user_prompt, latest_user_images)`.
+fn extract_conversation(body: &Value) -> Option<(Vec<Message>, String, Vec<ImageRef>)> {
     let msgs = body.get("messages")?.as_array()?;
     let last_user_idx = msgs.iter().rposition(|m| {
-        m.get("role").and_then(Value::as_str) == Some("user") && message_text(m).is_some()
+        m.get("role").and_then(Value::as_str) == Some("user")
+            && (message_text(m).is_some() || !message_images(m).is_empty())
     })?;
-    let prompt = message_text(&msgs[last_user_idx])?;
+    let images = message_images(&msgs[last_user_idx]);
+    let prompt = message_text(&msgs[last_user_idx])
+        .unwrap_or_else(|| "Describe or analyze this image.".to_owned());
     let mut history = Vec::new();
     for m in &msgs[..last_user_idx] {
         let Some(role) = m.get("role").and_then(Value::as_str) else {
@@ -221,7 +267,7 @@ fn extract_conversation(body: &Value) -> Option<(Vec<Message>, String)> {
             _ => {}
         }
     }
-    Some((history, prompt))
+    Some((history, prompt, images))
 }
 
 fn handle_conn(
@@ -615,6 +661,75 @@ fn handle_conn(
                 Err(e) => write_json(&mut stream, "404 Not Found", &json!({ "error": e })),
             }
         }
+        ("GET", "/api/models") => {
+            let mut models = fetch_models_list(
+                &cfg.model.base_url,
+                &cfg.model.api_key,
+                Duration::from_secs(3),
+            )
+            .unwrap_or_default();
+            if models.is_empty() {
+                models.push(cfg.model.name.clone());
+            } else if !models.iter().any(|m| m == &cfg.model.name) {
+                models.insert(0, cfg.model.name.clone());
+            }
+            write_json(
+                &mut stream,
+                "200 OK",
+                &json!({ "active": cfg.model.name, "models": models }),
+            );
+        }
+        ("GET", "/api/git") => {
+            use std::process::Command;
+            let branch_out = Command::new("git")
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .output();
+            let Ok(b_out) = branch_out else {
+                write_json(&mut stream, "200 OK", &json!({ "ok": false, "error": "git not available" }));
+                return;
+            };
+            if !b_out.status.success() {
+                write_json(&mut stream, "200 OK", &json!({ "ok": false, "error": "not a git repository" }));
+                return;
+            }
+            let branch = String::from_utf8_lossy(&b_out.stdout).trim().to_owned();
+            let status_lines: Vec<String> = Command::new("git")
+                .args(["status", "--short"])
+                .output()
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut diff = Command::new("git")
+                .args(["diff", "--no-color"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            let truncated = if diff.len() > 32 * 1024 {
+                let mut cut = 32 * 1024;
+                while !diff.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                diff.truncate(cut);
+                true
+            } else {
+                false
+            };
+            write_json(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "ok": true,
+                    "branch": branch,
+                    "status": status_lines,
+                    "diff": diff,
+                    "truncated": truncated,
+                }),
+            );
+        }
         ("GET", "/v1/models") => {
             write_json(
                 &mut stream,
@@ -638,7 +753,7 @@ fn handle_conn(
                 );
                 return;
             };
-            let Some((history, prompt)) = extract_conversation(&body) else {
+            let Some((history, prompt, images)) = extract_conversation(&body) else {
                 write_json(
                     &mut stream,
                     "400 Bad Request",
@@ -657,6 +772,17 @@ fn handle_conn(
                     return;
                 }
             };
+            let req_model = body
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && *m != "ariadne");
+            let active_model = if let Some(m) = req_model {
+                agent.set_model(m.to_owned());
+                m.to_owned()
+            } else {
+                cfg.model.name.clone()
+            };
             if !history.is_empty() {
                 agent.restore_transcript(history);
             }
@@ -664,7 +790,11 @@ fn handle_conn(
             let save_flag = body.get("save_session").and_then(Value::as_bool).unwrap_or(false);
             logbook.info(
                 "serve",
-                &format!("POST /v1/chat/completions stream={stream_mode} prompt_bytes={}", prompt.len()),
+                &format!(
+                    "POST /v1/chat/completions model={active_model} stream={stream_mode} images={} prompt_bytes={}",
+                    images.len(),
+                    prompt.len()
+                ),
             );
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -678,16 +808,16 @@ fn handle_conn(
                     return;
                 }
                 let _ = stream.flush();
-                let outcome = agent.run(&prompt, &mut |ev| match ev {
+                let outcome = agent.run_with_images(&prompt, images, &mut |ev| match ev {
                     AgentEvent::Content(chunk) => {
-                        let line = format_sse_chunk(&req_id, &cfg.model.name, Some(&chunk), None);
+                        let line = format_sse_chunk(&req_id, &active_model, Some(&chunk), None);
                         let _ = stream.write_all(line.as_bytes());
                         let _ = stream.flush();
                     }
                     AgentEvent::Reasoning(chunk) => {
                         let line = format_sse_event(
                             &req_id,
-                            &cfg.model.name,
+                            &active_model,
                             json!({ "type": "reasoning", "text": chunk }),
                         );
                         let _ = stream.write_all(line.as_bytes());
@@ -697,7 +827,7 @@ fn handle_conn(
                         let preview: String = arguments.chars().take(160).collect();
                         let line = format_sse_event(
                             &req_id,
-                            &cfg.model.name,
+                            &active_model,
                             json!({ "type": "tool_call", "name": name, "args": preview }),
                         );
                         let _ = stream.write_all(line.as_bytes());
@@ -706,7 +836,7 @@ fn handle_conn(
                     AgentEvent::ToolResult { name, ok, .. } => {
                         let line = format_sse_event(
                             &req_id,
-                            &cfg.model.name,
+                            &active_model,
                             json!({ "type": "tool_result", "name": name, "ok": ok }),
                         );
                         let _ = stream.write_all(line.as_bytes());
@@ -718,7 +848,7 @@ fn handle_conn(
                     maybe_save_session(&home, &cfg, &body, agent.transcript());
                 }
                 let fr = if outcome == RunOutcome::Finished { "stop" } else { "length" };
-                let end_chunk = format_sse_chunk(&req_id, &cfg.model.name, None, Some(fr));
+                let end_chunk = format_sse_chunk(&req_id, &active_model, None, Some(fr));
                 let _ = stream.write_all(end_chunk.as_bytes());
                 let _ = stream.write_all(b"data: [DONE]\n\n");
                 let _ = stream.flush();
@@ -727,7 +857,7 @@ fn handle_conn(
 
             let mut reply = String::new();
             let mut last_err = None;
-            let outcome = agent.run(&prompt, &mut |ev| match ev {
+            let outcome = agent.run_with_images(&prompt, images, &mut |ev| match ev {
                 AgentEvent::Content(chunk) => reply.push_str(&chunk),
                 AgentEvent::Error(e) => last_err = Some(e),
                 _ => {}
@@ -1113,13 +1243,73 @@ mod tests {
                 { "role": "user", "content": [{ "type": "text", "text": "follow up" }] }
             ]
         });
-        let (history, prompt) = extract_conversation(&body).unwrap();
+        let (history, prompt, images) = extract_conversation(&body).unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].role, "user");
         assert_eq!(history[0].content, "first question");
         assert_eq!(history[1].role, "assistant");
         assert_eq!(history[1].content, "first answer");
         assert_eq!(prompt, "follow up");
+        assert!(images.is_empty());
+    }
+
+    #[test]
+    fn extract_conversation_parses_multimodal_image_url_parts() {
+        let body = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0KGgo=" } }
+                ]
+            }]
+        });
+        let (history, prompt, images) = extract_conversation(&body).unwrap();
+        assert!(history.is_empty());
+        assert!(prompt.contains("image"));
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].mime, "image/png");
+        assert_eq!(images[0].b64, "iVBORw0KGgo=");
+    }
+
+    #[test]
+    fn api_git_and_models_require_auth() {
+        let mut cfg = Config::default();
+        cfg.memory.mazemaker_url.clear();
+        cfg.desktop.enabled = false;
+        let home_dir = std::env::temp_dir().join(format!(
+            "ariadne-serve-gm-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home_dir);
+        let home = Arc::new(AriadneHome::new(&home_dir));
+        let cfg = Arc::new(cfg);
+        let key = Arc::new("gm".to_owned());
+        let devices = Arc::new(DeviceStore::new(home.gateway()));
+        let logbook = Arc::new(Logbook::default_at(&home.logs()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (s, _) = listener.accept().unwrap();
+                handle_conn(
+                    s,
+                    Arc::clone(&home),
+                    Arc::clone(&cfg),
+                    Arc::clone(&key),
+                    Arc::clone(&devices),
+                    Arc::clone(&logbook),
+                );
+            }
+        });
+
+        let g = send_raw(addr, "GET /api/git HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(g.starts_with("HTTP/1.1 401 Unauthorized"));
+        let m = send_raw(addr, "GET /api/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(m.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&home_dir);
     }
 
     #[test]

@@ -83,6 +83,40 @@ pub fn probe_models_endpoint(
     Ok(resp.status().as_u16())
 }
 
+/// Fetch model IDs from `<base_url>/models` (`data[].id`).
+pub fn fetch_models_list(
+    base_url: &str,
+    api_key: &str,
+    timeout: Duration,
+) -> Result<Vec<String>, String> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .build()
+        .map_err(|e| format!("client error: {e}"))?;
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let mut req = client.get(&url);
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let resp = req.send().map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let v: Value = serde_json::from_str(&resp.text().map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let ids = v
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Ok(ids)
+}
+
 /// 408, 429 and 5xx (except 501 Not Implemented) are worth one more send.
 pub fn is_retryable_status(status: u16) -> bool {
     status == 408 || status == 429 || ((500..600).contains(&status) && status != 501)
