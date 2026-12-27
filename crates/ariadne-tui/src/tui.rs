@@ -22,9 +22,11 @@ use ariadne_know::Catalogue;
 use ariadne_learn::{Ledger, RecordKind};
 use ariadne_tools::{MazeClient, ToolGate, write_file_atomic};
 use ratatui::DefaultTerminal;
+#[cfg(not(windows))]
+use ratatui::crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -599,14 +601,20 @@ struct TerminalGuard {
 impl TerminalGuard {
     fn enter() -> Self {
         let terminal = ratatui::init();
+        #[cfg(not(windows))]
         let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
+        #[cfg(windows)]
+        let _ = execute!(std::io::stdout(), EnableMouseCapture);
         Self { terminal }
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        #[cfg(not(windows))]
         let _ = execute!(std::io::stdout(), DisableBracketedPaste, DisableMouseCapture);
+        #[cfg(windows)]
+        let _ = execute!(std::io::stdout(), DisableMouseCapture);
         ratatui::restore();
     }
 }
@@ -2379,8 +2387,12 @@ impl TuiState {
                 .scroll((v_scroll, h_scroll)),
             chunks[1],
         );
-        let cursor_x = chunks[1].x + 1 + prompt_w as u16 + (cursor_col as u16).saturating_sub(h_scroll);
-        let cursor_y = chunks[1].y + 1 + (cursor_line as u16).saturating_sub(v_scroll);
+        let max_x = chunks[1].x + chunks[1].width.saturating_sub(2);
+        let max_y = chunks[1].y + chunks[1].height.saturating_sub(2);
+        let cursor_x = (chunks[1].x + 1 + prompt_w as u16 + (cursor_col as u16).saturating_sub(h_scroll))
+            .min(max_x);
+        let cursor_y = (chunks[1].y + 1 + (cursor_line as u16).saturating_sub(v_scroll))
+            .min(max_y);
         frame.set_cursor_position(Position::new(cursor_x, cursor_y));
 
         // 3. Bottom status bar (exact upstream paint_status)
@@ -3132,81 +3144,103 @@ pub fn run_tui(
         if !event::poll(Duration::from_millis(33)).unwrap_or(false) {
             continue;
         }
-        let Ok(ev) = event::read() else {
-            break;
-        };
-
-        match ev {
-            Event::Mouse(m) => match m.kind {
-                MouseEventKind::ScrollUp => state.scroll_up(3),
-                MouseEventKind::ScrollDown => state.scroll_down(3),
-                MouseEventKind::Down(MouseButton::Left) if m.row == 0 => {
-                    if let Some((_, _, tab)) = state
-                        .tab_hits
-                        .iter()
-                        .copied()
-                        .find(|(x0, x1, _)| m.column >= *x0 && m.column < *x1)
-                    {
-                        state.tab = tab;
+        let term_w = term.terminal.size().map(|s| s.width).unwrap_or(120);
+        let mut drained = 0usize;
+        let mut broke = false;
+        loop {
+            let Ok(ev) = event::read() else {
+                broke = true;
+                break;
+            };
+            drained += 1;
+            match ev {
+                Event::Mouse(m) => match m.kind {
+                    MouseEventKind::ScrollUp => state.scroll_up(3),
+                    MouseEventKind::ScrollDown => state.scroll_down(3),
+                    MouseEventKind::Down(MouseButton::Left) if m.row == 0 => {
+                        if let Some((_, _, tab)) = state
+                            .tab_hits
+                            .iter()
+                            .copied()
+                            .find(|(x0, x1, _)| m.column >= *x0 && m.column < *x1)
+                        {
+                            state.tab = tab;
+                        }
                     }
-                }
-                MouseEventKind::Down(MouseButton::Left) if state.tab == Tab::Chat => {
-                    if let Some((_, _, target)) = state
-                        .copy_hits
-                        .iter()
-                        .find(|(hx, hy, _)| {
-                            m.row == *hy
-                                && m.column >= hx.saturating_sub(1)
-                                && m.column <= hx.saturating_add(1)
-                        })
-                        .map(|(x, y, t)| (*x, *y, t.clone()))
-                    {
-                        let (key, maybe_text) = match target {
-                            CopyTarget::Entry(idx) => (
-                                (idx, None),
-                                state.entries.get(idx).and_then(entry_copy_text),
-                            ),
-                            CopyTarget::Code {
-                                entry_idx,
-                                block_idx,
-                                code,
-                            } => ((entry_idx, Some(block_idx)), Some(code)),
-                        };
-                        if let Some(text) = maybe_text {
-                            match copy_to_clipboard(&text) {
-                                Ok(()) => {
-                                    state.copy_flash = Some((key, Instant::now()));
-                                    state.status_note = format!("copied {} bytes", text.len());
-                                }
-                                Err(_) => {
-                                    state.status_note = "copy failed".to_owned();
+                    MouseEventKind::Down(MouseButton::Left) if state.tab == Tab::Chat => {
+                        if let Some((_, _, target)) = state
+                            .copy_hits
+                            .iter()
+                            .find(|(hx, hy, _)| {
+                                m.row == *hy
+                                    && m.column >= hx.saturating_sub(1)
+                                    && m.column <= hx.saturating_add(1)
+                            })
+                            .map(|(x, y, t)| (*x, *y, t.clone()))
+                        {
+                            let (key, maybe_text) = match target {
+                                CopyTarget::Entry(idx) => (
+                                    (idx, None),
+                                    state.entries.get(idx).and_then(entry_copy_text),
+                                ),
+                                CopyTarget::Code {
+                                    entry_idx,
+                                    block_idx,
+                                    code,
+                                } => ((entry_idx, Some(block_idx)), Some(code)),
+                            };
+                            if let Some(text) = maybe_text {
+                                match copy_to_clipboard(&text) {
+                                    Ok(()) => {
+                                        state.copy_flash = Some((key, Instant::now()));
+                                        state.status_note = format!("copied {} bytes", text.len());
+                                    }
+                                    Err(_) => {
+                                        state.status_note = "copy failed".to_owned();
+                                    }
                                 }
                             }
                         }
                     }
+                    _ => {}
+                },
+                Event::Paste(text) => {
+                    state.input.insert_str(&text);
+                }
+                Event::Key(key) => {
+                    // On Windows, crossterm emits Press, Repeat, and Release; ignore Release only.
+                    if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    let has_more = event::poll(Duration::ZERO).unwrap_or(false);
+                    if key.code == KeyCode::Enter
+                        && !key.modifiers.contains(KeyModifiers::SHIFT)
+                        && !key.modifiers.contains(KeyModifiers::ALT)
+                        && !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && has_more
+                    {
+                        // Burst-pasted newline on Windows: insert '\n' instead of submitting partial lines.
+                        state.input.insert_char('\n');
+                    } else {
+                        handle_key(
+                            key,
+                            &mut state,
+                            term_w,
+                            &cmd_tx,
+                            &interrupt,
+                            &confirm_flag,
+                            &mut should_quit,
+                        );
+                    }
                 }
                 _ => {}
-            },
-            Event::Paste(text) => {
-                state.input.insert_str(&text);
             }
-            Event::Key(key) => {
-                // On Windows, crossterm emits Press, Repeat, and Release; ignore Release only.
-                if key.kind == KeyEventKind::Release {
-                    continue;
-                }
-                let term_w = term.terminal.size().map(|s| s.width).unwrap_or(120);
-                handle_key(
-                    key,
-                    &mut state,
-                    term_w,
-                    &cmd_tx,
-                    &interrupt,
-                    &confirm_flag,
-                    &mut should_quit,
-                );
+            if should_quit || drained >= 2048 || !event::poll(Duration::ZERO).unwrap_or(false) {
+                break;
             }
-            _ => {}
+        }
+        if broke {
+            break;
         }
     }
 
@@ -4573,5 +4607,56 @@ mod tests {
         assert!(copied.starts_with("#71243 auto:turn:1798359133  details: "));
         assert!(!copied.contains("_hint"));
         assert!(!copied.contains("\"similarity\""));
+    }
+
+    #[test]
+    fn long_multiline_paste_with_urls_submits_on_enter() {
+        let sample = "2. Unleashed Firmware\r\nWeb UI: SSH access is active on the Master AP by default. To ensure an admin account can log in via SSH, go to Admin & Services > System > Roles (or Administrators) and verify the user role has Allow Unleashed Administration permissions.\r\nCLI: Once connected via SSH to the Master AP, enter enable to access privileged commands, and use ap-mode to enter individual AP CLI commands. [[1](https://interworks.com/blog/2022/02/24/upgrading-ruckus-unleashed-ap-with-ssh/), [2](https://www.youtube.com/watch?v=1TKHs9dYTc8&t=526), [3](https://nguvu.org/wi-fi/ruckus-unleashed-setup/)]";
+
+        let info = RuntimeInfo {
+            desktop_ready: false,
+            maze_ready: false,
+            maze_client: None,
+            catalogue: Arc::new(Catalogue::empty()),
+            mcp_tools: 0,
+            cron_jobs: 0,
+            read_only: false,
+        };
+        let mut st = TuiState::new(
+            "m".to_owned(),
+            "http://x/v1".to_owned(),
+            String::new(),
+            info,
+            vec![],
+            None,
+            std::env::temp_dir().join("ariadne-tui-paste-sessions"),
+            std::env::temp_dir().join("ariadne-tui-paste-cron"),
+            std::env::temp_dir().join("ariadne-tui-paste-gateway"),
+            std::env::temp_dir().join("ariadne-tui-paste-history.txt"),
+            AriadneHome::new(std::env::temp_dir().join("ariadne-tui-paste-home")),
+            Config::default(),
+            None,
+            false,
+            102_400,
+        );
+        let (tx, rx) = mpsc::channel();
+        let interrupt = AtomicBool::new(false);
+        let confirm = AtomicBool::new(false);
+        let mut quit = false;
+
+        st.input.insert_str(sample);
+        assert_eq!(st.input.line_count(), 3);
+        handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut st,
+            120,
+            &tx,
+            &interrupt,
+            &confirm,
+            &mut quit,
+        );
+        assert!(st.busy);
+        assert!(st.input.text.is_empty());
+        assert!(matches!(rx.try_recv(), Ok(UiCmd::Send(s)) if s.contains("Unleashed Firmware") && s.contains("ruckus-unleashed-setup")));
     }
 }
