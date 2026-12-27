@@ -5,6 +5,11 @@ All notable changes to `ariadne-rust-rewrite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.2] - 2026-12-27
+
+### Fixed
+- **Windows multi-line paste & `Enter` freeze**: disabled VT `EnableBracketedPaste` on Windows (incompatible with `crossterm 0.28` Win32 console events), batch-drained up to 2,048 queued input events per frame before redrawing, treated burst-pasted `KeyCode::Enter` as `'\n'` when more events are immediately pending, and clamped prompt cursor coordinates inside the prompt box.
+
 ## [1.3.1] - 2026-12-27
 
 ### Added
