@@ -12,10 +12,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ariadne_agent::{AgentEvent, RunOutcome, probe_models_endpoint};
-use ariadne_core::{AriadneHome, Config, Logbook, list_sessions, load_session};
+use ariadne_core::{AriadneHome, Config, Logbook, Message, list_sessions, load_session};
 use ariadne_cron::JobStore;
 use ariadne_gateway::DeviceStore;
-use ariadne_learn::Ledger;
+use ariadne_learn::{Ledger, RecordKind};
 use ariadne_tools::MazeClient;
 use serde_json::{Value, json};
 
@@ -178,26 +178,46 @@ fn is_authorized(req: &ParsedRequest, api_key: &str, store: &DeviceStore) -> boo
             .unwrap_or(true)
 }
 
-fn extract_prompt(body: &Value) -> Option<String> {
-    let msgs = body.get("messages")?.as_array()?;
-    msgs.iter()
-        .rev()
-        .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
-        .and_then(|m| match m.get("content") {
-            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
-            Some(Value::Array(parts)) => {
-                let texts: Vec<&str> = parts
-                    .iter()
-                    .filter_map(|p| p.get("text").and_then(Value::as_str))
-                    .collect();
-                if texts.is_empty() {
-                    None
-                } else {
-                    Some(texts.join("\n"))
-                }
+fn message_text(m: &Value) -> Option<String> {
+    match m.get("content") {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        Some(Value::Array(parts)) => {
+            let texts: Vec<&str> = parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect();
+            if texts.is_empty() {
+                None
+            } else {
+                Some(texts.join("\n"))
             }
-            _ => None,
-        })
+        }
+        _ => None,
+    }
+}
+
+/// Split OpenAI `messages` into `(prior_history, latest_user_prompt)`.
+fn extract_conversation(body: &Value) -> Option<(Vec<Message>, String)> {
+    let msgs = body.get("messages")?.as_array()?;
+    let last_user_idx = msgs.iter().rposition(|m| {
+        m.get("role").and_then(Value::as_str) == Some("user") && message_text(m).is_some()
+    })?;
+    let prompt = message_text(&msgs[last_user_idx])?;
+    let mut history = Vec::new();
+    for m in &msgs[..last_user_idx] {
+        let Some(role) = m.get("role").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(text) = message_text(m) else {
+            continue;
+        };
+        match role {
+            "user" => history.push(Message::user(text)),
+            "assistant" => history.push(Message::assistant(text)),
+            _ => {}
+        }
+    }
+    Some((history, prompt))
 }
 
 fn handle_conn(
@@ -275,6 +295,18 @@ fn handle_conn(
                 })
                 .collect();
             let learn = Ledger::load_readonly(&home.learn()).ok().map(|st| {
+                let by_tool: Vec<Value> = st
+                    .by_tool
+                    .iter()
+                    .map(|(name, ts)| {
+                        json!({
+                            "name": name,
+                            "calls": ts.calls,
+                            "ok": ts.ok,
+                            "avg_ms": ts.total_ms.checked_div(ts.calls).unwrap_or(0),
+                        })
+                    })
+                    .collect();
                 json!({
                     "records": st.records,
                     "turns": st.turns,
@@ -283,6 +315,7 @@ fn handle_conn(
                     "tool_ok": st.tool_ok,
                     "pins": st.pins,
                     "torn_bytes": st.torn_bytes,
+                    "by_tool": by_tool,
                 })
             });
             let sessions: Vec<Value> = list_sessions(&home.sessions())
@@ -464,6 +497,86 @@ fn handle_conn(
                 _ => write_json(&mut stream, "400 Bad Request", &json!({ "error": "unknown action" })),
             }
         }
+        ("POST", "/api/maze/recall") => {
+            if cfg.memory.mazemaker_url.trim().is_empty() {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": "MazeMaker is disabled" }));
+                return;
+            }
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": "invalid JSON" }));
+                return;
+            };
+            let query = body.get("query").and_then(Value::as_str).unwrap_or("").trim();
+            if query.is_empty() {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": "missing query" }));
+                return;
+            }
+            let limit = body.get("limit").and_then(Value::as_u64).unwrap_or(5).clamp(1, 20);
+            match MazeClient::new(&cfg.memory.mazemaker_url)
+                .and_then(|c| c.call_tool("mazemaker_recall", json!({ "query": query, "limit": limit })))
+            {
+                Ok(text) => write_json(&mut stream, "200 OK", &json!({ "ok": true, "result": text })),
+                Err(e) => write_json(&mut stream, "502 Bad Gateway", &json!({ "error": e })),
+            }
+        }
+        ("POST", "/api/maze/remember") => {
+            if cfg.tools.read_only {
+                write_json(&mut stream, "403 Forbidden", &json!({ "error": "read-only mode is enabled" }));
+                return;
+            }
+            if cfg.memory.mazemaker_url.trim().is_empty() {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": "MazeMaker is disabled" }));
+                return;
+            }
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": "invalid JSON" }));
+                return;
+            };
+            let title = body.get("title").and_then(Value::as_str).unwrap_or("").trim();
+            let content = body.get("content").and_then(Value::as_str).unwrap_or("").trim();
+            if title.is_empty() || content.is_empty() {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": "title and content are required" }));
+                return;
+            }
+            match MazeClient::new(&cfg.memory.mazemaker_url).and_then(|c| {
+                c.call_tool(
+                    "mazemaker_remember",
+                    json!({ "title": title, "content": content }),
+                )
+            }) {
+                Ok(text) => {
+                    logbook.info("maze", &format!("remembered '{title}'"));
+                    write_json(&mut stream, "200 OK", &json!({ "ok": true, "result": text }));
+                }
+                Err(e) => write_json(&mut stream, "502 Bad Gateway", &json!({ "error": e })),
+            }
+        }
+        ("POST", "/api/learn/pin") => {
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": "invalid JSON" }));
+                return;
+            };
+            let note = body.get("note").and_then(Value::as_str).unwrap_or("").trim();
+            if note.is_empty() {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": "note is required" }));
+                return;
+            }
+            match Ledger::open_shared(home.learn())
+                .and_then(|l| l.record(RecordKind::Pin { note: note.to_owned() }))
+            {
+                Ok(seq) => write_json(&mut stream, "200 OK", &json!({ "ok": true, "seq": seq })),
+                Err(e) => write_json(&mut stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
+            }
+        }
+        ("POST", "/api/learn/compact") => {
+            match Ledger::open_shared(home.learn()).and_then(|l| l.compact_snapshot()) {
+                Ok(seq) => {
+                    logbook.info("learn", &format!("compacted snapshot at seq={seq}"));
+                    write_json(&mut stream, "200 OK", &json!({ "ok": true, "seq": seq }));
+                }
+                Err(e) => write_json(&mut stream, "500 Internal Server Error", &json!({ "error": e.to_string() })),
+            }
+        }
         ("GET", "/v1/models") => {
             write_json(
                 &mut stream,
@@ -487,7 +600,7 @@ fn handle_conn(
                 );
                 return;
             };
-            let Some(prompt) = extract_prompt(&body) else {
+            let Some((history, prompt)) = extract_conversation(&body) else {
                 write_json(
                     &mut stream,
                     "400 Bad Request",
@@ -506,6 +619,9 @@ fn handle_conn(
                     return;
                 }
             };
+            if !history.is_empty() {
+                agent.restore_transcript(history);
+            }
             let stream_mode = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
             logbook.info(
                 "serve",
@@ -908,6 +1024,76 @@ mod tests {
 
         let unauth_doc = send_raw(addr, "GET /api/doctor HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(unauth_doc.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&home_dir);
+    }
+
+    #[test]
+    fn extract_conversation_preserves_prior_turns() {
+        let body = json!({
+            "messages": [
+                { "role": "user", "content": "first question" },
+                { "role": "assistant", "content": "first answer" },
+                { "role": "user", "content": [{ "type": "text", "text": "follow up" }] }
+            ]
+        });
+        let (history, prompt) = extract_conversation(&body).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].role, "user");
+        assert_eq!(history[0].content, "first question");
+        assert_eq!(history[1].role, "assistant");
+        assert_eq!(history[1].content, "first answer");
+        assert_eq!(prompt, "follow up");
+    }
+
+    #[test]
+    fn api_learn_pin_and_compact_work() {
+        let mut cfg = Config::default();
+        cfg.memory.mazemaker_url.clear();
+        cfg.desktop.enabled = false;
+        let home_dir = std::env::temp_dir().join(format!(
+            "ariadne-serve-learn-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home_dir);
+        let home = Arc::new(AriadneHome::new(&home_dir));
+        let cfg = Arc::new(cfg);
+        let key = Arc::new("lk".to_owned());
+        let devices = Arc::new(DeviceStore::new(home.gateway()));
+        let logbook = Arc::new(Logbook::default_at(&home.logs()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (s, _) = listener.accept().unwrap();
+                handle_conn(
+                    s,
+                    Arc::clone(&home),
+                    Arc::clone(&cfg),
+                    Arc::clone(&key),
+                    Arc::clone(&devices),
+                    Arc::clone(&logbook),
+                );
+            }
+        });
+
+        let pin_body = r#"{"note":"ship it"}"#;
+        let pin_req = format!(
+            "POST /api/learn/pin HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer lk\r\nContent-Length: {}\r\n\r\n{pin_body}",
+            pin_body.len()
+        );
+        let pin_resp = send_raw(addr, &pin_req);
+        assert!(pin_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(pin_resp.contains("\"seq\":1"));
+
+        let cmp_resp = send_raw(
+            addr,
+            "POST /api/learn/compact HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer lk\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(cmp_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(cmp_resp.contains("\"seq\":1"));
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&home_dir);

@@ -253,6 +253,10 @@
     white-space: pre-wrap;
     word-break: break-word;
   }
+  .bar-row { margin: 5px 0; font-family: var(--mono); font-size: 0.71rem; }
+  .bar-head { display: flex; justify-content: space-between; margin-bottom: 2px; }
+  .bar-track { height: 5px; background: rgba(148, 163, 184, 0.16); border-radius: 999px; overflow: hidden; }
+  .bar-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--ok)); }
   .modal-bg {
     position: fixed;
     inset: 0;
@@ -311,7 +315,14 @@
 
   <div class="stack">
     <section class="card">
-      <h2><span>Live Streaming Chat</span><span id="chat-state" class="muted">idle</span></h2>
+      <h2>
+        <span>Live Streaming Chat <span id="chat-state" class="muted" style="font-weight:400">idle</span></span>
+        <span style="display:flex;gap:5px">
+          <button id="btn-stop" class="mini danger" type="button" style="display:none">Stop</button>
+          <button id="btn-export" class="mini" type="button">Export .md</button>
+          <button id="btn-new" class="mini" type="button">New Chat</button>
+        </span>
+      </h2>
       <div id="chat-log" class="chat-log">
         <div class="msg assistant">Connected to <strong>Ariadne Mission Control</strong>. Prompts stream live with tool-call pills and Markdown rendering.</div>
       </div>
@@ -325,9 +336,34 @@
       <h2><span>Active Tools</span><span id="tools-count" class="muted">0</span></h2>
       <div id="tool-chips" class="chips"><span class="muted">Loading…</span></div>
     </section>
+
+    <section class="card">
+      <h2><span>MazeMaker Memory</span></h2>
+      <form id="maze-recall-form" class="inline-form" style="margin-top:0">
+        <input id="maze-query" placeholder="Recall memory…" required>
+        <button class="mini" type="submit">Recall</button>
+      </form>
+      <div id="maze-out" class="log-box" style="margin-top:8px;max-height:140px;display:none"></div>
+      <form id="maze-rem-form" class="inline-form">
+        <input id="maze-title" placeholder="title" required>
+        <input id="maze-content" placeholder="fact to remember" required>
+        <button class="mini" type="submit">+ Remember</button>
+      </form>
+    </section>
   </div>
 
   <div class="stack">
+    <section class="card">
+      <h2>
+        <span>Learn Ledger</span>
+        <button id="btn-compact" class="mini" type="button">Compact</button>
+      </h2>
+      <div id="learn-bars" class="muted" style="font-size:0.74rem">No tool outcomes yet</div>
+      <form id="pin-form" class="inline-form">
+        <input id="pin-note" placeholder="pin a note to ledger…" required>
+        <button class="mini" type="submit">+ Pin</button>
+      </form>
+    </section>
     <section class="card">
       <h2><span>Cron Jobs</span></h2>
       <ul id="cron-list" class="list"><li class="muted">Loading…</li></ul>
@@ -580,6 +616,24 @@ async function refresh() {
     }
 
     $('logs').textContent = (d.logs && d.logs.length) ? d.logs.join('\n') : '(logbook empty)';
+
+    const barsEl = $('learn-bars');
+    const byTool = (d.learn && d.learn.by_tool) || [];
+    if (!byTool.length) {
+      barsEl.textContent = d.learn ? `${d.learn.records} record(s), ${d.learn.pins} pin(s)` : 'Learn disabled';
+    } else {
+      barsEl.innerHTML = '';
+      for (const t of byTool.slice(0, 6)) {
+        const pct = t.calls ? Math.round((t.ok * 100) / t.calls) : 0;
+        const row = document.createElement('div');
+        row.className = 'bar-row';
+        row.innerHTML = '<div class="bar-head"><span></span><span class="muted"></span></div><div class="bar-track"><div class="bar-fill"></div></div>';
+        row.querySelector('.bar-head').children[0].textContent = t.name;
+        row.querySelector('.bar-head').children[1].textContent = `${t.ok}/${t.calls} (${pct}% · ${t.avg_ms}ms)`;
+        row.querySelector('.bar-fill').style.width = pct + '%';
+        barsEl.appendChild(row);
+      }
+    }
   } catch (e) {
     $('logs').textContent = 'Error: ' + e;
   }
@@ -644,6 +698,94 @@ $('pair-form').addEventListener('submit', async (e) => {
 $('refresh').addEventListener('click', refresh);
 $('btn-doctor').addEventListener('click', runDoctor);
 
+let chatHistory = [];
+let activeAbort = null;
+
+$('btn-new').addEventListener('click', () => {
+  if (activeAbort) activeAbort.abort();
+  chatHistory = [];
+  chatLog.innerHTML = '<div class="msg assistant">New conversation started. Prompts stream live with multi-turn memory.</div>';
+  $('chat-state').textContent = 'idle';
+});
+
+$('btn-stop').addEventListener('click', () => {
+  if (activeAbort) activeAbort.abort();
+});
+
+$('btn-export').addEventListener('click', () => {
+  let md = '# Ariadne Mission Control Transcript\n\n';
+  for (const m of chatHistory) {
+    md += (m.role === 'user' ? '## User\n\n' : '## Ariadne\n\n') + m.content + '\n\n';
+  }
+  const blob = new Blob([md], { type: 'text/markdown' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'ariadne-transcript.md';
+  a.click();
+  URL.revokeObjectURL(a.href);
+});
+
+$('maze-recall-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const out = $('maze-out');
+  out.style.display = 'block';
+  out.textContent = 'Recalling…';
+  const res = await fetch('/api/maze/recall', {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ query: $('maze-query').value.trim(), limit: 5 }),
+  });
+  const txt = await res.text();
+  try {
+    const d = JSON.parse(txt);
+    out.textContent = d.result || d.error || txt;
+  } catch { out.textContent = txt; }
+});
+
+$('maze-rem-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const res = await fetch('/api/maze/remember', {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({
+      title: $('maze-title').value.trim(),
+      content: $('maze-content').value.trim(),
+    }),
+  });
+  const out = $('maze-out');
+  out.style.display = 'block';
+  if (res.ok) {
+    out.textContent = 'Stored in MazeMaker!';
+    e.target.reset();
+  } else {
+    out.textContent = 'Error: ' + await res.text();
+  }
+});
+
+$('pin-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const res = await fetch('/api/learn/pin', {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ note: $('pin-note').value.trim() }),
+  });
+  if (res.ok) {
+    e.target.reset();
+    refresh();
+  } else {
+    alert(await res.text());
+  }
+});
+
+$('btn-compact').addEventListener('click', async () => {
+  const res = await fetch('/api/learn/compact', {
+    method: 'POST',
+    headers: authHeaders(),
+  });
+  if (res.ok) refresh();
+  else alert(await res.text());
+});
+
 const chatLog = $('chat-log');
 const promptEl = $('prompt');
 promptEl.addEventListener('keydown', (e) => {
@@ -658,6 +800,9 @@ $('chat-form').addEventListener('submit', async (e) => {
   const text = promptEl.value.trim();
   if (!text) return;
   promptEl.value = '';
+  if (activeAbort) activeAbort.abort();
+  activeAbort = new AbortController();
+  $('btn-stop').style.display = 'inline-block';
 
   const uDiv = document.createElement('div');
   uDiv.className = 'msg user';
@@ -675,18 +820,21 @@ $('chat-form').addEventListener('submit', async (e) => {
   chatLog.scrollTop = chatLog.scrollHeight;
   $('chat-state').textContent = 'streaming…';
 
+  chatHistory.push({ role: 'user', content: text });
   let rawText = '';
   const activePills = {};
   try {
     const res = await fetch('/v1/chat/completions', {
       method: 'POST',
+      signal: activeAbort.signal,
       headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ model: 'ariadne', stream: true, messages: [{ role: 'user', content: text }] }),
+      body: JSON.stringify({ model: 'ariadne', stream: true, messages: chatHistory }),
     });
     if (!res.ok) {
       aDiv.className = 'msg assistant err';
       bodyDiv.textContent = 'HTTP ' + res.status + ': ' + await res.text();
       $('chat-state').textContent = 'error';
+      chatHistory.pop();
       return;
     }
     bodyDiv.textContent = '';
@@ -731,12 +879,22 @@ $('chat-form').addEventListener('submit', async (e) => {
         } catch {}
       }
     }
+    if (rawText) chatHistory.push({ role: 'assistant', content: rawText });
     $('chat-state').textContent = 'done';
     refresh();
   } catch (err) {
-    aDiv.className = 'msg assistant err';
-    bodyDiv.textContent = 'Error: ' + err;
-    $('chat-state').textContent = 'error';
+    if (err.name === 'AbortError') {
+      if (rawText) chatHistory.push({ role: 'assistant', content: rawText });
+      $('chat-state').textContent = 'stopped';
+    } else {
+      aDiv.className = 'msg assistant err';
+      bodyDiv.textContent = 'Error: ' + err;
+      $('chat-state').textContent = 'error';
+      chatHistory.pop();
+    }
+  } finally {
+    $('btn-stop').style.display = 'none';
+    activeAbort = null;
   }
 });
 
