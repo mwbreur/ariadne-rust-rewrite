@@ -516,13 +516,19 @@ pub fn run_due_cron_jobs(home: &AriadneHome, cfg: &Config) -> Result<usize, Stri
     if due.is_empty() {
         return Ok(0);
     }
+    // Learning is part of the configured cron bookkeeping contract. If it cannot
+    // be opened, fail before running jobs rather than silently dropping records.
     let ledger = if cfg.learn.enabled {
-        ariadne_learn::Ledger::open_shared(home.learn()).ok()
+        Some(
+            ariadne_learn::Ledger::open_shared(home.learn())
+                .map_err(|e| format!("open cron learning ledger: {e}"))?,
+        )
     } else {
         None
     };
 
     let mut ran = 0usize;
+    let mut errors = Vec::new();
     for job in due {
         let started = std::time::Instant::now();
         let mut output = String::new();
@@ -568,8 +574,6 @@ pub fn run_due_cron_jobs(home: &AriadneHome, cfg: &Config) -> Result<usize, Stri
             output
         };
         let finished_unix = ariadne_cron::now_unix();
-        let _ = store.save_job_output(&job.id, &saved_body);
-        let _ = store.mark_run(&job.id, ok, err_msg, finished_unix);
         let session = ariadne_core::Session {
             id: format!("cron-{}-{finished_unix}", job.id),
             created_unix: now,
@@ -578,15 +582,49 @@ pub fn run_due_cron_jobs(home: &AriadneHome, cfg: &Config) -> Result<usize, Stri
             title: format!("[cron] {}", job.name),
             messages: transcript,
         };
-        let _ = ariadne_core::save_session(&home.sessions(), &session);
-        if let Some(ref l) = ledger {
-            let _ = l.record(ariadne_learn::RecordKind::TurnEnd {
+
+        // Attempt every independent diagnostic write before updating the job
+        // state. Preserve the agent result separately from bookkeeping errors.
+        let mut persistence_errors = Vec::new();
+        if let Err(e) = store.save_job_output(&job.id, &saved_body) {
+            persistence_errors.push(format!("save output: {e}"));
+        }
+        if let Err(e) = ariadne_core::save_session(&home.sessions(), &session) {
+            persistence_errors.push(format!("save session: {e}"));
+        }
+        let mut run_ok = ok && persistence_errors.is_empty();
+        if let Some(ref l) = ledger
+            && let Err(e) = l.record(ariadne_learn::RecordKind::TurnEnd {
                 iterations,
-                ok,
+                ok: run_ok,
                 duration_ms: started.elapsed().as_millis() as u64,
-            });
+            })
+        {
+            run_ok = false;
+            persistence_errors.push(format!("record learning outcome: {e}"));
+        }
+
+        let mut run_error_parts = Vec::new();
+        if let Some(ref e) = err_msg {
+            run_error_parts.push(format!("agent: {e}"));
+        }
+        run_error_parts.extend(persistence_errors.iter().cloned());
+        let run_error = (!run_error_parts.is_empty()).then(|| run_error_parts.join("; "));
+        if let Err(e) = store.mark_run(&job.id, run_ok, run_error, finished_unix) {
+            persistence_errors.push(format!("mark run state: {e}"));
+        }
+
+        if !persistence_errors.is_empty() {
+            errors.push(format!("job {} ({}): {}", job.id, job.name, persistence_errors.join("; ")));
         }
         ran += 1;
     }
-    Ok(ran)
+    if errors.is_empty() {
+        Ok(ran)
+    } else {
+        Err(format!(
+            "ran {ran} due cron job(s), but persistence failed: {}",
+            errors.join(" | ")
+        ))
+    }
 }
