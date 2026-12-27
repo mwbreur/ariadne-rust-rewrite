@@ -10,7 +10,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ariadne_agent::{AgentEvent, RunOutcome, probe_models_endpoint};
+use ariadne_agent::{AgentEvent, CallMetrics, RunOutcome, fetch_model_context_length, probe_models_endpoint};
 use ariadne_core::{
     AriadneHome, Config, Message, Session, derive_title, list_sessions, load_session,
     new_session_id, now_unix, save_session,
@@ -135,9 +135,25 @@ struct PendingApproval {
 
 enum WorkerMsg {
     Event(AgentEvent),
-    Done(RunOutcome, Vec<Message>, i64),
+    Done(RunOutcome, Vec<Message>, i64, u64),
     Compacted { before: i64, after: i64, changed: bool },
     ApprovalRequest { name: String, args: String, reply: mpsc::Sender<bool> },
+}
+
+fn fmt_tok(n: u64) -> String {
+    if n >= 1000 {
+        format!("{:.1}k", (n as f64) / 1000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn fmt_ms(ms: u64) -> String {
+    if ms >= 1000 {
+        format!("{:.1}s", (ms as f64) / 1000.0)
+    } else {
+        format!("{ms}ms")
+    }
 }
 
 enum Entry {
@@ -422,6 +438,13 @@ struct TuiState {
     session_id: String,
     session_created: u64,
     est_tokens: i64,
+    n_ctx: u64,
+    epoch: u64,
+    msg_count: usize,
+    calls_total: usize,
+    deferred_tools: usize,
+    last_metrics: CallMetrics,
+    tps_hist: Vec<f64>,
     read_only: bool,
     confirm_mode: bool,
     pending_approval: Option<PendingApproval>,
@@ -448,6 +471,7 @@ impl TuiState {
         history_path: std::path::PathBuf,
         resumed: Option<&Session>,
         confirm_mode: bool,
+        n_ctx: u64,
     ) -> Self {
         let cwd = std::env::current_dir()
             .map(|p| p.display().to_string())
@@ -483,6 +507,7 @@ impl TuiState {
             history: load_history(&history_path),
             ..Default::default()
         };
+        let init_msgs = resumed.map_or(0, |s| s.messages.len());
         Self {
             entries,
             input,
@@ -518,6 +543,13 @@ impl TuiState {
             session_id,
             session_created,
             est_tokens: 0,
+            n_ctx,
+            epoch: 0,
+            msg_count: init_msgs,
+            calls_total: 0,
+            deferred_tools: 0,
+            last_metrics: CallMetrics::default(),
+            tps_hist: Vec::new(),
             read_only: info.read_only,
             confirm_mode,
             pending_approval: None,
@@ -645,6 +677,16 @@ impl TuiState {
                 self.entries.push(Entry::Notice(format!(
                     "retry #{attempt} in {wait_ms}ms: {reason}"
                 )));
+            }
+            AgentEvent::Metrics(m) => {
+                self.calls_total += 1;
+                if m.gen_tps > 0.0 {
+                    self.tps_hist.push(m.gen_tps);
+                    if self.tps_hist.len() > 16 {
+                        self.tps_hist.remove(0);
+                    }
+                }
+                self.last_metrics = m;
             }
             AgentEvent::MemoryRecalled { chars } => {
                 self.entries.push(Entry::Notice(format!(
@@ -901,23 +943,26 @@ impl TuiState {
             .busy_since
             .map(|t| t.elapsed().as_secs_f32())
             .unwrap_or(self.last_turn_secs);
-        let rate = if secs > 0.05 && self.turn_chars > 0 {
-            self.turn_chars as f32 / secs
-        } else {
-            0.0
-        };
         let server = self
             .base_url
             .trim_start_matches("http://")
             .trim_start_matches("https://")
             .trim_end_matches("/v1");
 
-        let panels = Layout::vertical([
-            Constraint::Length(8),
-            Constraint::Length(7),
-            Constraint::Min(4),
-        ])
-        .split(area);
+        let sh = 8u16;
+        let rest = area.height.saturating_sub(sh);
+        let eh = if rest >= 12 { 7u16 } else { 0u16 };
+        let tph = if rest.saturating_sub(eh) >= 13 { 8u16 } else { 0u16 };
+        let mut constraints = vec![Constraint::Length(sh)];
+        if eh > 0 {
+            constraints.push(Constraint::Length(eh));
+        }
+        if tph > 0 {
+            constraints.push(Constraint::Length(tph));
+        }
+        constraints.push(Constraint::Min(3));
+        let panels = Layout::vertical(constraints).split(area);
+        let mut p_idx = 0usize;
 
         // 1. session box
         let s_row = |k: &'static str, v: String, vs: Style| {
@@ -950,7 +995,7 @@ impl TuiState {
             ),
             s_row(
                 "session",
-                format!("{} · {}t", short_sid, self.turns_completed),
+                format!("{} · {}t · {}c", short_sid, self.turns_completed, self.calls_total),
                 val,
             ),
             s_row(
@@ -971,64 +1016,193 @@ impl TuiState {
                     .border_style(b_st)
                     .title(Span::styled(" session ", head)),
             ),
-            panels[0],
+            panels[p_idx],
         );
+        p_idx += 1;
 
-        // 2. engine box
-        let spark_len = ((rate / 25.0).round() as usize).clamp(0, SPARK.len() - 1);
-        let spark: String = (0..6)
-            .map(|i| SPARK[(spark_len.saturating_sub(i / 2)) % SPARK.len()])
-            .collect();
-        let filled = ((self.est_tokens.min(32_000) * 10) / 32_000) as usize;
-        let bar = format!("{}{}", "▰".repeat(filled), "▱".repeat(10 - filled));
-        let learn_txt = self
-            .ledger
-            .as_ref()
-            .map(|l| format!("{} rec", l.stats().records))
-            .unwrap_or_else(|| "off".to_owned());
-        let engine_lines = vec![
-            Line::from(vec![
-                Span::styled(" gen     ", lab),
-                Span::styled(format!("{rate:.0} ch/s "), val),
-                Span::styled(spark, Style::default().fg(th.gold)),
-            ]),
-            Line::from(vec![
-                Span::styled(" ctx     ", lab),
-                Span::styled(bar, Style::default().fg(th.ok)),
-                Span::styled(format!(" ~{}", self.est_tokens), mut_st),
-            ]),
-            Line::from(vec![
-                Span::styled(" maze    ", lab),
-                Span::styled(
-                    if self.maze_ready { "● ok" } else { "○ off" },
+        // 2. engine box (real gen t/s + sparkline, prefill t/s, ctx bar, last call)
+        if eh > 0 {
+            let m = &self.last_metrics;
+            let engine_lines = if self.calls_total == 0 {
+                vec![Line::from(Span::styled(" waiting for the first call", mut_st))]
+            } else {
+                let gen_txt = if m.gen_tps > 0.0 {
+                    format!("{:.1} t/s", m.gen_tps)
+                } else {
+                    "—".to_owned()
+                };
+                let spark = if self.tps_hist.is_empty() {
+                    String::new()
+                } else {
+                    let mx = self.tps_hist.iter().copied().fold(0.0_f64, f64::max);
+                    let start = self.tps_hist.len().saturating_sub(10);
+                    self.tps_hist[start..]
+                        .iter()
+                        .map(|&v| {
+                            let lvl = if mx > 0.0 {
+                                ((v / mx) * 7.0 + 0.5).clamp(0.0, 7.0) as usize
+                            } else {
+                                0
+                            };
+                            SPARK[lvl]
+                        })
+                        .collect()
+                };
+                let prefill_txt = if m.pp_tps > 0.0 {
+                    format!("{:.1} t/s", m.pp_tps)
+                } else {
+                    "—".to_owned()
+                };
+                let ctx_line = if self.n_ctx > 0 {
+                    let frac = ((m.prompt_tokens as f64) / (self.n_ctx as f64)).clamp(0.0, 1.0);
+                    let pct = (frac * 100.0 + 0.5) as u64;
+                    let bw = 12usize;
+                    let filled = (frac * bw as f64 + 0.5).clamp(0.0, bw as f64) as usize;
+                    let bar_col = if pct >= 85 {
+                        th.err
+                    } else if pct >= 60 {
+                        th.warn
+                    } else {
+                        th.ok
+                    };
+                    Line::from(vec![
+                        Span::styled(" ctx     ", lab),
+                        Span::styled("▰".repeat(filled), Style::default().fg(bar_col)),
+                        Span::styled("▱".repeat(bw - filled), Style::default().fg(th.dim)),
+                        Span::styled(format!(" {pct}%"), val),
+                    ])
+                } else {
+                    s_row("ctx", format!("{} tok", fmt_tok(m.prompt_tokens)), val)
+                };
+                let ctx_sub = if self.n_ctx > 0 {
+                    Line::from(vec![
+                        Span::raw("         "),
+                        Span::styled(
+                            format!("{} / {}", fmt_tok(m.prompt_tokens), fmt_tok(self.n_ctx)),
+                            mut_st,
+                        ),
+                    ])
+                } else {
+                    Line::raw("")
+                };
+                let last_txt = if m.cached_tokens > 0 {
+                    format!(
+                        "{} tok · {} · {}c",
+                        fmt_tok(m.completion_tokens),
+                        fmt_ms(m.latency_ms),
+                        fmt_tok(m.cached_tokens)
+                    )
+                } else {
+                    format!("{} tok · {}", fmt_tok(m.completion_tokens), fmt_ms(m.latency_ms))
+                };
+                let gen_pad = 12usize.saturating_sub(gen_txt.len());
+                vec![
+                    Line::from(vec![
+                        Span::styled(" gen     ", lab),
+                        Span::styled(gen_txt, val),
+                        Span::raw(" ".repeat(gen_pad)),
+                        Span::styled(spark, Style::default().fg(th.gold)),
+                    ]),
+                    s_row("prefill", prefill_txt, val),
+                    ctx_line,
+                    ctx_sub,
+                    s_row("last", last_txt, val),
+                ]
+            };
+            frame.render_widget(
+                Paragraph::new(engine_lines).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(b_st)
+                        .title(Span::styled(" engine ", head)),
+                ),
+                panels[p_idx],
+            );
+            p_idx += 1;
+        }
+
+        // 3. tape · epoch N box (matching upstream ui.cpp)
+        if tph > 0 {
+            let m = &self.last_metrics;
+            let est = self.est_tokens.max(0) as u64;
+            let rebase_at = if self.n_ctx > 0 {
+                (self.n_ctx * 85) / 100
+            } else {
+                32_000
+            };
+            let frac = ((est as f64) / (rebase_at.max(1) as f64)).clamp(0.0, 1.0);
+            let bw = 10usize;
+            let filled = (frac * bw as f64 + 0.5).clamp(0.0, bw as f64) as usize;
+            let win_col = if frac >= 0.85 {
+                th.err
+            } else if frac >= 0.6 {
+                th.warn
+            } else {
+                th.ok
+            };
+            let (reuse_txt, reuse_st) = if m.prompt_tokens > 0 {
+                let pct = ((m.cached_tokens as f64) * 100.0 / (m.prompt_tokens as f64) + 0.5) as u64;
+                let col = if pct >= 90 {
+                    th.ok
+                } else if pct >= 50 {
+                    th.warn
+                } else {
+                    th.err
+                };
+                (
+                    format!("{pct}% of {}", fmt_tok(m.prompt_tokens)),
+                    Style::default().fg(col),
+                )
+            } else {
+                ("—".to_owned(), mut_st)
+            };
+            let learn_rec = self.ledger.as_ref().map(|l| l.stats().records).unwrap_or(0);
+            let maze_txt = if self.maze_ready {
+                format!("● ok · {learn_rec} rec")
+            } else {
+                format!("○ down · {learn_rec} rec")
+            };
+            let tape_lines = vec![
+                Line::from(vec![
+                    Span::styled(" window  ", lab),
+                    Span::styled("▰".repeat(filled), Style::default().fg(win_col)),
+                    Span::styled("▱".repeat(bw - filled), Style::default().fg(th.dim)),
+                    Span::styled(format!(" {}/{}", fmt_tok(est), fmt_tok(rebase_at)), mut_st),
+                ]),
+                s_row("reuse", reuse_txt, reuse_st),
+                s_row(
+                    "history",
+                    format!("{} msgs · tape {}", self.msg_count, fmt_tok(est)),
+                    val,
+                ),
+                s_row(
+                    "tools",
+                    format!("{} in · {} deferred", self.tool_list.len(), self.deferred_tools),
+                    val,
+                ),
+                s_row(
+                    "maze",
+                    maze_txt,
                     Style::default().fg(if self.maze_ready { th.ok } else { th.err }),
                 ),
-            ]),
-            s_row("learn", learn_txt, val),
-            Line::from(vec![
-                Span::styled(" desk    ", lab),
-                Span::styled(
-                    if self.desktop_ready { "● ready" } else { "○ off" },
-                    Style::default().fg(if self.desktop_ready { th.ok } else { th.muted }),
+                s_row("code", "10 grammars".to_owned(), Style::default().fg(th.ok)),
+            ];
+            frame.render_widget(
+                Paragraph::new(tape_lines).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(b_st)
+                        .title(Span::styled(format!(" tape · epoch {} ", self.epoch), head)),
                 ),
-                Span::styled(
-                    if self.read_only { "  RO" } else { "" },
-                    Style::default().fg(th.warn).add_modifier(Modifier::BOLD),
-                ),
-            ]),
-        ];
-        frame.render_widget(
-            Paragraph::new(engine_lines).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(b_st)
-                    .title(Span::styled(" engine ", head)),
-            ),
-            panels[1],
-        );
+                panels[p_idx],
+            );
+            p_idx += 1;
+        }
 
-        // 3. tools box
+        // 4. tools box
+        let tools_area = panels[p_idx];
         let mut tool_lines = Vec::new();
         if self.recent_tools.is_empty() {
             for label in [
@@ -1043,9 +1217,14 @@ impl TuiState {
             }
             tool_lines.push(Line::from(Span::styled("   no calls yet", mut_st)));
         } else {
-            for (name, ok, ms) in self.recent_tools.iter().rev().take(panels[2].height.saturating_sub(2) as usize) {
+            for (name, ok, ms) in self
+                .recent_tools
+                .iter()
+                .rev()
+                .take(tools_area.height.saturating_sub(2) as usize)
+            {
                 let (glyph, col) = if *ok { ("✓", th.ok) } else { ("✗", th.err) };
-                let ms_str = format!("{ms}ms");
+                let ms_str = fmt_ms(*ms);
                 tool_lines.push(Line::from(vec![
                     Span::styled(format!(" {glyph} "), Style::default().fg(col)),
                     Span::styled(format!("{:<18}", clip_chars(name, 18)), val),
@@ -1061,7 +1240,7 @@ impl TuiState {
                     .border_style(b_st)
                     .title(Span::styled(format!(" tools · {} ", self.tool_list.len()), head)),
             ),
-            panels[2],
+            tools_area,
         );
     }
 
@@ -1230,11 +1409,29 @@ impl TuiState {
             .unwrap_or(self.last_turn_secs);
         let ro_seg = if self.read_only { " │ RO" } else { "" };
         let cf_seg = if self.confirm_mode { " │ CONFIRM" } else { "" };
+        let tps_seg = if self.last_metrics.gen_tps > 0.0 {
+            format!(" │ {:.1} t/s", self.last_metrics.gen_tps)
+        } else {
+            String::new()
+        };
+        let ctx_seg = if self.n_ctx > 0 && self.last_metrics.prompt_tokens > 0 {
+            let pct = ((self.last_metrics.prompt_tokens as f64) * 100.0 / (self.n_ctx as f64) + 0.5) as u64;
+            format!(" │ ctx {pct}%")
+        } else {
+            String::new()
+        };
+        let reuse_seg = if self.last_metrics.prompt_tokens > 0 && self.last_metrics.cached_tokens > 0 {
+            let pct = ((self.last_metrics.cached_tokens as f64) * 100.0
+                / (self.last_metrics.prompt_tokens as f64)
+                + 0.5) as u64;
+            format!(" │ reuse {pct}%")
+        } else {
+            String::new()
+        };
         let mid_text = format!(
-            " │ work {secs:.1}s │ turn {} │ {} tools{ro_seg}{cf_seg} │ {}",
+            " │ work {secs:.1}s │ turn {}{tps_seg}{ctx_seg}{reuse_seg} │ {} tools{ro_seg}{cf_seg}",
             self.turns_completed,
-            self.tool_list.len(),
-            th.skin.name()
+            self.tool_list.len()
         );
         let brand = "⟁ Ariadne";
         let used = 1 + UnicodeWidthStr::width(left_txt.as_str()) + UnicodeWidthStr::width(mid_text.as_str());
@@ -1494,7 +1691,8 @@ pub fn run_tui(
                     });
                     let snapshot = agent.transcript().to_vec();
                     let est = agent.est_tokens();
-                    let _ = ev_tx.send(WorkerMsg::Done(outcome, snapshot, est));
+                    let epoch = agent.epoch();
+                    let _ = ev_tx.send(WorkerMsg::Done(outcome, snapshot, est, epoch));
                 }
                 UiCmd::Restore(messages) => {
                     agent.restore_transcript(messages);
@@ -1515,6 +1713,13 @@ pub fn run_tui(
     });
 
     let mut term = TerminalGuard::enter();
+    let n_ctx = fetch_model_context_length(
+        &cfg.model.base_url,
+        &cfg.model.api_key,
+        &model,
+        Duration::from_secs(2),
+    )
+    .unwrap_or(0);
     let mut state = TuiState::new(
         model,
         cfg.model.base_url.clone(),
@@ -1528,6 +1733,7 @@ pub fn run_tui(
         home.state().join("history.txt"),
         resume_session.as_ref(),
         confirm,
+        n_ctx,
     );
     let mut should_quit = false;
 
@@ -1535,10 +1741,12 @@ pub fn run_tui(
         while let Ok(msg) = ev_rx.try_recv() {
             match msg {
                 WorkerMsg::Event(ev) => state.apply_agent_event(ev),
-                WorkerMsg::Done(outcome, snapshot, est) => {
+                WorkerMsg::Done(outcome, snapshot, est, epoch) => {
                     state.busy = false;
                     state.busy_since = None;
                     state.est_tokens = est;
+                    state.epoch = epoch;
+                    state.msg_count = snapshot.len();
                     if outcome == RunOutcome::MaxIterations {
                         state.status_note = "max iterations".to_owned();
                     }
@@ -2241,6 +2449,7 @@ mod tests {
             std::env::temp_dir().join("ariadne-tui-unit-history.txt"),
             None,
             false,
+            102_400,
         );
         st.entries.push(Entry::User("hi".to_owned()));
         st.entries.push(Entry::Assistant("hello!".to_owned()));

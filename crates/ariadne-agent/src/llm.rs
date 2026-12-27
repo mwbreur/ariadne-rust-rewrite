@@ -15,14 +15,15 @@ use reqwest::header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER};
 use serde_json::{Value, json};
 use thiserror::Error;
 
-use crate::sse::{StreamAccumulator, StreamDelta, error_text};
+use crate::sse::{CallMetrics, StreamAccumulator, StreamDelta, error_text};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum LlmEvent {
     Content(String),
     Reasoning(String),
     ToolCallStarted { index: usize, name: String },
     Retry { attempt: usize, wait_ms: u64, reason: String },
+    Metrics(CallMetrics),
 }
 
 #[derive(Debug, Error)]
@@ -56,7 +57,12 @@ pub trait LlmClient: Send {
 
 pub fn build_request_body(model: &str, messages: &[Message], tools: &[Value]) -> Value {
     let msgs: Vec<Value> = messages.iter().map(Message::to_wire_json).collect();
-    let mut body = json!({ "model": model, "messages": msgs, "stream": true });
+    let mut body = json!({
+        "model": model,
+        "messages": msgs,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+    });
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools.to_vec());
     }
@@ -115,6 +121,43 @@ pub fn fetch_models_list(
         })
         .unwrap_or_default();
     Ok(ids)
+}
+
+/// Read the active model's context length (`max_model_len`, `context_length`, or `meta.n_ctx`)
+/// from `<base_url>/models`.
+pub fn fetch_model_context_length(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    timeout: Duration,
+) -> Option<u64> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(timeout)
+        .timeout(timeout)
+        .build()
+        .ok()?;
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let mut req = client.get(&url);
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let resp = req.send().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&resp.text().ok()?).ok()?;
+    let arr = v.get("data")?.as_array()?;
+    let entry = arr
+        .iter()
+        .find(|m| m.get("id").and_then(Value::as_str) == Some(model))
+        .or_else(|| arr.first())?;
+    entry
+        .get("max_model_len")
+        .or_else(|| entry.get("context_length"))
+        .or_else(|| entry.get("max_context_length"))
+        .or_else(|| entry.pointer("/meta/n_ctx"))
+        .or_else(|| entry.pointer("/limit/context"))
+        .and_then(Value::as_u64)
 }
 
 /// 408, 429 and 5xx (except 501 Not Implemented) are worth one more send.
@@ -309,6 +352,7 @@ impl LlmClient for OpenAiClient {
             if !self.api_key.is_empty() {
                 req = req.bearer_auth(&self.api_key);
             }
+            let call_t0 = Instant::now();
 
             let resp = match req.send() {
                 Ok(r) => r,
@@ -351,6 +395,11 @@ impl LlmClient for OpenAiClient {
                 .is_some_and(|ct| ct.contains("application/json"));
             if is_json {
                 let text = resp.text().map_err(|e| LlmError::Transport(e.to_string()))?;
+                let mut metrics = CallMetrics::default();
+                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    metrics.fold_json(&v);
+                }
+                metrics.latency_ms = call_t0.elapsed().as_millis() as u64;
                 let m = parse_completion(&text)?;
                 if let Some(r) = &m.reasoning {
                     on_event(LlmEvent::Reasoning(r.clone()));
@@ -358,6 +407,14 @@ impl LlmClient for OpenAiClient {
                 if !m.content.is_empty() {
                     on_event(LlmEvent::Content(m.content.clone()));
                 }
+                if metrics.completion_tokens == 0 && (!m.content.is_empty() || m.reasoning.is_some()) {
+                    let est = m.content.len() + m.reasoning.as_ref().map_or(0, String::len);
+                    metrics.completion_tokens = (est / 4).max(1) as u64;
+                }
+                if metrics.gen_tps == 0.0 && metrics.latency_ms > 0 && metrics.completion_tokens > 0 {
+                    metrics.gen_tps = (metrics.completion_tokens as f64) * 1000.0 / (metrics.latency_ms as f64);
+                }
+                on_event(LlmEvent::Metrics(metrics));
                 return Ok(m);
             }
 
@@ -365,6 +422,7 @@ impl LlmClient for OpenAiClient {
             let mut reader = BufReader::new(resp);
             let mut line = String::new();
             let mut cut: Option<String> = None;
+            let mut first_tok_at: Option<Instant> = None;
             loop {
                 if interrupt.load(Ordering::Relaxed) {
                     return Err(LlmError::Interrupted { partial: Box::new(acc.into_message()) });
@@ -374,6 +432,9 @@ impl LlmClient for OpenAiClient {
                     Ok(0) => break,
                     Ok(_) => {
                         for d in acc.feed_line(&line) {
+                            if first_tok_at.is_none() {
+                                first_tok_at = Some(Instant::now());
+                            }
                             on_event(map_delta(d));
                         }
                         if acc.is_done() {
@@ -405,7 +466,34 @@ impl LlmClient for OpenAiClient {
                 return Err(LlmError::Stream(why));
             }
             // A stream cut after words were handed out keeps those words.
-            return Ok(acc.into_message());
+            let mut metrics = acc.metrics();
+            let elapsed_ms = call_t0.elapsed().as_millis() as u64;
+            metrics.latency_ms = elapsed_ms;
+            let msg = acc.into_message();
+            if metrics.completion_tokens == 0 && (!msg.content.is_empty() || msg.reasoning.is_some()) {
+                let est = msg.content.len() + msg.reasoning.as_ref().map_or(0, String::len);
+                metrics.completion_tokens = (est / 4).max(1) as u64;
+            }
+            if metrics.gen_tps == 0.0 && metrics.completion_tokens > 0 {
+                let gen_ms = first_tok_at
+                    .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                    .unwrap_or(elapsed_ms as f64);
+                if gen_ms > 1.0 {
+                    metrics.gen_tps = (metrics.completion_tokens as f64) * 1000.0 / gen_ms;
+                }
+            }
+            if metrics.pp_tps == 0.0
+                && metrics.prompt_tokens > 0
+                && let Some(t1) = first_tok_at
+            {
+                let ttft_ms = t1.duration_since(call_t0).as_secs_f64() * 1000.0;
+                if ttft_ms > 1.0 {
+                    let uncached = metrics.prompt_tokens.saturating_sub(metrics.cached_tokens).max(1);
+                    metrics.pp_tps = (uncached as f64) * 1000.0 / ttft_ms;
+                }
+            }
+            on_event(LlmEvent::Metrics(metrics));
+            return Ok(msg);
         }
     }
 }

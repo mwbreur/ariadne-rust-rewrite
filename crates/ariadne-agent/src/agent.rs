@@ -11,12 +11,13 @@ use ariadne_core::{
 use ariadne_tools::ToolRegistry;
 
 use crate::llm::{LlmClient, LlmError, LlmEvent};
+use crate::sse::CallMetrics;
 use crate::tape::TapeWindow;
 
 /// Tool output text kept in the transcript per call (images are lifted out first).
 pub const TOOL_OUTPUT_CAP_BYTES: usize = 48 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
     TurnStarted { iteration: usize },
     Content(String),
@@ -25,6 +26,7 @@ pub enum AgentEvent {
     ToolCall { id: String, name: String, arguments: String },
     ToolResult { id: String, name: String, ok: bool, output: String },
     Retry { attempt: usize, wait_ms: u64, reason: String },
+    Metrics(CallMetrics),
     MemoryRecalled { chars: usize },
     WindowAdjusted { window: i64 },
     Finished { iterations: usize },
@@ -85,6 +87,7 @@ fn map_llm(ev: LlmEvent) -> AgentEvent {
         LlmEvent::Reasoning(s) => AgentEvent::Reasoning(s),
         LlmEvent::ToolCallStarted { name, .. } => AgentEvent::ToolCallStarted { name },
         LlmEvent::Retry { attempt, wait_ms, reason } => AgentEvent::Retry { attempt, wait_ms, reason },
+        LlmEvent::Metrics(m) => AgentEvent::Metrics(m),
     }
 }
 

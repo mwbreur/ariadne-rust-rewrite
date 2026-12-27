@@ -51,6 +51,7 @@ pub fn run_headless(home: &AriadneHome, cfg: &Config, prompt: &str) -> i32 {
         AgentEvent::Retry { attempt, wait_ms, reason } => {
             let _ = writeln!(stderr, "[retry #{attempt} in {wait_ms}ms] {reason}");
         }
+        AgentEvent::Metrics(_) => {}
         AgentEvent::MemoryRecalled { chars } => {
             let _ = writeln!(stderr, "[maze] recalled {chars} chars");
         }

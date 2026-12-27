@@ -24,6 +24,87 @@ struct PartialCall {
     arguments: String,
 }
 
+/// Token usage and throughput metrics parsed from OpenAI `usage` and
+/// llama.cpp / strata `timings` objects.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CallMetrics {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub gen_tps: f64,
+    pub pp_tps: f64,
+    pub latency_ms: u64,
+}
+
+impl CallMetrics {
+    pub fn fold_json(&mut self, v: &Value) {
+        if let Some(u) = v.get("usage") {
+            if let Some(n) = u.get("prompt_tokens").and_then(Value::as_u64) {
+                self.prompt_tokens = n;
+            }
+            if let Some(n) = u.get("completion_tokens").and_then(Value::as_u64) {
+                self.completion_tokens = n;
+            }
+            if let Some(n) = u
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .or_else(|| u.get("cached_tokens"))
+                .and_then(Value::as_u64)
+            {
+                self.cached_tokens = n;
+            }
+        }
+        if let Some(t) = v.get("timings") {
+            if let Some(x) = t.get("predicted_per_second").and_then(Value::as_f64)
+                && x.is_finite()
+                && x > 0.0
+            {
+                self.gen_tps = x;
+            }
+            if let Some(x) = t.get("prompt_per_second").and_then(Value::as_f64)
+                && x.is_finite()
+                && x > 0.0
+            {
+                self.pp_tps = x;
+            }
+            if let Some(n) = t.get("prompt_n").and_then(Value::as_u64)
+                && self.prompt_tokens == 0
+            {
+                self.prompt_tokens = n;
+            }
+            if let Some(n) = t.get("predicted_n").and_then(Value::as_u64)
+                && self.completion_tokens == 0
+            {
+                self.completion_tokens = n;
+            }
+            if let Some(n) = t.get("cache_n").and_then(Value::as_u64)
+                && self.cached_tokens == 0
+            {
+                self.cached_tokens = n;
+            }
+            if self.pp_tps == 0.0
+                && let (Some(pn), Some(pm)) = (
+                    t.get("prompt_n").and_then(Value::as_u64),
+                    t.get("prompt_ms").and_then(Value::as_f64),
+                )
+                && pn > 0
+                && pm > 0.0
+            {
+                self.pp_tps = (pn as f64) * 1000.0 / pm;
+            }
+            if self.gen_tps == 0.0
+                && let (Some(gn), Some(gm)) = (
+                    t.get("predicted_n").and_then(Value::as_u64),
+                    t.get("predicted_ms").and_then(Value::as_f64),
+                )
+                && gn > 0
+                && gm > 0.0
+            {
+                self.gen_tps = (gn as f64) * 1000.0 / gm;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct StreamAccumulator {
     content: String,
@@ -33,6 +114,7 @@ pub struct StreamAccumulator {
     done: bool,
     error: Option<String>,
     emitted: bool,
+    metrics: CallMetrics,
 }
 
 pub(crate) fn error_text(err: &Value) -> String {
@@ -79,6 +161,7 @@ impl StreamAccumulator {
             self.error = Some(error_text(err));
             return out;
         }
+        self.metrics.fold_json(v);
         let Some(choice) = v.get("choices").and_then(|c| c.get(0)) else {
             return out;
         };
@@ -163,6 +246,10 @@ impl StreamAccumulator {
         self.error.as_deref()
     }
 
+    pub fn metrics(&self) -> CallMetrics {
+        self.metrics.clone()
+    }
+
     pub fn into_message(self) -> Message {
         let mut m = Message::assistant(self.content);
         if !self.reasoning.is_empty() {
@@ -233,5 +320,19 @@ mod tests {
         let m = acc.into_message();
         assert_eq!(m.tool_calls[0].id, "call_0");
         assert_eq!(m.tool_calls[0].arguments, "{}");
+    }
+
+    #[test]
+    fn parses_usage_and_timings_metrics() {
+        let mut acc = StreamAccumulator::new();
+        acc.feed_line(
+            r#"data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1200,"completion_tokens":80,"prompt_tokens_details":{"cached_tokens":960}},"timings":{"predicted_per_second":64.5,"prompt_per_second":812.3}}"#,
+        );
+        let m = acc.metrics();
+        assert_eq!(m.prompt_tokens, 1200);
+        assert_eq!(m.completion_tokens, 80);
+        assert_eq!(m.cached_tokens, 960);
+        assert!((m.gen_tps - 64.5).abs() < 1e-6);
+        assert!((m.pp_tps - 812.3).abs() < 1e-6);
     }
 }
