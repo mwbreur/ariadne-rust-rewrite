@@ -828,11 +828,10 @@ impl TuiState {
                 }
                 Entry::Assistant(text) => {
                     let b_st = Style::default().fg(th.response);
+                    let inner_w = box_w.saturating_sub(4).max(1);
                     let label_w = UnicodeWidthStr::width(RESPONSE_LABEL);
-                    let fill = box_w.saturating_sub(label_w + 8);
-                    let mut hdr = vec![
-                        Span::styled("╭─┤ ", b_st),
-                    ];
+                    let fill = box_w.saturating_sub(label_w + 7);
+                    let mut hdr = vec![Span::styled("╭─┤ ", b_st)];
                     hdr.extend(tri_gradient_spans(
                         RESPONSE_LABEL,
                         th.title,
@@ -843,9 +842,16 @@ impl TuiState {
                     hdr.push(Span::styled(format!(" ├{}╮", "─".repeat(fill)), b_st));
                     lines.push(Line::from(hdr));
 
-                    for mut ml in render_markdown(text, th) {
-                        ml.spans.insert(0, Span::styled("│ ", b_st));
-                        lines.push(ml);
+                    for ml in render_markdown(text, th) {
+                        for (mut row_spans, row_w) in wrap_spans_to_width(ml.spans, inner_w) {
+                            let pad = inner_w.saturating_sub(row_w);
+                            row_spans.insert(0, Span::styled("│ ", b_st));
+                            if pad > 0 {
+                                row_spans.push(Span::raw(" ".repeat(pad)));
+                            }
+                            row_spans.push(Span::styled(" │", b_st));
+                            lines.push(Line::from(row_spans));
+                        }
                     }
                     lines.push(Line::from(Span::styled(
                         format!("╰{}╯", "─".repeat(box_w.saturating_sub(2))),
@@ -1602,6 +1608,39 @@ fn summarize_tool_result(name: &str, ok: bool, raw: &str) -> String {
         }
         _ => clip_chars(raw, 160),
     }
+}
+
+fn wrap_spans_to_width(spans: Vec<Span<'static>>, max_w: usize) -> Vec<(Vec<Span<'static>>, usize)> {
+    use unicode_width::UnicodeWidthChar;
+
+    let cap = max_w.max(1);
+    let mut rows: Vec<(Vec<Span<'static>>, usize)> = Vec::new();
+    let mut cur_spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_w = 0usize;
+
+    for sp in spans {
+        let style = sp.style;
+        let mut buf = String::new();
+        for ch in sp.content.chars() {
+            let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if cur_w + cw > cap && cur_w > 0 {
+                if !buf.is_empty() {
+                    cur_spans.push(Span::styled(std::mem::take(&mut buf), style));
+                }
+                rows.push((std::mem::take(&mut cur_spans), cur_w));
+                cur_w = 0;
+            }
+            buf.push(ch);
+            cur_w += cw;
+        }
+        if !buf.is_empty() {
+            cur_spans.push(Span::styled(buf, style));
+        }
+    }
+    if !cur_spans.is_empty() || rows.is_empty() {
+        rows.push((cur_spans, cur_w));
+    }
+    rows
 }
 
 fn clip_chars(s: &str, max_chars: usize) -> String {
@@ -2452,6 +2491,21 @@ mod tests {
         assert!(md.contains("## User\n\nhi"));
         assert!(md.contains("## Ariadne\n\nhello!"));
         assert_eq!(st.last_assistant_text(), Some("hello!"));
+
+        for w in [40usize, 80, 110] {
+            let lines = st.build_lines(w);
+            let card: Vec<&Line<'static>> = lines
+                .iter()
+                .filter(|l| {
+                    let s: String = l.spans.iter().map(|sp| sp.content.as_ref()).collect();
+                    s.starts_with('╭') || s.starts_with('│') || s.starts_with('╰')
+                })
+                .collect();
+            assert!(card.len() >= 3);
+            for line in card {
+                assert_eq!(line.width(), w, "width mismatch at box_w={w}");
+            }
+        }
     }
 
     #[test]
