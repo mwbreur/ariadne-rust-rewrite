@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.10] - 2026-12-28
+
+### Fixed
+- **LLM retry loop (`"request thread exited"`)**: labelled the outer retry loop `'attempts: loop` in `llm.rs` and changed connection/timeout retry continuation to `continue 'attempts;` so retries spawn a fresh HTTP request instead of re-polling the disconnected channel.
+- **Original C++ `learn/seg-*.jnl` compatibility**: skipped CRC32C-valid non-JSON binary frames in `ariadne-learn` replay without reporting false `torn_bytes` while advancing `last_seq` monotonically from C++ v1 headers (164 workspace tests).
+
 ## [1.3.9] - 2026-12-28
 
 ### Added

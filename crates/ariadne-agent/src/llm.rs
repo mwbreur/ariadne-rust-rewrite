@@ -445,7 +445,7 @@ impl LlmClient for OpenAiClient {
         let mut attempt = 0usize;
         let mut retry_after_spent_ms = 0u64;
 
-        loop {
+        'attempts: loop {
             attempt += 1;
             if interrupt.load(Ordering::Relaxed) {
                 return Err(interrupted_empty());
@@ -489,7 +489,7 @@ impl LlmClient for OpenAiClient {
                         };
                         if (e.is_connect() || e.is_timeout()) && self.may_retry(attempt, attempts, started, wait) {
                             self.pause(attempt, wait, format!("{reason}: {e}"), interrupt, on_event)?;
-                            continue;
+                            continue 'attempts;
                         }
                         return Err(LlmError::Transport(format!("{reason} ({}): {e}", self.endpoint())));
                     }
@@ -853,5 +853,39 @@ mod tests {
         let mut off_body = build_request_body("m", &[Message::user("hi")], &[]);
         apply_request_options(&mut off_body, "off", &serde_json::Map::new());
         assert!(off_body.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn retries_connect_failure_without_request_thread_exited() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let retry = RetryConfig {
+            attempts: 2,
+            budget_ms: 5_000,
+            retry_after_cap_ms: 1_000,
+            retry_after_total_ms: 5_000,
+        };
+        let client = OpenAiClient::new(&format!("http://{addr}/v1"), "m", "", retry).unwrap();
+        let flag = AtomicBool::new(false);
+        let mut retries = 0usize;
+        let err = client
+            .chat(&[Message::user("hi")], &[], &flag, &mut |ev| {
+                if matches!(ev, LlmEvent::Retry { .. }) {
+                    retries += 1;
+                }
+            })
+            .unwrap_err();
+        assert!(retries >= 1, "expected at least 1 retry event, got {retries}");
+        match err {
+            LlmError::Transport(msg) => {
+                assert!(
+                    !msg.contains("request thread exited"),
+                    "inner recv loop reused disconnected channel: {msg}"
+                );
+            }
+            other => panic!("expected Transport error, got {other:?}"),
+        }
     }
 }

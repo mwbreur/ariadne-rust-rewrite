@@ -316,6 +316,20 @@ fn replay_dir(dir: &Path, after_seq: u64) -> Result<ReplayResult, LearnError> {
                 out.torn_bytes += (bytes.len() - pos) as u64;
                 break 'segments;
             }
+            if payload.first() != Some(&b'{') {
+                // Intact non-JSON binary frame (e.g. upstream C++ Ariadne learn journal v1).
+                if payload.len() >= 9 && payload[0] == 1 {
+                    let seq = u64::from_le_bytes([
+                        payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+                        payload[7], payload[8],
+                    ]);
+                    if seq > out.last_seq {
+                        out.last_seq = seq;
+                    }
+                }
+                pos += HEADER_BYTES + len;
+                continue;
+            }
             let Ok(rec) = serde_json::from_slice::<Record>(payload) else {
                 out.torn_bytes += (bytes.len() - pos) as u64;
                 break 'segments;
@@ -761,6 +775,47 @@ mod tests {
         assert_eq!(ro.records, 100);
         assert_eq!(ro.torn_bytes, 0);
         assert!(list_segments(&dir).len() > 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_skips_valid_cpp_binary_frames_without_torn_bytes() {
+        let dir = temp_ledger_dir("cpp-frames");
+        fs::create_dir_all(&dir).unwrap();
+        let cpp_seq: u64 = 42;
+        let mut cpp_payload = vec![1u8];
+        cpp_payload.extend_from_slice(&cpp_seq.to_le_bytes());
+        cpp_payload.extend_from_slice(b"\x00\x09mazemaker_test");
+        let cpp_frame = encode_frame(&cpp_payload).unwrap();
+
+        let rust_rec = Record {
+            seq: cpp_seq + 1,
+            ts_unix: 1_700_000_000,
+            kind: RecordKind::Pin {
+                note: "rust record after cpp frame".to_owned(),
+            },
+        };
+        let rust_frame = encode_frame(&serde_json::to_vec(&rust_rec).unwrap()).unwrap();
+
+        let mut f = File::create(dir.join(SEGMENT_FILE)).unwrap();
+        f.write_all(&cpp_frame).unwrap();
+        f.write_all(&rust_frame).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+
+        let ledger = Ledger::open_shared(&dir).unwrap();
+        let st = ledger.stats();
+        assert_eq!(st.torn_bytes, 0);
+        assert_eq!(st.records, 1);
+        assert_eq!(st.pins, 1);
+
+        let next_seq = ledger
+            .record(RecordKind::Pin {
+                note: "follow-up".to_owned(),
+            })
+            .unwrap();
+        assert!(next_seq > cpp_seq + 1, "expected seq > {}, got {next_seq}", cpp_seq + 1);
 
         let _ = fs::remove_dir_all(&dir);
     }
