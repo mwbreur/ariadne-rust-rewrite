@@ -70,6 +70,58 @@ pub fn new_subagent_store() -> SubagentStore {
     Arc::new(Mutex::new(Vec::new()))
 }
 
+/// Status of a tracked item in the live `plan` sidebar panel (`todo` tool).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Done,
+    Dropped,
+}
+
+impl TodoStatus {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pending" | "todo" | "open" => Some(Self::Pending),
+            "in_progress" | "in-progress" | "active" | "doing" | "working" => {
+                Some(Self::InProgress)
+            }
+            "done" | "completed" | "complete" | "closed" => Some(Self::Done),
+            "dropped" | "cancelled" | "canceled" | "skipped" => Some(Self::Dropped),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Done => "done",
+            Self::Dropped => "dropped",
+        }
+    }
+
+    pub fn is_open(self) -> bool {
+        matches!(self, Self::Pending | Self::InProgress)
+    }
+}
+
+/// Single task entry shown in the `plan` sidebar box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TodoItem {
+    pub id: usize,
+    pub content: String,
+    pub status: TodoStatus,
+}
+
+/// Shared live store of session todo/plan items.
+pub type TodoStore = Arc<Mutex<Vec<TodoItem>>>;
+
+/// Create an empty thread-safe todo store.
+pub fn new_todo_store() -> TodoStore {
+    Arc::new(Mutex::new(Vec::new()))
+}
+
 /// Live status of optional external pods and local knowledge detected at startup.
 #[derive(Clone)]
 pub struct RuntimeInfo {
@@ -81,6 +133,7 @@ pub struct RuntimeInfo {
     pub cron_jobs: usize,
     pub read_only: bool,
     pub subagents: SubagentStore,
+    pub todos: TodoStore,
 }
 
 /// Construct a `DesktopClient` from config, returning `None` if no transport is configured
@@ -552,6 +605,158 @@ fn make_delegate_tool(
     }
 }
 
+fn todo_snapshot_json(items: &[TodoItem]) -> Value {
+    let open = items.iter().filter(|i| i.status.is_open()).count();
+    let total = items.len();
+    let arr: Vec<Value> = items
+        .iter()
+        .map(|i| {
+            json!({
+                "id": i.id,
+                "content": i.content,
+                "status": i.status.as_str(),
+            })
+        })
+        .collect();
+    json!({
+        "open": open,
+        "total": total,
+        "items": arr,
+    })
+}
+
+fn make_todo_tool(todos: TodoStore) -> ToolEntry {
+    ToolEntry {
+        name: "todo".to_owned(),
+        toolset: "planning".to_owned(),
+        description: "Track session plan steps shown live in the sidebar `plan` panel. Pass `items` to replace the list, or `action`: `list` | `add` | `update` | `clear`.".to_owned(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["set", "list", "add", "update", "clear"],
+                    "description": "Operation (defaults to 'set' when 'items' is given, else 'list')"
+                },
+                "items": {
+                    "type": "array",
+                    "description": "Full replacement list of plan steps",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "content": {"type": "string"},
+                            "status": {
+                                "type": "string",
+                                "enum": ["pending", "in_progress", "done", "dropped"]
+                            }
+                        },
+                        "required": ["content"]
+                    }
+                },
+                "id": {"type": "integer", "minimum": 1, "description": "1-based item id for 'update'"},
+                "content": {"type": "string", "description": "Step text for 'add' or optional rename for 'update'"},
+                "status": {
+                    "type": "string",
+                    "enum": ["pending", "in_progress", "done", "dropped"],
+                    "description": "Item status for 'add' or 'update'"
+                }
+            }
+        }),
+        handler: Some(Arc::new(move |args: &Value| {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| {
+                    if args.get("items").and_then(Value::as_array).is_some() {
+                        "set".to_owned()
+                    } else {
+                        "list".to_owned()
+                    }
+                });
+
+            let mut list = todos.lock().unwrap_or_else(|p| p.into_inner());
+            match action.as_str() {
+                "set" => {
+                    let arr = args
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| "missing array 'items' for action 'set'".to_owned())?;
+                    let mut next = Vec::with_capacity(arr.len());
+                    for (idx, raw) in arr.iter().enumerate() {
+                        let content = raw
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| "each todo item needs non-empty string 'content'".to_owned())?;
+                        let status = raw
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .and_then(TodoStatus::parse)
+                            .unwrap_or(TodoStatus::Pending);
+                        next.push(TodoItem {
+                            id: idx + 1,
+                            content: content.to_owned(),
+                            status,
+                        });
+                    }
+                    *list = next;
+                }
+                "add" => {
+                    let content = args
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "missing non-empty string 'content' for action 'add'".to_owned())?;
+                    let status = args
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .and_then(TodoStatus::parse)
+                        .unwrap_or(TodoStatus::Pending);
+                    let id = list.iter().map(|i| i.id).max().unwrap_or(0) + 1;
+                    list.push(TodoItem {
+                        id,
+                        content: content.to_owned(),
+                        status,
+                    });
+                }
+                "update" => {
+                    let id = args
+                        .get("id")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| "missing integer 'id' for action 'update'".to_owned())?
+                        as usize;
+                    let item = list
+                        .iter_mut()
+                        .find(|i| i.id == id)
+                        .ok_or_else(|| format!("todo item #{id} not found"))?;
+                    if let Some(st_raw) = args.get("status").and_then(Value::as_str) {
+                        let st = TodoStatus::parse(st_raw)
+                            .ok_or_else(|| format!("invalid todo status '{st_raw}'"))?;
+                        item.status = st;
+                    }
+                    if let Some(c) = args
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        item.content = c.to_owned();
+                    }
+                }
+                "clear" => {
+                    list.clear();
+                }
+                "list" => {}
+                other => return Err(format!("unknown todo action '{other}'")),
+            }
+            Ok(todo_snapshot_json(&list).to_string())
+        })),
+    }
+}
+
 fn cron_tool_entries(store: Arc<JobStore>) -> Vec<ToolEntry> {
     let s_list = Arc::clone(&store);
     let s_create = Arc::clone(&store);
@@ -750,6 +955,9 @@ pub fn build_registry_with_interrupt(
         }
     }
 
+    let todos = new_todo_store();
+    reg.register(make_todo_tool(Arc::clone(&todos)));
+
     let gate = ToolGate {
         disabled: cfg.tools.disabled.iter().cloned().collect(),
         read_only: cfg.tools.read_only,
@@ -765,6 +973,7 @@ pub fn build_registry_with_interrupt(
         cron_jobs,
         read_only: cfg.tools.read_only,
         subagents: new_subagent_store(),
+        todos,
     };
     (Arc::new(reg), info)
 }
@@ -1214,5 +1423,53 @@ mod tests {
         }
 
         let _ = server.join();
+    }
+
+    #[test]
+    fn todo_tool_sets_updates_and_counts_open_items() {
+        let store = new_todo_store();
+        let tool = make_todo_tool(Arc::clone(&store));
+        let handler = tool.handler.expect("todo handler");
+
+        let set_raw = handler(&json!({
+            "items": [
+                { "content": "Inspect topology", "status": "in_progress" },
+                { "content": "Fix bug", "status": "pending" },
+                { "content": "Old note", "status": "dropped" }
+            ]
+        }))
+        .unwrap();
+        let set_v: Value = serde_json::from_str(&set_raw).unwrap();
+        assert_eq!(set_v["open"], json!(2));
+        assert_eq!(set_v["total"], json!(3));
+
+        let upd_raw = handler(&json!({
+            "action": "update",
+            "id": 1,
+            "status": "done"
+        }))
+        .unwrap();
+        let upd_v: Value = serde_json::from_str(&upd_raw).unwrap();
+        assert_eq!(upd_v["open"], json!(1));
+        assert_eq!(upd_v["total"], json!(3));
+
+        let add_raw = handler(&json!({
+            "action": "add",
+            "content": "Verify build"
+        }))
+        .unwrap();
+        let add_v: Value = serde_json::from_str(&add_raw).unwrap();
+        assert_eq!(add_v["open"], json!(2));
+        assert_eq!(add_v["total"], json!(4));
+
+        let list_raw = handler(&json!({ "action": "list" })).unwrap();
+        let list_v: Value = serde_json::from_str(&list_raw).unwrap();
+        assert_eq!(list_v["items"].as_array().unwrap().len(), 4);
+
+        let clr_raw = handler(&json!({ "action": "clear" })).unwrap();
+        let clr_v: Value = serde_json::from_str(&clr_raw).unwrap();
+        assert_eq!(clr_v["open"], json!(0));
+        assert_eq!(clr_v["total"], json!(0));
+        assert!(store.lock().unwrap().is_empty());
     }
 }

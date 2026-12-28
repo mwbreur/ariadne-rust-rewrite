@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.11] - 2026-12-28
+
+### Added
+- **`todo` tool & live `┤ plan · N open of M ├` sidebar panel**: added `TodoStatus` / `TodoItem` / `TodoStore` and the `todo` planning tool (`set`/`list`/`add`/`update`/`clear`); renders live steps right below `session` when non-empty and clears on `/plan clear`.
+- **10+ grammar code syntax highlighting**: expanded `markdown.rs` by adding Go, SQL (case-insensitive keywords + `--` comments), HTML/XML/SVG/CSS (tags + attributes/properties), Diff/Patch (`+`/`-`/`@@`), and YAML/TOML key highlighting.
+
+### Changed
+- **Upstream sidebar & copy-button parity**: added multi-colored `gen` sparklines (gold → orange → hot pink), gradient `ctx` / `window` bars (mint → lime → amber → coral), `┤ title ├` framed sidebar headers, right-aligned `<1ms` tool durations, and bright border-accent `❐` copy icons (167 workspace tests).
+
 ## [1.3.10] - 2026-12-28
 
 ### Fixed

@@ -37,8 +37,11 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use serde_json::{Value, json};
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{RuntimeInfo, SubagentStatus, SubagentStore, SubagentTile, build_agent};
-use crate::markdown::{Skin, Theme, render_markdown_with_blocks_width, tri_gradient_spans};
+use crate::app::{
+    RuntimeInfo, SubagentStatus, SubagentStore, SubagentTile, TodoItem, TodoStatus, TodoStore,
+    build_agent,
+};
+use crate::markdown::{Skin, Theme, lerp_rgb, render_markdown_with_blocks_width, tri_gradient_spans};
 
 const SIDEBAR_AUTO_MIN_WIDTH: u16 = 100;
 const SIDEBAR_WIDTH: u16 = 34;
@@ -817,6 +820,7 @@ struct TuiState {
     current_iter: usize,
     turn_tool_calls: usize,
     subagents: SubagentStore,
+    todos: TodoStore,
 }
 
 impl TuiState {
@@ -954,6 +958,7 @@ impl TuiState {
             mcp_tools: info.mcp_tools,
             cron_jobs: info.cron_jobs,
             subagents: info.subagents,
+            todos: info.todos,
             sessions_dir,
             cron_dir,
             gateway_dir,
@@ -1307,7 +1312,7 @@ impl TuiState {
             (
                 "❐",
                 Style::default()
-                    .fg(self.theme.accent)
+                    .fg(self.theme.border)
                     .add_modifier(Modifier::BOLD),
             )
         }
@@ -1894,9 +1899,27 @@ impl TuiState {
 
         let sh = 8u16;
         let rest = area.height.saturating_sub(sh);
-        let eh = if rest >= 12 { 7u16 } else { 0u16 };
-        let tph = if rest.saturating_sub(eh) >= 13 { 8u16 } else { 0u16 };
+        let todos: Vec<TodoItem> = self
+            .todos
+            .lock()
+            .map(|v| v.clone())
+            .unwrap_or_default();
+        let plh = if !todos.is_empty() && rest >= 12 {
+            (todos.len().min(5) as u16) + 2
+        } else {
+            0u16
+        };
+        let rest_after_plan = rest.saturating_sub(plh);
+        let eh = if rest_after_plan >= 12 { 7u16 } else { 0u16 };
+        let tph = if rest_after_plan.saturating_sub(eh) >= 13 {
+            8u16
+        } else {
+            0u16
+        };
         let mut constraints = vec![Constraint::Length(sh)];
+        if plh > 0 {
+            constraints.push(Constraint::Length(plh));
+        }
         if eh > 0 {
             constraints.push(Constraint::Length(eh));
         }
@@ -1959,13 +1982,66 @@ impl TuiState {
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
                     .border_style(b_st)
-                    .title(Span::styled(" session ", head)),
+                    .title(sidebar_title("session".to_owned(), b_st, head)),
             ),
             panels[p_idx],
         );
         p_idx += 1;
 
-        // 2. engine box (real gen t/s + sparkline, prefill t/s, ctx bar, last call)
+        // 1b. plan box (live `todo` items: ┤ plan · N open of M ├)
+        if plh > 0 {
+            let open_n = todos.iter().filter(|t| t.status.is_open()).count();
+            let total_n = todos.len();
+            let plan_lines: Vec<Line<'static>> = todos
+                .iter()
+                .take(5)
+                .map(|item| {
+                    let (glyph, g_st, txt_st) = match item.status {
+                        TodoStatus::InProgress => (
+                            "▸",
+                            Style::default().fg(th.hot).add_modifier(Modifier::BOLD),
+                            Style::default().fg(th.text).add_modifier(Modifier::BOLD),
+                        ),
+                        TodoStatus::Pending => (
+                            "○",
+                            Style::default().fg(th.muted),
+                            Style::default().fg(th.muted),
+                        ),
+                        TodoStatus::Done => (
+                            "✓",
+                            Style::default().fg(th.ok),
+                            Style::default().fg(th.dim),
+                        ),
+                        TodoStatus::Dropped => (
+                            "×",
+                            Style::default().fg(th.dim),
+                            Style::default().fg(th.dim),
+                        ),
+                    };
+                    Line::from(vec![
+                        Span::styled(format!(" {glyph} "), g_st),
+                        Span::styled(clip_chars(&item.content, 27), txt_st),
+                    ])
+                })
+                .collect();
+            frame.render_widget(
+                Paragraph::new(plan_lines).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(b_st)
+                        .title(sidebar_title(
+                            format!("plan · {open_n} open of {total_n}"),
+                            b_st,
+                            head,
+                        )),
+                ),
+                panels[p_idx],
+            );
+            p_idx += 1;
+        }
+
+        // 2. engine box (real gen t/s + multicolor sparkline, prefill t/s, gradient ctx bar, last call)
         if eh > 0 {
             let m = &self.last_metrics;
             let engine_lines = if self.calls_total == 0 {
@@ -1976,23 +2052,7 @@ impl TuiState {
                 } else {
                     "—".to_owned()
                 };
-                let spark = if self.tps_hist.is_empty() {
-                    String::new()
-                } else {
-                    let mx = self.tps_hist.iter().copied().fold(0.0_f64, f64::max);
-                    let start = self.tps_hist.len().saturating_sub(10);
-                    self.tps_hist[start..]
-                        .iter()
-                        .map(|&v| {
-                            let lvl = if mx > 0.0 {
-                                ((v / mx) * 7.0 + 0.5).clamp(0.0, 7.0) as usize
-                            } else {
-                                0
-                            };
-                            SPARK[lvl]
-                        })
-                        .collect()
-                };
+                let spark = sparkline_spans(&self.tps_hist, th);
                 let prefill_txt = if m.pp_tps > 0.0 {
                     format!("{:.1} t/s", m.pp_tps)
                 } else {
@@ -2003,19 +2063,10 @@ impl TuiState {
                     let pct = (frac * 100.0 + 0.5) as u64;
                     let bw = 12usize;
                     let filled = (frac * bw as f64 + 0.5).clamp(0.0, bw as f64) as usize;
-                    let bar_col = if pct >= 85 {
-                        th.err
-                    } else if pct >= 60 {
-                        th.warn
-                    } else {
-                        th.ok
-                    };
-                    Line::from(vec![
-                        Span::styled(" ctx     ", lab),
-                        Span::styled("▰".repeat(filled), Style::default().fg(bar_col)),
-                        Span::styled("▱".repeat(bw - filled), Style::default().fg(th.dim)),
-                        Span::styled(format!(" {pct}%"), val),
-                    ])
+                    let mut spans = vec![Span::styled(" ctx     ", lab)];
+                    spans.extend(gradient_bar_spans(filled, bw, th));
+                    spans.push(Span::styled(format!(" {pct}%"), val));
+                    Line::from(spans)
                 } else {
                     s_row("ctx", format!("{} tok", fmt_tok(m.prompt_tokens)), val)
                 };
@@ -2041,13 +2092,14 @@ impl TuiState {
                     format!("{} tok · {}", fmt_tok(m.completion_tokens), fmt_ms(m.latency_ms))
                 };
                 let gen_pad = 12usize.saturating_sub(gen_txt.len());
+                let mut gen_spans = vec![
+                    Span::styled(" gen     ", lab),
+                    Span::styled(gen_txt, val),
+                    Span::raw(" ".repeat(gen_pad)),
+                ];
+                gen_spans.extend(spark);
                 vec![
-                    Line::from(vec![
-                        Span::styled(" gen     ", lab),
-                        Span::styled(gen_txt, val),
-                        Span::raw(" ".repeat(gen_pad)),
-                        Span::styled(spark, Style::default().fg(th.gold)),
-                    ]),
+                    Line::from(gen_spans),
                     s_row("prefill", prefill_txt, val),
                     ctx_line,
                     ctx_sub,
@@ -2060,7 +2112,7 @@ impl TuiState {
                         .borders(Borders::ALL)
                         .border_type(BorderType::Rounded)
                         .border_style(b_st)
-                        .title(Span::styled(" engine ", head)),
+                        .title(sidebar_title("engine".to_owned(), b_st, head)),
                 ),
                 panels[p_idx],
             );
@@ -2079,13 +2131,6 @@ impl TuiState {
             let frac = ((est as f64) / (rebase_at.max(1) as f64)).clamp(0.0, 1.0);
             let bw = 10usize;
             let filled = (frac * bw as f64 + 0.5).clamp(0.0, bw as f64) as usize;
-            let win_col = if frac >= 0.85 {
-                th.err
-            } else if frac >= 0.6 {
-                th.warn
-            } else {
-                th.ok
-            };
             let (reuse_txt, reuse_st) = if m.prompt_tokens > 0 {
                 let pct = ((m.cached_tokens as f64) * 100.0 / (m.prompt_tokens as f64) + 0.5) as u64;
                 let col = if pct >= 90 {
@@ -2108,13 +2153,14 @@ impl TuiState {
                 None if self.maze_ready => format!("● ok · {learn_rec} rec"),
                 None => format!("○ down · {learn_rec} rec"),
             };
+            let mut win_spans = vec![Span::styled(" window  ", lab)];
+            win_spans.extend(gradient_bar_spans(filled, bw, th));
+            win_spans.push(Span::styled(
+                format!(" {}/{}", fmt_tok(est), fmt_tok(rebase_at)),
+                mut_st,
+            ));
             let tape_lines = vec![
-                Line::from(vec![
-                    Span::styled(" window  ", lab),
-                    Span::styled("▰".repeat(filled), Style::default().fg(win_col)),
-                    Span::styled("▱".repeat(bw - filled), Style::default().fg(th.dim)),
-                    Span::styled(format!(" {}/{}", fmt_tok(est), fmt_tok(rebase_at)), mut_st),
-                ]),
+                Line::from(win_spans),
                 s_row("reuse", reuse_txt, reuse_st),
                 s_row(
                     "history",
@@ -2139,7 +2185,11 @@ impl TuiState {
                         .borders(Borders::ALL)
                         .border_type(BorderType::Rounded)
                         .border_style(b_st)
-                        .title(Span::styled(format!(" tape · epoch {} ", self.epoch), head)),
+                        .title(sidebar_title(
+                            format!("tape · epoch {}", self.epoch),
+                            b_st,
+                            head,
+                        )),
                 ),
                 panels[p_idx],
             );
@@ -2162,6 +2212,7 @@ impl TuiState {
             }
             tool_lines.push(Line::from(Span::styled("   no calls yet", mut_st)));
         } else {
+            let inner_w = tools_area.width.saturating_sub(2) as usize;
             for (name, ok, ms) in self
                 .recent_tools
                 .iter()
@@ -2169,10 +2220,18 @@ impl TuiState {
                 .take(tools_area.height.saturating_sub(2) as usize)
             {
                 let (glyph, col) = if *ok { ("✓", th.ok) } else { ("✗", th.err) };
-                let ms_str = fmt_ms(*ms);
+                let ms_str = if *ms == 0 {
+                    "<1ms".to_owned()
+                } else {
+                    fmt_ms(*ms)
+                };
+                let max_name = inner_w.saturating_sub(ms_str.len() + 4).max(8);
+                let shown = clip_chars(name, max_name);
+                let gap = inner_w.saturating_sub(3 + UnicodeWidthStr::width(shown.as_str()) + ms_str.len());
                 tool_lines.push(Line::from(vec![
                     Span::styled(format!(" {glyph} "), Style::default().fg(col)),
-                    Span::styled(format!("{:<18}", clip_chars(name, 18)), val),
+                    Span::styled(shown, val),
+                    Span::raw(" ".repeat(gap)),
                     Span::styled(ms_str, mut_st),
                 ]));
             }
@@ -2183,7 +2242,11 @@ impl TuiState {
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
                     .border_style(b_st)
-                    .title(Span::styled(format!(" tools · {} ", self.tool_list.len()), head)),
+                    .title(sidebar_title(
+                        format!("tools · {}", self.tool_list.len()),
+                        b_st,
+                        head,
+                    )),
             ),
             tools_area,
         );
@@ -3219,8 +3282,75 @@ fn summarize_tool_result(name: &str, ok: bool, raw: &str) -> String {
             let iters = v.get("iterations").and_then(Value::as_u64).unwrap_or(0);
             format!("{status} ({iters} turns)")
         }
+        "todo" => {
+            let open = v.get("open").and_then(Value::as_u64).unwrap_or(0);
+            let total = v.get("total").and_then(Value::as_u64).unwrap_or(0);
+            format!("{open} open of {total}")
+        }
         _ => clip_chars(raw, 160),
     }
+}
+
+fn sidebar_title(label: String, b_st: Style, head: Style) -> Line<'static> {
+    Line::from(vec![
+        Span::styled("┤ ", b_st),
+        Span::styled(label, head),
+        Span::styled(" ├", b_st),
+    ])
+}
+
+fn gradient_bar_spans(filled: usize, total: usize, th: &Theme) -> Vec<Span<'static>> {
+    let mint = Color::Rgb(0x44, 0xEE, 0x99);
+    let lime = Color::Rgb(0xAA, 0xEE, 0x55);
+    let amber = Color::Rgb(0xFF, 0xAA, 0x33);
+    let coral = Color::Rgb(0xFF, 0x55, 0x66);
+    let mut spans = Vec::with_capacity(total);
+    let denom = total.saturating_sub(1).max(1) as f32;
+    for i in 0..total {
+        if i < filled {
+            let t = i as f32 / denom;
+            let col = if t < 0.35 {
+                lerp_rgb(mint, lime, t / 0.35)
+            } else if t < 0.72 {
+                lerp_rgb(lime, amber, (t - 0.35) / 0.37)
+            } else {
+                lerp_rgb(amber, coral, (t - 0.72) / 0.28)
+            };
+            spans.push(Span::styled("▰", Style::default().fg(col)));
+        } else {
+            spans.push(Span::styled("▱", Style::default().fg(th.dim)));
+        }
+    }
+    spans
+}
+
+fn sparkline_spans(hist: &[f64], th: &Theme) -> Vec<Span<'static>> {
+    if hist.is_empty() {
+        return Vec::new();
+    }
+    let mx = hist.iter().copied().fold(0.0_f64, f64::max);
+    let start = hist.len().saturating_sub(10);
+    let slice = &hist[start..];
+    let orange = Color::Rgb(0xFF, 0x8C, 0x42);
+    let denom = slice.len().saturating_sub(1).max(1) as f32;
+    slice
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            let lvl = if mx > 0.0 {
+                ((v / mx) * 7.0 + 0.5).clamp(0.0, 7.0) as usize
+            } else {
+                0
+            };
+            let t = i as f32 / denom;
+            let col = if t < 0.5 {
+                lerp_rgb(th.gold, orange, t * 2.0)
+            } else {
+                lerp_rgb(orange, th.hot, (t - 0.5) * 2.0)
+            };
+            Span::styled(SPARK[lvl].to_string(), Style::default().fg(col))
+        })
+        .collect()
 }
 
 fn build_subagent_tile_parts(
@@ -4254,6 +4384,7 @@ fn handle_key(
                         }
                         Some("clear") => {
                             state.active_plan = None;
+                            state.todos.lock().unwrap_or_else(|p| p.into_inner()).clear();
                             state.entries.push(Entry::Notice("cleared active plan".to_owned()));
                         }
                         Some(raw) => {
@@ -4656,7 +4787,7 @@ fn start_user_turn(state: &mut TuiState, prompt: String, cmd_tx: &mpsc::Sender<U
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::new_subagent_store;
+    use crate::app::{new_subagent_store, new_todo_store};
 
     #[test]
     fn input_handles_multibyte_utf8_cursor_edits() {
@@ -4782,6 +4913,7 @@ mod tests {
             cron_jobs: 0,
             read_only: false,
             subagents: new_subagent_store(),
+            todos: new_todo_store(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -4876,6 +5008,7 @@ mod tests {
             cron_jobs: 0,
             read_only: false,
             subagents: new_subagent_store(),
+            todos: new_todo_store(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -5003,6 +5136,7 @@ mod tests {
             cron_jobs: 0,
             read_only: false,
             subagents: new_subagent_store(),
+            todos: new_todo_store(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -5096,6 +5230,7 @@ mod tests {
             cron_jobs: 0,
             read_only: false,
             subagents: new_subagent_store(),
+            todos: new_todo_store(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -5137,6 +5272,7 @@ mod tests {
             cron_jobs: 0,
             read_only: false,
             subagents: new_subagent_store(),
+            todos: new_todo_store(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -5196,6 +5332,7 @@ mod tests {
             cron_jobs: 0,
             read_only: false,
             subagents: new_subagent_store(),
+            todos: new_todo_store(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -5256,6 +5393,7 @@ mod tests {
             cron_jobs: 0,
             read_only: false,
             subagents: new_subagent_store(),
+            todos: new_todo_store(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -5323,6 +5461,7 @@ mod tests {
             cron_jobs: 0,
             read_only: false,
             subagents: new_subagent_store(),
+            todos: new_todo_store(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -5440,6 +5579,7 @@ mod tests {
             cron_jobs: 0,
             read_only: false,
             subagents: new_subagent_store(),
+            todos: new_todo_store(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -5509,5 +5649,26 @@ mod tests {
         assert_eq!(summary, "1 memory: #74592 auto:turn:1798411366");
         assert!(!summary.contains("=== USER ==="));
         assert!(!summary.contains("{\"count\""));
+    }
+
+    #[test]
+    fn sidebar_helpers_render_multicolor_sparkline_gradient_and_todo_summary() {
+        let th = Skin::Neural.theme();
+        let spark = sparkline_spans(&[20.0, 30.0, 38.0, 28.0, 42.0], &th);
+        assert_eq!(spark.len(), 5);
+        let spark_colors: std::collections::HashSet<Color> =
+            spark.iter().filter_map(|s| s.style.fg).collect();
+        assert!(spark_colors.len() >= 3, "expected multicolor sparkline, got {spark_colors:?}");
+
+        let bar = gradient_bar_spans(6, 10, &th);
+        assert_eq!(bar.len(), 10);
+        let bar_colors: std::collections::HashSet<Color> =
+            bar[..6].iter().filter_map(|s| s.style.fg).collect();
+        assert!(bar_colors.len() >= 3, "expected gradient ctx/window bar, got {bar_colors:?}");
+
+        assert_eq!(
+            summarize_tool_result("todo", true, r#"{"open":4,"total":4,"items":[]}"#),
+            "4 open of 4"
+        );
     }
 }

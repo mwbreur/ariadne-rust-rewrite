@@ -324,7 +324,7 @@ pub struct Theme {
     pub user: Color,
 }
 
-fn lerp_rgb(a: Color, b: Color, t: f32) -> Color {
+pub fn lerp_rgb(a: Color, b: Color, t: f32) -> Color {
     match (a, b) {
         (Color::Rgb(r0, g0, b0), Color::Rgb(r1, g1, b1)) => {
             let mix = |x: u8, y: u8| -> u8 {
@@ -367,9 +367,13 @@ pub fn tri_gradient_spans(
 
 #[derive(Clone, Copy)]
 enum Lang {
-    Slash, // rust, cpp, c, js, ts
-    Hash,  // python, sh, bash, ps1, yaml, toml
+    Slash,  // rust, cpp, c, js, ts, go
+    Hash,   // python, sh, bash, ps1
+    Config, // yaml, yml, toml
     Json,
+    Sql,
+    Markup, // html, xml, svg, css, scss
+    Diff,   // diff, patch
     Plain,
 }
 
@@ -418,8 +422,28 @@ fn classify_lang(raw: &str) -> (Lang, &'static [&'static str]) {
                 "false", "param", "foreach",
             ],
         ),
-        "yaml" | "yml" | "toml" => (Lang::Hash, &["true", "false", "null"]),
+        "go" | "golang" => (
+            Lang::Slash,
+            &[
+                "func", "package", "import", "type", "struct", "interface", "map", "chan", "go",
+                "defer", "select", "case", "default", "switch", "if", "else", "for", "range",
+                "return", "var", "const", "nil", "true", "false", "make", "len", "append", "err",
+            ],
+        ),
+        "yaml" | "yml" | "toml" => (Lang::Config, &["true", "false", "null"]),
         "json" | "jsonc" => (Lang::Json, &["true", "false", "null"]),
+        "sql" | "postgres" | "postgresql" | "sqlite" | "mysql" => (
+            Lang::Sql,
+            &[
+                "select", "from", "where", "insert", "into", "values", "update", "set", "delete",
+                "create", "table", "drop", "alter", "index", "join", "left", "right", "inner",
+                "outer", "on", "group", "by", "order", "limit", "offset", "as", "and", "or", "not",
+                "null", "is", "in", "like", "distinct", "having", "union", "with", "case", "when",
+                "then", "else", "end", "primary", "key", "foreign", "references", "true", "false",
+            ],
+        ),
+        "html" | "xml" | "svg" | "css" | "scss" => (Lang::Markup, &[]),
+        "diff" | "patch" => (Lang::Diff, &[]),
         _ => (Lang::Plain, &[]),
     }
 }
@@ -430,6 +454,27 @@ pub fn highlight_code_line(lang_raw: &str, line: &str, theme: &Theme) -> Vec<Spa
     let (kind, keywords) = classify_lang(lang_raw);
     if matches!(kind, Lang::Plain) {
         return vec![Span::styled(line.to_owned(), base)];
+    }
+
+    if matches!(kind, Lang::Diff) {
+        let st = if line.starts_with("@@") {
+            Style::default()
+                .fg(theme.accent)
+                .bg(theme.code_bg)
+                .add_modifier(Modifier::BOLD)
+        } else if line.starts_with("+++") || line.starts_with("---") {
+            Style::default()
+                .fg(theme.muted)
+                .bg(theme.code_bg)
+                .add_modifier(Modifier::BOLD)
+        } else if line.starts_with('+') {
+            Style::default().fg(theme.ok).bg(theme.code_bg)
+        } else if line.starts_with('-') {
+            Style::default().fg(theme.err).bg(theme.code_bg)
+        } else {
+            base
+        };
+        return vec![Span::styled(line.to_owned(), st)];
     }
 
     let comment_st = Style::default()
@@ -447,14 +492,32 @@ pub fn highlight_code_line(lang_raw: &str, line: &str, theme: &Theme) -> Vec<Spa
     let mut spans = Vec::new();
     let bytes = line.as_bytes();
     let mut i = 0;
+    let mut saw_config_key = false;
 
     while i < bytes.len() {
         // Line comments
         if (matches!(kind, Lang::Slash) && line[i..].starts_with("//"))
-            || (matches!(kind, Lang::Hash) && bytes[i] == b'#')
+            || (matches!(kind, Lang::Hash | Lang::Config) && bytes[i] == b'#')
+            || (matches!(kind, Lang::Sql) && line[i..].starts_with("--"))
         {
             spans.push(Span::styled(line[i..].to_owned(), comment_st));
             break;
+        }
+
+        // HTML/XML tag names (`<tag` / `</tag`)
+        if matches!(kind, Lang::Markup) && bytes[i] == b'<' {
+            let start = i;
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'/' {
+                i += 1;
+            }
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+            spans.push(Span::styled(line[start..i].to_owned(), kw_st));
+            continue;
         }
 
         // Strings ("..." or '...')
@@ -489,18 +552,36 @@ pub fn highlight_code_line(lang_raw: &str, line: &str, theme: &Theme) -> Vec<Spa
             continue;
         }
 
-        // Identifiers / keywords / capitalized types
+        // Identifiers / keywords / keys / capitalized types
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+            {
                 i += 1;
             }
             let word = &line[start..i];
-            let st = if keywords.contains(&word) {
+            let next_non_ws = line[i..].trim_start().as_bytes().first().copied();
+            let is_config_key = matches!(kind, Lang::Config)
+                && !saw_config_key
+                && matches!(next_non_ws, Some(b':') | Some(b'='));
+            if is_config_key {
+                saw_config_key = true;
+            }
+            let is_kw = if matches!(kind, Lang::Sql) {
+                let lower = word.to_ascii_lowercase();
+                keywords.contains(&lower.as_str())
+            } else {
+                keywords.contains(&word)
+            };
+            let st = if is_kw {
                 kw_st
-            } else if !matches!(kind, Lang::Json)
-                && word.len() > 1
-                && word.as_bytes()[0].is_ascii_uppercase()
+            } else if is_config_key
+                || (matches!(kind, Lang::Markup)
+                    && matches!(next_non_ws, Some(b'=') | Some(b':')))
+                || (!matches!(kind, Lang::Json | Lang::Config | Lang::Sql)
+                    && word.len() > 1
+                    && word.as_bytes()[0].is_ascii_uppercase())
             {
                 ty_st
             } else {
@@ -1082,5 +1163,29 @@ fn main() {}
                 assert!(line.ends_with('│'), "broken right border: {line:?}");
             }
         }
+    }
+
+    #[test]
+    fn highlights_go_sql_yaml_and_diff_grammars() {
+        let th = Skin::Neural.theme();
+
+        let go_spans = highlight_code_line("go", "func main() { return nil }", &th);
+        assert!(go_spans.iter().any(|s| s.content == "func" && s.style.fg == Some(th.kw)));
+        assert!(go_spans.iter().any(|s| s.content == "nil" && s.style.fg == Some(th.kw)));
+
+        let sql_spans = highlight_code_line("sql", "SELECT id FROM users -- note", &th);
+        assert!(sql_spans.iter().any(|s| s.content == "SELECT" && s.style.fg == Some(th.kw)));
+        assert!(sql_spans.iter().any(|s| s.content == "-- note" && s.style.fg == Some(th.comment)));
+
+        let yaml_spans = highlight_code_line("yaml", "model_name: true # ok", &th);
+        assert!(yaml_spans.iter().any(|s| s.content == "model_name" && s.style.fg == Some(th.ty)));
+        assert!(yaml_spans.iter().any(|s| s.content == "true" && s.style.fg == Some(th.kw)));
+
+        let diff_add = highlight_code_line("diff", "+added line", &th);
+        assert_eq!(diff_add[0].style.fg, Some(th.ok));
+        let diff_del = highlight_code_line("diff", "-removed line", &th);
+        assert_eq!(diff_del[0].style.fg, Some(th.err));
+        let diff_hunk = highlight_code_line("diff", "@@ -1,2 +1,2 @@", &th);
+        assert_eq!(diff_hunk[0].style.fg, Some(th.accent));
     }
 }
