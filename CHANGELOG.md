@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.12] - 2026-12-28
+
+### Changed
+- **Upstream `mazemaker` recall card layout**: rendered aligned single-line color-coded rows (`◆`/`~`/`≡`/`↳` kind glyph, gold `#id`, fixed-width magenta label, muted similarity score, single-line clipped snippet) with `N recalled · X.Xs` header; bumped auto-recall `limit` to `5` and increased `mem_max_rows` (`5`/`10`/`24`).
+
+### Fixed
+- **Word-boundary wrapping**: upgraded `wrap_spans_to_width` to break at whitespace boundaries rather than splitting words/URLs mid-word across chat boxes (169 workspace tests).
+
 ## [1.3.11] - 2026-12-28
 
 ### Added

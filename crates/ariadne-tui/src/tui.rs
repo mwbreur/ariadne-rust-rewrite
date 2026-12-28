@@ -331,6 +331,23 @@ fn clock_hhmmss() -> String {
     format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MazeRowKind {
+    Curated,
+    Thought,
+    Turn,
+    Linked,
+}
+
+#[derive(Debug, Clone)]
+struct MazeRow {
+    kind: MazeRowKind,
+    id: Option<i64>,
+    label: String,
+    score: Option<f64>,
+    snippet: String,
+}
+
 enum Entry {
     Welcome,
     User { text: String, clock: String },
@@ -344,6 +361,8 @@ enum Entry {
     Memory {
         chars: usize,
         text: String,
+        rows: Vec<MazeRow>,
+        ms: u64,
     },
     Notice(String),
     Error(String),
@@ -1031,7 +1050,7 @@ impl TuiState {
                         out.push('\n');
                     }
                 }
-                Entry::Memory { chars, text } => {
+                Entry::Memory { chars, text, .. } => {
                     out.push_str(&format!("> *MazeMaker ({chars} chars):* {text}\n\n"));
                 }
                 Entry::Notice(t) => out.push_str(&format!("*{t}*\n\n")),
@@ -1149,8 +1168,13 @@ impl TuiState {
                 self.last_metrics = m;
             }
             AgentEvent::MemoryRecalled { chars, summary } => {
+                let rows = parse_maze_rows(&summary);
                 let text = format_maze_memories(&summary).unwrap_or(summary);
-                self.entries.push(Entry::Memory { chars, text });
+                let ms = self
+                    .busy_since
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(0);
+                self.entries.push(Entry::Memory { chars, text, rows, ms });
             }
             AgentEvent::Steered(prompts) => {
                 let n = prompts.len();
@@ -1330,9 +1354,9 @@ impl TuiState {
             Verbosity::Verbose => 24,
         };
         let mem_max_rows = match self.verbosity {
-            Verbosity::Minimal => 4,
-            Verbosity::Normal => 8,
-            Verbosity::Verbose => 20,
+            Verbosity::Minimal => 5,
+            Verbosity::Normal => 10,
+            Verbosity::Verbose => 24,
         };
         for (entry_idx, entry) in self.entries.iter().enumerate() {
             let (badge_g, badge_st) = self.copy_badge((entry_idx, None));
@@ -1726,12 +1750,25 @@ impl TuiState {
                     )));
                     lines.push(Line::raw(""));
                 }
-                Entry::Memory { chars, text } => {
+                Entry::Memory {
+                    chars,
+                    text,
+                    rows,
+                    ms,
+                } => {
                     let b_st = Style::default().fg(th.dim);
                     let inner_w = box_w.saturating_sub(4).max(1);
                     let head = "◈ mazemaker";
                     let head_w = UnicodeWidthStr::width(head);
-                    let meta = format!("{} chars", fmt_tok(*chars as u64));
+                    let meta = if !rows.is_empty() {
+                        if *ms > 0 {
+                            format!("{} recalled · {}", rows.len(), fmt_ms(*ms))
+                        } else {
+                            format!("{} recalled", rows.len())
+                        }
+                    } else {
+                        format!("{} chars", fmt_tok(*chars as u64))
+                    };
                     let meta_w = UnicodeWidthStr::width(meta.as_str());
                     let mut hdr = vec![
                         Span::styled("╭─┤ ", b_st),
@@ -1753,39 +1790,111 @@ impl TuiState {
                     let hdr_line = lines.len();
                     lines.push(Line::from(hdr));
                     raw_hits.push((hdr_line, box_w.saturating_sub(badge_w), CopyTarget::Entry(entry_idx)));
-                    let display_text = format_maze_memories(text).unwrap_or_else(|| text.clone());
-                    let mut mem_rows = Vec::new();
-                    for part in display_text.split('\n') {
-                        for pair in wrap_spans_to_width(
-                            vec![Span::styled(part.to_owned(), Style::default().fg(th.text))],
-                            inner_w,
-                        ) {
-                            mem_rows.push(pair);
+
+                    if !rows.is_empty() && self.verbosity != Verbosity::Verbose {
+                        let label_col = 24usize.min(inner_w / 3);
+                        let hidden = rows.len().saturating_sub(mem_max_rows);
+                        for row in rows.iter().take(mem_max_rows) {
+                            let (glyph, g_col) = match row.kind {
+                                MazeRowKind::Curated => ("◆ ", th.gold),
+                                MazeRowKind::Thought => ("~ ", th.label),
+                                MazeRowKind::Turn => ("≡ ", th.accent),
+                                MazeRowKind::Linked => ("↳ ", th.hot),
+                            };
+                            let id_str = row
+                                .id
+                                .map(|i| format!("#{i} "))
+                                .unwrap_or_default();
+                            let score_str = row
+                                .score
+                                .map(|sc| format!(" {sc:.2} "))
+                                .unwrap_or_else(|| " ".to_owned());
+
+                            let mut row_spans = vec![
+                                Span::styled("│ ", b_st),
+                                Span::styled(glyph, Style::default().fg(g_col)),
+                            ];
+                            let mut used = UnicodeWidthStr::width(glyph);
+                            if !id_str.is_empty() && used + UnicodeWidthStr::width(id_str.as_str()) <= inner_w {
+                                used += UnicodeWidthStr::width(id_str.as_str());
+                                row_spans.push(Span::styled(id_str, Style::default().fg(th.gold)));
+                            }
+                            if label_col > 0 && used + label_col <= inner_w {
+                                let lbl = clip_to_display_width(&row.label, label_col);
+                                let lbl_w = UnicodeWidthStr::width(lbl.as_str());
+                                let l_pad = label_col.saturating_sub(lbl_w);
+                                row_spans.push(Span::styled(lbl, Style::default().fg(th.label)));
+                                if l_pad > 0 {
+                                    row_spans.push(Span::raw(" ".repeat(l_pad)));
+                                }
+                                used += label_col;
+                            }
+                            let score_w = UnicodeWidthStr::width(score_str.as_str());
+                            if used + score_w <= inner_w {
+                                row_spans.push(Span::styled(score_str, Style::default().fg(th.muted)));
+                                used += score_w;
+                            }
+                            let rem = inner_w.saturating_sub(used);
+                            let snip = clip_to_display_width(&row.snippet, rem);
+                            let snip_w = UnicodeWidthStr::width(snip.as_str());
+                            row_spans.push(Span::styled(snip, Style::default().fg(th.text)));
+                            used += snip_w;
+                            let pad = inner_w.saturating_sub(used);
+                            if pad > 0 {
+                                row_spans.push(Span::raw(" ".repeat(pad)));
+                            }
+                            row_spans.push(Span::styled(" │", b_st));
+                            lines.push(Line::from(row_spans));
                         }
-                    }
-                    let hidden = mem_rows.len().saturating_sub(mem_max_rows);
-                    for (mut row_spans, row_w) in mem_rows.into_iter().take(mem_max_rows) {
-                        let pad = inner_w.saturating_sub(row_w);
-                        row_spans.insert(0, Span::styled("│ ", b_st));
-                        if pad > 0 {
-                            row_spans.push(Span::raw(" ".repeat(pad)));
+                        if hidden > 0 {
+                            let note = format!("… +{hidden} more · /verbose on");
+                            let nw = UnicodeWidthStr::width(note.as_str());
+                            let pad = inner_w.saturating_sub(nw);
+                            let mut spans = vec![
+                                Span::styled("│ ", b_st),
+                                Span::styled(note, Style::default().fg(th.muted)),
+                            ];
+                            if pad > 0 {
+                                spans.push(Span::raw(" ".repeat(pad)));
+                            }
+                            spans.push(Span::styled(" │", b_st));
+                            lines.push(Line::from(spans));
                         }
-                        row_spans.push(Span::styled(" │", b_st));
-                        lines.push(Line::from(row_spans));
-                    }
-                    if hidden > 0 {
-                        let note = format!("… +{hidden} more · /verbose on");
-                        let nw = UnicodeWidthStr::width(note.as_str());
-                        let pad = inner_w.saturating_sub(nw);
-                        let mut spans = vec![
-                            Span::styled("│ ", b_st),
-                            Span::styled(note, Style::default().fg(th.muted)),
-                        ];
-                        if pad > 0 {
-                            spans.push(Span::raw(" ".repeat(pad)));
+                    } else {
+                        let display_text = format_maze_memories(text).unwrap_or_else(|| text.clone());
+                        let mut mem_rows = Vec::new();
+                        for part in display_text.split('\n') {
+                            for pair in wrap_spans_to_width(
+                                vec![Span::styled(part.to_owned(), Style::default().fg(th.text))],
+                                inner_w,
+                            ) {
+                                mem_rows.push(pair);
+                            }
                         }
-                        spans.push(Span::styled(" │", b_st));
-                        lines.push(Line::from(spans));
+                        let hidden = mem_rows.len().saturating_sub(mem_max_rows);
+                        for (mut row_spans, row_w) in mem_rows.into_iter().take(mem_max_rows) {
+                            let pad = inner_w.saturating_sub(row_w);
+                            row_spans.insert(0, Span::styled("│ ", b_st));
+                            if pad > 0 {
+                                row_spans.push(Span::raw(" ".repeat(pad)));
+                            }
+                            row_spans.push(Span::styled(" │", b_st));
+                            lines.push(Line::from(row_spans));
+                        }
+                        if hidden > 0 {
+                            let note = format!("… +{hidden} more · /verbose on");
+                            let nw = UnicodeWidthStr::width(note.as_str());
+                            let pad = inner_w.saturating_sub(nw);
+                            let mut spans = vec![
+                                Span::styled("│ ", b_st),
+                                Span::styled(note, Style::default().fg(th.muted)),
+                            ];
+                            if pad > 0 {
+                                spans.push(Span::raw(" ".repeat(pad)));
+                            }
+                            spans.push(Span::styled(" │", b_st));
+                            lines.push(Line::from(spans));
+                        }
                     }
                     lines.push(Line::from(Span::styled(
                         format!("╰{}╯", "─".repeat(box_w.saturating_sub(2))),
@@ -3098,16 +3207,20 @@ fn split_session_header(content: &str) -> (Option<String>, &str) {
     (stamp, rest.trim_start())
 }
 
-fn format_maze_memories(raw: &str) -> Option<String> {
-    let val: Value = serde_json::from_str(raw.trim()).ok()?;
-    let items: &[Value] = match &val {
-        Value::Array(arr) => arr.as_slice(),
+fn parse_maze_rows(raw: &str) -> Vec<MazeRow> {
+    let Ok(val) = serde_json::from_str::<Value>(raw.trim()) else {
+        return Vec::new();
+    };
+    let Some(items) = (match &val {
+        Value::Array(arr) => Some(arr.as_slice()),
         Value::Object(map) => map
             .get("memories")
             .or_else(|| map.get("results"))
             .and_then(Value::as_array)
-            .map(Vec::as_slice)?,
-        _ => return None,
+            .map(Vec::as_slice),
+        _ => None,
+    }) else {
+        return Vec::new();
     };
 
     let mut rows = Vec::new();
@@ -3147,6 +3260,19 @@ fn format_maze_memories(raw: &str) -> Option<String> {
             (Some(l), _) => l.to_owned(),
             (None, _) => String::new(),
         };
+        let kind = if raw_label.is_some_and(|l| l.starts_with("auto:reasoning:")) {
+            MazeRowKind::Thought
+        } else if raw_label.is_some_and(|l| l.starts_with("auto:turn:")) {
+            MazeRowKind::Turn
+        } else if obj.get("linked").and_then(Value::as_bool) == Some(true) {
+            MazeRowKind::Linked
+        } else {
+            MazeRowKind::Curated
+        };
+        let score = obj
+            .get("similarity")
+            .or_else(|| obj.get("score"))
+            .and_then(Value::as_f64);
 
         let body = if let Some(after_u) = body_src.strip_prefix("=== USER ===") {
             if let Some((user_part, asst_part)) = after_u.split_once("=== ASSISTANT ===") {
@@ -3166,29 +3292,72 @@ fn format_maze_memories(raw: &str) -> Option<String> {
         } else {
             collapse_ws(body_src)
         };
-        let body = clip_chars(&body, 220);
+        let snippet = clip_chars(&body, 220);
 
-        let mut head = Vec::new();
-        if let Some(i) = id {
-            head.push(format!("#{i}"));
-        }
-        if !label.is_empty() {
-            head.push(label);
-        }
-        let head_str = head.join(" ");
-        let line = match (head_str.is_empty(), body.is_empty()) {
-            (false, false) => format!("{head_str}  {body}"),
-            (false, true) => head_str,
-            (true, false) => body,
-            (true, true) => continue,
-        };
-        rows.push(line);
+        rows.push(MazeRow {
+            kind,
+            id,
+            label,
+            score,
+            snippet,
+        });
     }
-    if rows.is_empty() {
+    rows
+}
+
+fn format_maze_memories(raw: &str) -> Option<String> {
+    let parsed = parse_maze_rows(raw);
+    if parsed.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = parsed
+        .into_iter()
+        .filter_map(|row| {
+            let mut head = Vec::new();
+            if let Some(i) = row.id {
+                head.push(format!("#{i}"));
+            }
+            if !row.label.is_empty() {
+                head.push(row.label);
+            }
+            let head_str = head.join(" ");
+            match (head_str.is_empty(), row.snippet.is_empty()) {
+                (false, false) => Some(format!("{head_str}  {}", row.snippet)),
+                (false, true) => Some(head_str),
+                (true, false) => Some(row.snippet),
+                (true, true) => None,
+            }
+        })
+        .collect();
+    if lines.is_empty() {
         None
     } else {
-        Some(rows.join("\n"))
+        Some(lines.join("\n"))
     }
+}
+
+fn clip_to_display_width(s: &str, max_w: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+
+    if max_w == 0 {
+        return String::new();
+    }
+    if UnicodeWidthStr::width(s) <= max_w {
+        return s.to_owned();
+    }
+    let budget = max_w.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + cw > budget {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push('…');
+    out
 }
 
 fn summarize_tool_result(name: &str, ok: bool, raw: &str) -> String {
@@ -3485,31 +3654,71 @@ fn wrap_spans_to_width(spans: Vec<Span<'static>>, max_w: usize) -> Vec<(Vec<Span
     use unicode_width::UnicodeWidthChar;
 
     let cap = max_w.max(1);
-    let mut rows: Vec<(Vec<Span<'static>>, usize)> = Vec::new();
-    let mut cur_spans: Vec<Span<'static>> = Vec::new();
-    let mut cur_w = 0usize;
-
+    let mut flat: Vec<(char, Style, usize)> = Vec::new();
     for sp in spans {
-        let style = sp.style;
-        let mut buf = String::new();
         for ch in sp.content.chars() {
             let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-            if cur_w + cw > cap && cur_w > 0 {
-                if !buf.is_empty() {
-                    cur_spans.push(Span::styled(std::mem::take(&mut buf), style));
-                }
-                rows.push((std::mem::take(&mut cur_spans), cur_w));
-                cur_w = 0;
-            }
-            buf.push(ch);
-            cur_w += cw;
-        }
-        if !buf.is_empty() {
-            cur_spans.push(Span::styled(buf, style));
+            flat.push((ch, sp.style, cw));
         }
     }
-    if !cur_spans.is_empty() || rows.is_empty() {
-        rows.push((cur_spans, cur_w));
+    if flat.is_empty() {
+        return vec![(Vec::new(), 0)];
+    }
+
+    let mut rows: Vec<(Vec<Span<'static>>, usize)> = Vec::new();
+    let mut start = 0usize;
+    while start < flat.len() {
+        let mut end = start;
+        let mut w = 0usize;
+        while end < flat.len() {
+            let cw = flat[end].2;
+            if w + cw > cap && end > start {
+                break;
+            }
+            w += cw;
+            end += 1;
+        }
+        let (emit_end, next_start) = if end == flat.len() {
+            (end, end)
+        } else if let Some(ws_idx) = (start..end)
+            .rev()
+            .find(|&idx| flat[idx].0.is_whitespace())
+            .filter(|&idx| idx > start)
+        {
+            let mut trimmed_end = ws_idx;
+            while trimmed_end > start && flat[trimmed_end - 1].0.is_whitespace() {
+                trimmed_end -= 1;
+            }
+            let mut ns = ws_idx;
+            while ns < flat.len() && flat[ns].0.is_whitespace() {
+                ns += 1;
+            }
+            (trimmed_end, ns)
+        } else {
+            (end.max(start + 1), end.max(start + 1))
+        };
+
+        let mut row_spans: Vec<Span<'static>> = Vec::new();
+        let mut row_w = 0usize;
+        if emit_end > start {
+            let mut cur_style = flat[start].1;
+            let mut buf = String::new();
+            for &(ch, st, cw) in &flat[start..emit_end] {
+                if st != cur_style {
+                    if !buf.is_empty() {
+                        row_spans.push(Span::styled(std::mem::take(&mut buf), cur_style));
+                    }
+                    cur_style = st;
+                }
+                buf.push(ch);
+                row_w += cw;
+            }
+            if !buf.is_empty() {
+                row_spans.push(Span::styled(buf, cur_style));
+            }
+        }
+        rows.push((row_spans, row_w));
+        start = next_start;
     }
     rows
 }
@@ -4949,6 +5158,8 @@ mod tests {
         st.entries.push(Entry::Memory {
             chars: 120,
             text: "recalled fact: ports 8080/8765/9443".to_owned(),
+            rows: Vec::new(),
+            ms: 0,
         });
         st.entries.push(Entry::Assistant {
             text: "hello!\n\n```rust\nfn main() {}\n```".to_owned(),
@@ -5670,5 +5881,78 @@ mod tests {
             summarize_tool_result("todo", true, r#"{"open":4,"total":4,"items":[]}"#),
             "4 open of 4"
         );
+    }
+
+    #[test]
+    fn mazemaker_card_renders_single_line_aligned_rows_and_recalled_header() {
+        let raw = r#"[
+            {"id": 77035, "label": "bug:tui-topo-ascii-purity", "content": "NodeDeck TUI network-topology lines fixed 2026-12-28", "similarity": 0.51},
+            {"id": 69842, "label": "auto:reasoning:dd-1:1", "content": "session:dd-1 @ 2026-12-27T01:44:00Z\n\n=== REASONING ===\nNext switch builder to ASCII borders.", "similarity": 0.56},
+            {"id": 76769, "label": "auto:turn:1798448518", "content": "=== USER ===\nOk first make issues\n\n=== ASSISTANT ===\nPlan ready", "similarity": 0.50}
+        ]"#;
+        let info = RuntimeInfo {
+            desktop_ready: false,
+            maze_ready: true,
+            maze_client: None,
+            catalogue: Arc::new(Catalogue::empty()),
+            mcp_tools: 0,
+            cron_jobs: 0,
+            read_only: false,
+            subagents: new_subagent_store(),
+            todos: new_todo_store(),
+        };
+        let mut st = TuiState::new(
+            "m".to_owned(),
+            "http://x/v1".to_owned(),
+            String::new(),
+            info,
+            vec![],
+            None,
+            std::env::temp_dir().join("ariadne-tui-maze-row-sessions"),
+            std::env::temp_dir().join("ariadne-tui-maze-row-cron"),
+            std::env::temp_dir().join("ariadne-tui-maze-row-gateway"),
+            std::env::temp_dir().join("ariadne-tui-maze-row-history.txt"),
+            AriadneHome::new(std::env::temp_dir().join("ariadne-tui-maze-row-home")),
+            Config::default(),
+            None,
+            false,
+            102_400,
+        );
+        st.apply_agent_event(AgentEvent::MemoryRecalled {
+            chars: raw.len(),
+            summary: raw.to_owned(),
+        });
+        let (lines, _) = st.build_lines(110);
+        let rendered: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        assert!(rendered[0].contains("3 recalled"), "hdr={:?}", rendered[0]);
+        assert!(rendered.iter().any(|l| l.contains("◆ #77035") && l.contains("0.51")));
+        assert!(rendered.iter().any(|l| l.contains("~ #69842") && l.contains("0.56")));
+        assert!(rendered.iter().any(|l| l.contains("≡ #76769") && l.contains("0.50")));
+        for line in &lines {
+            if !line.spans.is_empty() {
+                assert_eq!(line.width(), 110, "width mismatch on {:?}", line.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn wrap_spans_prefers_word_boundaries_over_mid_word_splits() {
+        let rows = wrap_spans_to_width(
+            vec![Span::raw("check the headerstijl/hero-overlay and such")],
+            24,
+        );
+        let texts: Vec<String> = rows
+            .into_iter()
+            .map(|(spans, _)| spans.into_iter().map(|s| s.content.into_owned()).collect())
+            .collect();
+        assert_eq!(texts[0], "check the");
+        assert!(texts[1].contains("headerstijl/hero-overlay"), "got: {texts:?}");
+
+        let long_rows = wrap_spans_to_width(vec![Span::raw("abcdefghijkl")], 5);
+        let long_texts: Vec<String> = long_rows
+            .into_iter()
+            .map(|(spans, _)| spans.into_iter().map(|s| s.content.into_owned()).collect())
+            .collect();
+        assert_eq!(long_texts, vec!["abcde", "fghij", "kl"]);
     }
 }

@@ -1044,7 +1044,7 @@ pub fn build_agent(home: &AriadneHome, cfg: &Config) -> Result<(Agent, RuntimeIn
             if trimmed.chars().count() < 12 {
                 return None;
             }
-            match c.call_tool("mazemaker_recall", json!({ "query": trimmed, "limit": 3 })) {
+            match c.call_tool("mazemaker_recall", json!({ "query": trimmed, "limit": 5 })) {
                 Ok(text) if !text.trim().is_empty() && !text.contains("\"count\":0") => Some(text),
                 _ => None,
             }
