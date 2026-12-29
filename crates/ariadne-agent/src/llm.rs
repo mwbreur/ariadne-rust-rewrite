@@ -57,12 +57,40 @@ pub trait LlmClient: Send {
     fn set_reasoning_effort(&mut self, _effort: String) {}
 }
 
+/// Normalize a model name or GGUF path for display.
+///
+/// Strips directory prefixes and a trailing `.gguf` suffix only when `raw`
+/// looks like a local filesystem path, leaving slugs like
+/// `qwen/qwen3-coder:free` intact.
+pub fn clean_model_display_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let looks_like_path = trimmed.starts_with('/')
+        || trimmed.contains('\\')
+        || trimmed.to_ascii_lowercase().ends_with(".gguf");
+    if !looks_like_path {
+        return trimmed.to_owned();
+    }
+    let file = trimmed
+        .rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    if file.len() > 5 && file[file.len() - 5..].eq_ignore_ascii_case(".gguf") {
+        file[..file.len() - 5].to_owned()
+    } else {
+        file.to_owned()
+    }
+}
+
 /// Capabilities probed from llama.cpp / compatible `<root>/props`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServerProps {
     pub n_ctx: Option<u64>,
     pub vision: Option<bool>,
     pub total_slots: Option<u64>,
+    pub model_name: Option<String>,
 }
 
 pub fn parse_server_props(text: &str) -> Option<ServerProps> {
@@ -76,13 +104,20 @@ pub fn parse_server_props(text: &str) -> Option<ServerProps> {
         .or_else(|| v.get("vision"))
         .and_then(Value::as_bool);
     let total_slots = v.get("total_slots").and_then(Value::as_u64);
-    if n_ctx.is_none() && vision.is_none() && total_slots.is_none() {
+    let model_name = v
+        .get("model_alias")
+        .or_else(|| v.get("model_path"))
+        .and_then(Value::as_str)
+        .map(clean_model_display_name)
+        .filter(|s| !s.is_empty());
+    if n_ctx.is_none() && vision.is_none() && total_slots.is_none() && model_name.is_none() {
         return None;
     }
     Some(ServerProps {
         n_ctx,
         vision,
         total_slots,
+        model_name,
     })
 }
 
@@ -834,12 +869,37 @@ mod tests {
     #[test]
     fn parses_server_props_and_applies_request_options() {
         let props = parse_server_props(
-            r#"{"default_generation_settings":{"n_ctx":65536},"modalities":{"vision":false},"total_slots":4}"#,
+            r#"{"default_generation_settings":{"n_ctx":65536},"modalities":{"vision":false},"total_slots":4,"model_alias":"/home/user/models/qwen2.5-0.5b-instruct-q4_k_m.gguf"}"#,
         )
         .unwrap();
         assert_eq!(props.n_ctx, Some(65536));
         assert_eq!(props.vision, Some(false));
         assert_eq!(props.total_slots, Some(4));
+        assert_eq!(props.model_name.as_deref(), Some("qwen2.5-0.5b-instruct-q4_k_m"));
+
+        let path_only = parse_server_props(
+            r#"{"model_path":"C:\\models\\TinyLlama-1.1B.GGUF"}"#,
+        )
+        .unwrap();
+        assert_eq!(path_only.model_name.as_deref(), Some("TinyLlama-1.1B"));
+
+        assert_eq!(
+            clean_model_display_name("/home/michiel/ariadne/models/qwen2.5-0.5b.gguf"),
+            "qwen2.5-0.5b"
+        );
+        assert_eq!(
+            clean_model_display_name(r"C:\models\my-model-Q4_K_M.gguf"),
+            "my-model-Q4_K_M"
+        );
+        assert_eq!(
+            clean_model_display_name("qwen/qwen3-coder:free"),
+            "qwen/qwen3-coder:free"
+        );
+        assert_eq!(
+            clean_model_display_name("cybertiel-coder-35b-a3b"),
+            "cybertiel-coder-35b-a3b"
+        );
+        assert_eq!(clean_model_display_name("   "), "");
 
         let mut body = build_request_body("m", &[Message::user("hi")], &[]);
         let mut extra = serde_json::Map::new();
