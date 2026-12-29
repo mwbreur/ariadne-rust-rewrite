@@ -3,7 +3,7 @@
 # Override with: --home DIR or DD_HOME.
 # Env overrides: DD_HOME, DD_BASE_URL, DD_MODEL, DD_API_KEY, DD_MAX_TURNS,
 #   DD_REASONING_EFFORT, DD_WIRE_ATTEMPTS, DD_WIRE_BUDGET_MS, DD_WIRE_CAP_MS,
-#   DD_WIRE_TOTAL_MS, DD_FAST_LAYER, DD_NO_SOAK, DD_VERBOSE, DD_LOG,
+#   DD_WIRE_TOTAL_MS, DD_FAST_LAYER, DD_NO_SOAK, DD_NO_AGENTS_MD, DD_VERBOSE, DD_LOG,
 #   DESKTOPD_SOCKET, DESKTOPD_TCP_ADDR.
 
 # Defaults match the active SSH-forwarded ports for 192.168.1.15 (strata/limbo + MazeMaker).
@@ -26,6 +26,8 @@ agent:
   # system_prompt: ""                        # Custom operator system prompt (optional)
   # reasoning_effort: ""                     # Alias fallback if model.reasoning_effort is unset
   thinking_budget: 0                         # 0 = uncapped
+  load_agents_md: true                       # Auto-load global + repo AGENTS.md (DD_NO_AGENTS_MD disables)
+  agents_md_max_bytes: 24576                 # Hard byte cap across loaded AGENTS.md files
   retry:
     attempts: 3
     budget_ms: 60000

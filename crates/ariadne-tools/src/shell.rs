@@ -4,6 +4,8 @@
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -103,35 +105,67 @@ pub fn shell_danger(cmd: &str) -> Option<&'static str> {
     None
 }
 
+struct TempScript(Option<std::path::PathBuf>);
+
+impl Drop for TempScript {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 #[cfg(windows)]
-fn build_command(cmd: &str) -> Command {
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(windows)]
+fn build_command(cmd: &str) -> (Command, TempScript) {
     use std::os::windows::process::CommandExt;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
     let mut c = Command::new("cmd");
     // Ensure Python & child tools emit UTF-8 and cmd.exe uses code page 65001.
+    // Isolate from Ariadne's live console so `chcp`/child tools cannot mutate it.
     c.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
-    // `/S /C "..."` strips exactly the outer quotes, so the command line is passed verbatim.
-    c.arg("/D")
-        .arg("/S")
-        .arg("/C")
-        .raw_arg(format!("\"chcp 65001>nul & {cmd}\""));
-    c
+    c.creation_flags(CREATE_NO_WINDOW);
+
+    let path = std::env::temp_dir().join(format!(
+        "ariadne-sh-{}-{}.cmd",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let normalized = cmd.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
+    let script = format!("@echo off\r\nchcp 65001>nul\r\n{normalized}\r\n");
+    if std::fs::write(&path, script.as_bytes()).is_ok() {
+        c.arg("/D").arg("/C").arg(&path);
+        (c, TempScript(Some(path)))
+    } else {
+        // Fallback if temp dir is unwritable: `/S /C "..."` strips outer quotes verbatim.
+        c.arg("/D")
+            .arg("/S")
+            .arg("/C")
+            .raw_arg(format!("\"chcp 65001>nul & {cmd}\""));
+        (c, TempScript(None))
+    }
 }
 
 #[cfg(not(windows))]
-fn build_command(cmd: &str) -> Command {
+fn build_command(cmd: &str) -> (Command, TempScript) {
     use std::os::unix::process::CommandExt;
     let mut c = Command::new("sh");
     c.arg("-c").arg(cmd);
     // Put the shell in its own process group so timeouts can kill the whole tree.
     c.process_group(0);
-    c
+    (c, TempScript(None))
 }
 
 fn kill_process_tree(pid: u32) {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let _ = Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -193,7 +227,7 @@ pub fn run_shell_interruptible(
         return Err(format!("refused: {why}"));
     }
 
-    let mut proc = build_command(cmd);
+    let (mut proc, _script_guard) = build_command(cmd);
     proc.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     for (k, _) in std::env::vars_os() {
         if let Some(name) = k.to_str()

@@ -862,7 +862,7 @@ pub fn render_markdown_with_blocks_width(
                         out.push(Line::from(std::mem::take(&mut cur)));
                     }
                     if let Some((hdr_idx, raw)) = active_block.take() {
-                        code_blocks.push((hdr_idx, raw.trim_end_matches('\n').to_owned()));
+                        code_blocks.push((hdr_idx, raw.trim_end_matches(['\r', '\n']).to_owned()));
                     }
                     code_lang = None;
                     out.push(Line::from(Span::styled(

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.13] - 2026-12-29
+
+### Added
+- **Safe cross-platform `AGENTS.md` auto-loading**: added `agent.load_agents_md` (default `true`), `agent.agents_md_max_bytes` (default `24576`), and `DD_NO_AGENTS_MD` override; loads global `~/ariadne/AGENTS.md` plus `.git`-bounded repo-root `AGENTS.md` with BOM stripping, CRLF normalization, canonical deduplication, lower-trust framing, startup status notice, and `/context` reporting.
+- **Cross-platform repository `AGENTS.md`**: documented crate layout, verification gates, Windows/Linux invariants, and release/security rules in a tool-agnostic guide.
+- **Native clipboard paste & input-box copy/cut**: added Win32 `CF_UNICODETEXT` clipboard reading (`wl-paste`/`xclip`/`xsel`/`pbpaste` fallback) bound to `Ctrl+V`, `Ctrl+Shift+V`, `Shift+Insert`, and right-click; added clickable `❐` badge and `Ctrl+C` / `Alt+C` / `Ctrl+X` copy/cut for the prompt input box.
+
+### Changed
+- **Long-session & paste performance**: added per-entry render caching (`CachedEntry`), O(viewport) transcript slicing, `usize` scroll state (no 65,535-line cap), dirty-driven redraws (filtering `MouseEventKind::Moved`), windowed input-box rendering, and fast burst-paste coalescing.
+- **Minute & hour work timers**: added `fmt_secs` (and extended `fmt_ms` ≥ 60s) so sidebar `work`, bottom status bar, inline busy indicator, and subagent timers display `XmYYs` / `XhYYmZZs`.
+- **Crisp Windows-safe UI glyphs**: replaced emoji-presentation / fallback-font icons (`⚙`, `✎`, `⟁`, `❯`, `⟪⬡`/`⟪⦿`) with Consolas/Cascadia-native geometric glyphs (`▸`, `△`, `«◈»`, etc.).
+
+### Fixed
+- **BOM-free & trailing-newline-free clipboard copy**: switched Windows copy to native Win32 `CF_UNICODETEXT` without `U+FEFF` and trimmed trailing `\r`/`\n` in `copy_to_clipboard` and code blocks so copied commands run cleanly in PowerShell without auto-executing.
+- **Multi-line burst-paste coalescing & SGR mouse stripping**: coalesced rapid `Enter` events during host pastes and stripped leaked SGR mouse sequences (`<65;58;15M{<64;...M`).
+- **Keycap & VS16 emoji right-border alignment**: clustered combining marks, variation selectors, keycap marks, skin-tone modifiers, and ZWJ sequences in `wrap_spans_to_width` and measured row width via `Span::width()`.
+- **Windows `conhost.exe` console isolation**: ran child shells and `taskkill` with `CREATE_NO_WINDOW` and an RAII UTF-8 temp `.cmd` script (`chcp 65001>nul`), and set/restored UTF-8 console codepage `65001` in `TerminalGuard`.
+
 ## [1.3.12] - 2026-12-28
 
 ### Changed

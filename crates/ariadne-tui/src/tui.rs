@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::Path;
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -38,8 +39,8 @@ use serde_json::{Value, json};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{
-    RuntimeInfo, SubagentStatus, SubagentStore, SubagentTile, TodoItem, TodoStatus, TodoStore,
-    build_agent,
+    AgentsMdEntry, RuntimeInfo, SubagentStatus, SubagentStore, SubagentTile, TodoItem, TodoStatus,
+    TodoStore, build_agent,
 };
 use crate::markdown::{Skin, Theme, lerp_rgb, render_markdown_with_blocks_width, tri_gradient_spans};
 
@@ -52,11 +53,11 @@ const LOGO: &[&str] = &[
     "╩ ╩ ║ ╩ ╚═╝ ╩ ╩ ═╩╝ ╩ ╩ ╚═╝",
 ];
 const WINGS: &[(&str, &str)] = &[
-    ("⟪◉", "◉⟫"),
-    ("⟪◈", "◈⟫"),
-    ("⟪⬡", "⬡⟫"),
-    ("⟪◌", "◌⟫"),
-    ("⟪⦿", "⦿⟫"),
+    ("«◉", "◉»"),
+    ("«◈", "◈»"),
+    ("«◆", "◆»"),
+    ("«○", "○»"),
+    ("«●", "●»"),
 ];
 const VERBS: &[&str] = &[
     "weaving synapses",
@@ -65,9 +66,9 @@ const VERBS: &[&str] = &[
     "consulting the archives",
     "following the corridor",
 ];
-const WELCOME_TEXT: &str = "⟁ The maze opens. The cortex remembers.";
-const RESPONSE_LABEL: &str = "⟁ ARIADNE ⟁";
-const PROMPT_SYMBOL: &str = "◇ ❯ ";
+const WELCOME_TEXT: &str = "△ The maze opens. The cortex remembers.";
+const RESPONSE_LABEL: &str = "△ ARIADNE △";
+const PROMPT_SYMBOL: &str = "◇ ▸ ";
 const SPARK: &[char] = &['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 const SLASH_COMMANDS: &[&str] = &[
     "/clear",
@@ -264,6 +265,7 @@ impl Verbosity {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CopyTarget {
+    Input,
     Entry(usize),
     Code {
         entry_idx: usize,
@@ -291,8 +293,23 @@ fn fmt_tok(n: u64) -> String {
     }
 }
 
+fn fmt_secs(secs: f32) -> String {
+    let s = secs.max(0.0);
+    if s < 60.0 {
+        format!("{s:.1}s")
+    } else if s < 3600.0 {
+        let total = s as u64;
+        format!("{}m{:02}s", total / 60, total % 60)
+    } else {
+        let total = s as u64;
+        format!("{}h{:02}m{:02}s", total / 3600, (total % 3600) / 60, total % 60)
+    }
+}
+
 fn fmt_ms(ms: u64) -> String {
-    if ms >= 1000 {
+    if ms >= 60_000 {
+        fmt_secs(ms as f32 / 1000.0)
+    } else if ms >= 1000 {
         format!("{:.1}s", (ms as f64) / 1000.0)
     } else {
         format!("{ms}ms")
@@ -740,21 +757,48 @@ fn reset_window_chrome() {
 
 struct TerminalGuard {
     terminal: DefaultTerminal,
+    #[cfg(windows)]
+    prev_out_cp: u32,
+    #[cfg(windows)]
+    prev_in_cp: u32,
 }
 
 impl TerminalGuard {
     fn enter() -> Self {
+        #[cfg(windows)]
+        let (prev_out_cp, prev_in_cp) = {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetConsoleOutputCP() -> u32;
+                fn SetConsoleOutputCP(w_code_page_id: u32) -> i32;
+                fn GetConsoleCP() -> u32;
+                fn SetConsoleCP(w_code_page_id: u32) -> i32;
+            }
+            unsafe {
+                let prev_out = GetConsoleOutputCP();
+                let prev_in = GetConsoleCP();
+                let _ = SetConsoleOutputCP(65001);
+                let _ = SetConsoleCP(65001);
+                (prev_out, prev_in)
+            }
+        };
         let terminal = ratatui::init();
         #[cfg(not(windows))]
         let _ = execute!(
             std::io::stdout(),
-            SetTitle("⟁ Ariadne"),
+            SetTitle("△ Ariadne"),
             EnableMouseCapture,
             EnableBracketedPaste
         );
         #[cfg(windows)]
-        let _ = execute!(std::io::stdout(), SetTitle("⟁ Ariadne"), EnableMouseCapture);
-        Self { terminal }
+        let _ = execute!(std::io::stdout(), SetTitle("△ Ariadne"), EnableMouseCapture);
+        Self {
+            terminal,
+            #[cfg(windows)]
+            prev_out_cp,
+            #[cfg(windows)]
+            prev_in_cp,
+        }
     }
 }
 
@@ -766,6 +810,63 @@ impl Drop for TerminalGuard {
         #[cfg(windows)]
         let _ = execute!(std::io::stdout(), DisableMouseCapture);
         ratatui::restore();
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn SetConsoleOutputCP(w_code_page_id: u32) -> i32;
+                fn SetConsoleCP(w_code_page_id: u32) -> i32;
+            }
+            unsafe {
+                if self.prev_out_cp != 0 {
+                    let _ = SetConsoleOutputCP(self.prev_out_cp);
+                }
+                if self.prev_in_cp != 0 {
+                    let _ = SetConsoleCP(self.prev_in_cp);
+                }
+            }
+        }
+    }
+}
+
+type RenderConfigKey = (usize, usize, u8, usize, usize);
+
+struct CachedEntry {
+    fp: u64,
+    lines: Vec<Line<'static>>,
+    line_voffsets: Vec<usize>,
+    total_vrows: usize,
+    hits: Vec<(usize, usize, CopyTarget)>,
+}
+
+fn build_cached_entry(
+    fp: u64,
+    lines: Vec<Line<'static>>,
+    raw_hits: Vec<(usize, usize, CopyTarget)>,
+    inner_width: usize,
+) -> CachedEntry {
+    let w_cap = inner_width.max(1);
+    let mut line_voffsets = Vec::with_capacity(lines.len());
+    let mut total_vrows = 0usize;
+    for l in &lines {
+        line_voffsets.push(total_vrows);
+        let w = l.width();
+        total_vrows += if w == 0 { 1 } else { w.div_ceil(w_cap) };
+    }
+    let hits = raw_hits
+        .into_iter()
+        .filter_map(|(line_idx, col, target)| {
+            line_voffsets
+                .get(line_idx)
+                .map(|&voff| (voff, col, target))
+        })
+        .collect();
+    CachedEntry {
+        fp,
+        lines,
+        line_voffsets,
+        total_vrows,
+        hits,
     }
 }
 
@@ -785,11 +886,13 @@ struct TuiState {
     tab_hits: Vec<(u16, u16, Tab)>,
     copy_hits: Vec<(u16, u16, CopyTarget)>,
     copy_flash: Option<(CopyKey, Instant)>,
+    entry_cache_key: Option<RenderConfigKey>,
+    entry_cache: Vec<Option<CachedEntry>>,
     skin_path: std::path::PathBuf,
     sidebar_override: Option<bool>,
     auto_scroll: bool,
-    scroll: u16,
-    max_scroll: u16,
+    scroll: usize,
+    max_scroll: usize,
     status_note: String,
     tool_list: Vec<String>,
     turns_completed: usize,
@@ -840,6 +943,7 @@ struct TuiState {
     turn_tool_calls: usize,
     subagents: SubagentStore,
     todos: TodoStore,
+    agents_md: Vec<AgentsMdEntry>,
 }
 
 impl TuiState {
@@ -919,6 +1023,12 @@ impl TuiState {
         };
         let init_msgs = resumed.map_or(0, |s| s.messages.len());
         let max_turns = cfg.agent.max_iterations;
+        let init_status = if info.agents_md.is_empty() {
+            "idle".to_owned()
+        } else {
+            let total_bytes: usize = info.agents_md.iter().map(|e| e.bytes).sum();
+            format!("loaded AGENTS.md ({total_bytes} bytes)")
+        };
         Self {
             entries,
             input,
@@ -935,12 +1045,14 @@ impl TuiState {
             tab_hits: Vec::new(),
             copy_hits: Vec::new(),
             copy_flash: None,
+            entry_cache_key: None,
+            entry_cache: Vec::new(),
             skin_path,
             sidebar_override: None,
             auto_scroll: true,
             scroll: 0,
             max_scroll: 0,
-            status_note: "idle".to_owned(),
+            status_note: init_status,
             tool_list,
             turns_completed: 0,
             tool_ok: 0,
@@ -978,6 +1090,7 @@ impl TuiState {
             cron_jobs: info.cron_jobs,
             subagents: info.subagents,
             todos: info.todos,
+            agents_md: info.agents_md,
             sessions_dir,
             cron_dir,
             gateway_dir,
@@ -1249,12 +1362,12 @@ impl TuiState {
         }
     }
 
-    fn scroll_up(&mut self, lines: u16) {
+    fn scroll_up(&mut self, lines: usize) {
         self.auto_scroll = false;
         self.scroll = self.scroll.saturating_sub(lines);
     }
 
-    fn scroll_down(&mut self, lines: u16) {
+    fn scroll_down(&mut self, lines: usize) {
         let next = self.scroll.saturating_add(lines);
         if next >= self.max_scroll {
             self.scroll = self.max_scroll;
@@ -1342,8 +1455,8 @@ impl TuiState {
         }
     }
 
+    #[cfg(test)]
     fn build_lines(&self, body_width: usize) -> (Vec<Line<'static>>, Vec<(usize, usize, CopyTarget)>) {
-        let th = &self.theme;
         let box_w = body_width.max(30);
         let mut lines = Vec::new();
         let mut raw_hits: Vec<(usize, usize, CopyTarget)> = Vec::new();
@@ -1359,12 +1472,38 @@ impl TuiState {
             Verbosity::Verbose => 24,
         };
         for (entry_idx, entry) in self.entries.iter().enumerate() {
-            let (badge_g, badge_st) = self.copy_badge((entry_idx, None));
-            let badge_w = UnicodeWidthStr::width(badge_g);
-            match entry {
+            if matches!(entry, Entry::User { .. }) {
+                turn_num += 1;
+            }
+            let base = lines.len();
+            let (e_lines, e_hits) =
+                self.build_entry_lines(entry_idx, entry, turn_num, box_w, tool_max_rows, mem_max_rows);
+            lines.extend(e_lines);
+            for (l_idx, col, target) in e_hits {
+                raw_hits.push((base + l_idx, col, target));
+            }
+        }
+        lines.extend(self.build_busy_tail());
+        (lines, raw_hits)
+    }
+
+    fn build_entry_lines(
+        &self,
+        entry_idx: usize,
+        entry: &Entry,
+        turn_num: usize,
+        box_w: usize,
+        tool_max_rows: usize,
+        mem_max_rows: usize,
+    ) -> (Vec<Line<'static>>, Vec<(usize, usize, CopyTarget)>) {
+        let th = &self.theme;
+        let mut lines = Vec::new();
+        let mut raw_hits: Vec<(usize, usize, CopyTarget)> = Vec::new();
+        let (badge_g, badge_st) = self.copy_badge((entry_idx, None));
+        let badge_w = UnicodeWidthStr::width(badge_g);
+        match entry {
                 Entry::Welcome => {}
                 Entry::User { text, clock } => {
-                    turn_num += 1;
                     if turn_num > 1 {
                         let label = format!(" turn {turn_num} ");
                         let lw = UnicodeWidthStr::width(label.as_str());
@@ -1535,7 +1674,7 @@ impl TuiState {
                             ),
                         ]));
                         lines.push(Line::raw(""));
-                        continue;
+                        return (lines, raw_hits);
                     }
                     let inner_w = box_w.saturating_sub(4).max(1);
                     let head_w = UnicodeWidthStr::width(head);
@@ -1702,8 +1841,11 @@ impl TuiState {
                                 };
                                 (
                                     format!(
-                                        "◂ running {count_word} · #{} turn {}/{}{tool_seg} {elapsed:.1}s · F3 for AGENTS",
-                                        first.id, first.iteration, first.max_iterations
+                                        "◂ running {count_word} · #{} turn {}/{}{tool_seg} {} · F3 for AGENTS",
+                                        first.id,
+                                        first.iteration,
+                                        first.max_iterations,
+                                        fmt_secs(elapsed)
                                     ),
                                     th.hot,
                                 )
@@ -1953,7 +2095,12 @@ impl TuiState {
                     lines.push(Line::raw(""));
                 }
             }
-        }
+        (lines, raw_hits)
+    }
+
+    fn build_busy_tail(&self) -> Vec<Line<'static>> {
+        let th = &self.theme;
+        let mut lines = Vec::new();
         if self.busy {
             let streaming = matches!(
                 self.entries.last(),
@@ -1976,14 +2123,138 @@ impl TuiState {
                         Style::default().fg(th.title).add_modifier(Modifier::ITALIC),
                     ),
                     Span::styled(
-                        format!("· {elapsed:.1}s {wr}"),
+                        format!("· {} {wr}", fmt_secs(elapsed)),
                         Style::default().fg(th.muted),
                     ),
                 ]));
                 lines.push(Line::raw(""));
             }
         }
-        (lines, raw_hits)
+        lines
+    }
+
+    fn entry_fingerprint(&self, entry_idx: usize, entry: &Entry, turn_num: usize) -> Option<u64> {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        if matches!(entry, Entry::Tool { name, result: None, .. } if name == "delegate_task") {
+            return None;
+        }
+
+        let mut h = DefaultHasher::new();
+        entry_idx.hash(&mut h);
+        let flash_subkey = self
+            .copy_flash
+            .filter(|((ei, _), at)| *ei == entry_idx && at.elapsed() < Duration::from_millis(1500))
+            .map(|((_, bi), _)| bi);
+        flash_subkey.hash(&mut h);
+
+        let hash_edges = |s: &str, h: &mut DefaultHasher| {
+            let b = s.as_bytes();
+            b.len().hash(h);
+            b[..b.len().min(32)].hash(h);
+            b[b.len().saturating_sub(32)..].hash(h);
+        };
+        match entry {
+            Entry::Welcome => 0u8.hash(&mut h),
+            Entry::User { text, clock } => {
+                1u8.hash(&mut h);
+                turn_num.hash(&mut h);
+                hash_edges(text, &mut h);
+                clock.hash(&mut h);
+            }
+            Entry::Assistant { text, ms } => {
+                2u8.hash(&mut h);
+                hash_edges(text, &mut h);
+                ms.hash(&mut h);
+            }
+            Entry::Reasoning { text, ms, resolved } => {
+                3u8.hash(&mut h);
+                hash_edges(text, &mut h);
+                ms.hash(&mut h);
+                resolved.hash(&mut h);
+            }
+            Entry::Tool { name, args, result } => {
+                4u8.hash(&mut h);
+                name.hash(&mut h);
+                hash_edges(args, &mut h);
+                match result {
+                    None => 0u8.hash(&mut h),
+                    Some((ok, out, ms)) => {
+                        1u8.hash(&mut h);
+                        ok.hash(&mut h);
+                        hash_edges(out, &mut h);
+                        ms.hash(&mut h);
+                    }
+                }
+            }
+            Entry::Memory { chars, text, rows, ms } => {
+                5u8.hash(&mut h);
+                chars.hash(&mut h);
+                hash_edges(text, &mut h);
+                rows.len().hash(&mut h);
+                ms.hash(&mut h);
+            }
+            Entry::Notice(text) => {
+                6u8.hash(&mut h);
+                hash_edges(text, &mut h);
+            }
+            Entry::Error(text) => {
+                7u8.hash(&mut h);
+                hash_edges(text, &mut h);
+            }
+        }
+        Some(h.finish())
+    }
+
+    fn sync_entry_cache(&mut self, body_w: usize, inner_w: usize) {
+        let cfg_key: RenderConfigKey = (
+            body_w,
+            inner_w,
+            self.theme.skin as u8,
+            self.reason_view.index(),
+            self.verbosity.index(),
+        );
+        if self.entry_cache_key != Some(cfg_key) {
+            self.entry_cache.clear();
+            self.entry_cache_key = Some(cfg_key);
+        }
+        self.entry_cache.truncate(self.entries.len());
+        self.entry_cache.resize_with(self.entries.len(), || None);
+
+        let box_w = body_w.max(30);
+        let tool_max_rows = match self.verbosity {
+            Verbosity::Minimal => 2,
+            Verbosity::Normal => 6,
+            Verbosity::Verbose => 24,
+        };
+        let mem_max_rows = match self.verbosity {
+            Verbosity::Minimal => 5,
+            Verbosity::Normal => 10,
+            Verbosity::Verbose => 24,
+        };
+        let mut turn_num = 0usize;
+        for idx in 0..self.entries.len() {
+            if matches!(self.entries[idx], Entry::User { .. }) {
+                turn_num += 1;
+            }
+            let fp = self.entry_fingerprint(idx, &self.entries[idx], turn_num);
+            if let Some(f) = fp
+                && self.entry_cache[idx].as_ref().is_some_and(|c| c.fp == f)
+            {
+                continue;
+            }
+            let (e_lines, e_hits) = self.build_entry_lines(
+                idx,
+                &self.entries[idx],
+                turn_num,
+                box_w,
+                tool_max_rows,
+                mem_max_rows,
+            );
+            let stored_fp = fp.unwrap_or(u64::MAX);
+            self.entry_cache[idx] = Some(build_cached_entry(stored_fp, e_lines, e_hits, inner_w));
+        }
     }
 
     fn draw_sidebar(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
@@ -2077,7 +2348,7 @@ impl TuiState {
             ),
             s_row(
                 "work",
-                format!("{secs:.1}s"),
+                fmt_secs(secs),
                 if self.busy {
                     Style::default().fg(th.hot).add_modifier(Modifier::BOLD)
                 } else {
@@ -2386,14 +2657,14 @@ impl TuiState {
 
         let is_splash = self.entries.len() == 1 && matches!(self.entries[0], Entry::Welcome);
 
-        // Build exact upstream top tab bar: ┤ ⟁ ARIADNE ├─┤ C++ ├─┤ AGENTS ├─┤ OPTIONS ├
+        // Build exact upstream top tab bar: ┤ △ ARIADNE ├─┤ C++ ├─┤ AGENTS ├─┤ OPTIONS ├
         let delegates_running = self
             .subagents
             .lock()
             .map(|v| v.iter().filter(|t| t.status == SubagentStatus::Running).count())
             .unwrap_or(0);
         let tab_specs: [(Tab, String); 4] = [
-            (Tab::Chat, "⟁ ARIADNE".to_owned()),
+            (Tab::Chat, "△ ARIADNE".to_owned()),
             (Tab::Cpp, "C++".to_owned()),
             (
                 Tab::Agents,
@@ -2453,35 +2724,104 @@ impl TuiState {
                     let lines = self.build_splash(main_inner.width, main_inner.height);
                     frame.render_widget(Paragraph::new(lines), main_inner);
                 } else {
-                    let (lines, raw_hits) = self.build_lines(main_inner.width.saturating_sub(1) as usize);
+                    let body_w = main_inner.width.saturating_sub(1) as usize;
                     let inner_width = main_inner.width.max(1) as usize;
-                    let inner_height = main_inner.height;
-                    let mut line_y: Vec<usize> = Vec::with_capacity(lines.len());
-                    let mut visual_lines = 0usize;
-                    for l in &lines {
-                        line_y.push(visual_lines);
+                    let inner_height = main_inner.height as usize;
+                    self.sync_entry_cache(body_w, inner_width);
+
+                    let busy_tail = self.build_busy_tail();
+                    let mut busy_voffsets = Vec::with_capacity(busy_tail.len());
+                    let mut busy_vrows = 0usize;
+                    for l in &busy_tail {
+                        busy_voffsets.push(busy_vrows);
                         let w = l.width();
-                        visual_lines += if w == 0 { 1 } else { w.div_ceil(inner_width) };
+                        busy_vrows += if w == 0 { 1 } else { w.div_ceil(inner_width) };
                     }
-                    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-                    self.max_scroll = visual_lines.saturating_sub(inner_height as usize) as u16;
+
+                    let entries_vrows: usize = self
+                        .entry_cache
+                        .iter()
+                        .flatten()
+                        .map(|c| c.total_vrows)
+                        .sum();
+                    let total_vrows = entries_vrows + busy_vrows;
+                    self.max_scroll = total_vrows.saturating_sub(inner_height);
                     if self.auto_scroll || self.scroll > self.max_scroll {
                         self.scroll = self.max_scroll;
                     }
-                    let scroll_top = self.scroll as usize;
-                    for (line_idx, col, entry_idx) in raw_hits {
-                        if let Some(&vrow) = line_y.get(line_idx)
-                            && vrow >= scroll_top
-                            && (vrow - scroll_top) < inner_height as usize
-                        {
-                            self.copy_hits.push((
-                                main_inner.x.saturating_add(col as u16),
-                                main_inner.y.saturating_add((vrow - scroll_top) as u16),
-                                entry_idx,
-                            ));
+                    let view_start = self.scroll;
+                    let view_end = view_start + inner_height;
+
+                    let mut visible_lines: Vec<Line<'static>> = Vec::with_capacity(inner_height + 4);
+                    let mut intra_line_skip = 0usize;
+                    let mut cur_vrow = 0usize;
+                    for cached in self.entry_cache.iter().flatten() {
+                        if cur_vrow >= view_end {
+                            break;
+                        }
+                        let entry_end = cur_vrow + cached.total_vrows;
+                        if entry_end <= view_start {
+                            cur_vrow = entry_end;
+                            continue;
+                        }
+                        let rel_start = view_start.saturating_sub(cur_vrow);
+                        let rel_end = (view_end - cur_vrow).min(cached.total_vrows);
+                        for (i, line) in cached.lines.iter().enumerate() {
+                            let voff = cached.line_voffsets[i];
+                            if voff >= rel_end {
+                                break;
+                            }
+                            let vnext = cached
+                                .line_voffsets
+                                .get(i + 1)
+                                .copied()
+                                .unwrap_or(cached.total_vrows);
+                            if vnext <= rel_start {
+                                continue;
+                            }
+                            if visible_lines.is_empty() {
+                                intra_line_skip = rel_start.saturating_sub(voff);
+                            }
+                            visible_lines.push(line.clone());
+                        }
+                        for (local_vrow, col, target) in &cached.hits {
+                            let abs_vrow = cur_vrow + *local_vrow;
+                            if abs_vrow >= view_start && abs_vrow < view_end {
+                                self.copy_hits.push((
+                                    main_inner.x.saturating_add(*col as u16),
+                                    main_inner.y.saturating_add((abs_vrow - view_start) as u16),
+                                    target.clone(),
+                                ));
+                            }
+                        }
+                        cur_vrow = entry_end;
+                    }
+                    if !busy_tail.is_empty() && cur_vrow < view_end && cur_vrow + busy_vrows > view_start {
+                        let rel_start = view_start.saturating_sub(cur_vrow);
+                        let rel_end = (view_end - cur_vrow).min(busy_vrows);
+                        for (i, line) in busy_tail.into_iter().enumerate() {
+                            let voff = busy_voffsets[i];
+                            if voff >= rel_end {
+                                break;
+                            }
+                            let vnext = busy_voffsets
+                                .get(i + 1)
+                                .copied()
+                                .unwrap_or(busy_vrows);
+                            if vnext <= rel_start {
+                                continue;
+                            }
+                            if visible_lines.is_empty() {
+                                intra_line_skip = rel_start.saturating_sub(voff);
+                            }
+                            visible_lines.push(line);
                         }
                     }
-                    frame.render_widget(paragraph.scroll((self.scroll, 0)), main_inner);
+                    let paragraph = Paragraph::new(visible_lines).wrap(Wrap { trim: false });
+                    frame.render_widget(
+                        paragraph.scroll((intra_line_skip as u16, 0)),
+                        main_inner,
+                    );
                 }
             }
             Tab::Cpp => {
@@ -2844,12 +3184,34 @@ impl TuiState {
             )))
             .title_bottom(
                 Line::from(Span::styled(
-                    " enter send · ↑↓ history · pgup/pgdn scroll · /help ",
+                    " enter send · ctrl+c/❐ copy · ↑↓ history · /help ",
                     Style::default().fg(th.muted),
                 ))
                 .right_aligned(),
             );
-        if !top_right.is_empty() {
+        if !self.input.text.is_empty() {
+            let flashed = self.copy_flash.is_some_and(|(k, at)| {
+                k == (usize::MAX, None) && at.elapsed() < Duration::from_millis(1200)
+            });
+            let (badge_glyph, badge_col) = if flashed {
+                ("✓", th.ok)
+            } else {
+                ("❐", th.border)
+            };
+            let mut tr_spans = Vec::new();
+            if !top_right.is_empty() {
+                tr_spans.push(Span::styled(top_right, Style::default().fg(th.warn)));
+            } else {
+                tr_spans.push(Span::raw(" "));
+            }
+            tr_spans.push(Span::styled(
+                badge_glyph,
+                Style::default().fg(badge_col).add_modifier(Modifier::BOLD),
+            ));
+            block = block.title_top(Line::from(tr_spans).right_aligned());
+            let badge_x = chunks[1].x + chunks[1].width.saturating_sub(2);
+            self.copy_hits.push((badge_x, chunks[1].y, CopyTarget::Input));
+        } else if !top_right.is_empty() {
             block = block.title_top(
                 Line::from(Span::styled(top_right, Style::default().fg(th.warn))).right_aligned(),
             );
@@ -2880,7 +3242,14 @@ impl TuiState {
                 ),
             ]));
         } else {
-            for (i, part) in self.input.text.split('\n').enumerate() {
+            for (i, part) in self
+                .input
+                .text
+                .split('\n')
+                .enumerate()
+                .skip(v_scroll as usize)
+                .take(input_inner_h.max(1))
+            {
                 let pfx = if i == 0 { PROMPT_SYMBOL } else { "    " };
                 input_lines.push(Line::from(vec![
                     Span::styled(
@@ -2894,7 +3263,7 @@ impl TuiState {
         frame.render_widget(
             Paragraph::new(input_lines)
                 .block(block)
-                .scroll((v_scroll, h_scroll)),
+                .scroll((0, h_scroll)),
             chunks[1],
         );
         let max_x = chunks[1].x + chunks[1].width.saturating_sub(2);
@@ -2910,12 +3279,12 @@ impl TuiState {
         let (left_txt, left_st) = if self.busy {
             if self.status_note.starts_with("tool:") {
                 (
-                    format!("⚙ {}", self.status_note.trim_start_matches("tool:").trim()),
+                    format!("▸ {}", self.status_note.trim_start_matches("tool:").trim()),
                     Style::default().fg(th.gold).bg(bg).add_modifier(Modifier::BOLD),
                 )
             } else if self.turn_chars > 0 {
                 (
-                    format!("✎ answering · {} ch", self.turn_chars),
+                    format!("▸ answering · {} ch", self.turn_chars),
                     Style::default().fg(th.hot).bg(bg).add_modifier(Modifier::BOLD),
                 )
             } else {
@@ -2966,10 +3335,11 @@ impl TuiState {
             format!("turn {} · max {}", self.turns_completed, self.max_turns)
         };
         let mid_text = format!(
-            " │ work {secs:.1}s │ {step_seg}{tps_seg}{ctx_seg}{reuse_seg} │ {} tools{ro_seg}{cf_seg}",
+            " │ work {} │ {step_seg}{tps_seg}{ctx_seg}{reuse_seg} │ {} tools{ro_seg}{cf_seg}",
+            fmt_secs(secs),
             self.tool_list.len()
         );
-        let brand = "⟁ Ariadne";
+        let brand = "△ Ariadne";
         let used = 1 + UnicodeWidthStr::width(left_txt.as_str()) + UnicodeWidthStr::width(mid_text.as_str());
         let gap = (chunks[2].width as usize)
             .saturating_sub(used + UnicodeWidthStr::width(brand) + 1);
@@ -3068,44 +3438,228 @@ fn entry_copy_text(entry: &Entry) -> Option<String> {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(2 + text.len() * 2);
-    out.extend_from_slice(&[0xFF, 0xFE]);
-    for u in text.encode_utf16() {
-        out.extend_from_slice(&u.to_le_bytes());
-    }
+fn encode_utf16_nul(text: &str) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::with_capacity(text.len() + 1);
+    out.extend(text.encode_utf16());
+    out.push(0);
     out
 }
 
-fn copy_to_clipboard(text: &str) -> Result<(), String> {
-    #[cfg(windows)]
-    let candidates: &[(&str, &[&str])] = &[("clip", &[])];
-    #[cfg(not(windows))]
-    let candidates: &[(&str, &[&str])] = &[
-        ("wl-copy", &[]),
-        ("xclip", &["-selection", "clipboard"]),
-        ("xsel", &["--clipboard", "--input"]),
-    ];
-    for (bin, args) in candidates {
-        if let Ok(mut child) = Command::new(bin)
-            .args(*args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                #[cfg(windows)]
-                let _ = stdin.write_all(&encode_utf16le_with_bom(text));
-                #[cfg(not(windows))]
-                let _ = stdin.write_all(text.as_bytes());
+#[cfg(windows)]
+fn copy_to_windows_clipboard(text: &str) -> Result<(), String> {
+    use std::ffi::c_void;
+
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    const CF_UNICODETEXT: u32 = 13;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
+        fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(h_mem: *mut c_void) -> i32;
+        fn GlobalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(h_wnd_new_owner: *mut c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(u_format: u32, h_mem: *mut c_void) -> *mut c_void;
+        fn CloseClipboard() -> i32;
+    }
+
+    let units = encode_utf16_nul(text);
+    let byte_len = units
+        .len()
+        .checked_mul(std::mem::size_of::<u16>())
+        .ok_or_else(|| "clipboard payload too large".to_owned())?;
+
+    unsafe {
+        let mut opened = false;
+        for attempt in 0..5 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
             }
-            if child.wait().is_ok_and(|s| s.success()) {
-                return Ok(());
+            if attempt < 4 {
+                thread::sleep(Duration::from_millis(10));
             }
         }
+        if !opened {
+            return Err("could not open Windows clipboard".to_owned());
+        }
+
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if hmem.is_null() {
+            let _ = CloseClipboard();
+            return Err("GlobalAlloc failed for clipboard".to_owned());
+        }
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            let _ = GlobalFree(hmem);
+            let _ = CloseClipboard();
+            return Err("GlobalLock failed for clipboard".to_owned());
+        }
+        std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
+        let _ = GlobalUnlock(hmem);
+
+        let _ = EmptyClipboard();
+        let res = SetClipboardData(CF_UNICODETEXT, hmem);
+        if res.is_null() {
+            let _ = GlobalFree(hmem);
+            let _ = CloseClipboard();
+            return Err("SetClipboardData failed".to_owned());
+        }
+        let _ = CloseClipboard();
+        Ok(())
     }
-    Err("no clipboard tool available (clip / wl-copy / xclip / xsel)".to_owned())
+}
+
+fn normalize_for_clipboard(text: &str) -> &str {
+    text.trim_end_matches(['\r', '\n'])
+}
+
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    let text = normalize_for_clipboard(text);
+    #[cfg(windows)]
+    {
+        copy_to_windows_clipboard(text)
+    }
+    #[cfg(not(windows))]
+    {
+        let candidates: &[(&str, &[&str])] = &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ];
+        for (bin, args) in candidates {
+            if let Ok(mut child) = Command::new(bin)
+                .args(*args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                if child.wait().is_ok_and(|s| s.success()) {
+                    return Ok(());
+                }
+            }
+        }
+        Err("no clipboard tool available (wl-copy / xclip / xsel)".to_owned())
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn decode_utf16_nul(units: &[u16]) -> String {
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    let decoded = String::from_utf16_lossy(&units[..end]);
+    if let Some(stripped) = decoded.strip_prefix('\u{FEFF}') {
+        stripped.to_owned()
+    } else {
+        decoded
+    }
+}
+
+#[cfg(windows)]
+fn read_from_windows_clipboard() -> Result<String, String> {
+    use std::ffi::c_void;
+
+    const CF_UNICODETEXT: u32 = 13;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(h_mem: *mut c_void) -> i32;
+        fn GlobalSize(h_mem: *mut c_void) -> usize;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(h_wnd_new_owner: *mut c_void) -> i32;
+        fn GetClipboardData(u_format: u32) -> *mut c_void;
+        fn CloseClipboard() -> i32;
+    }
+
+    unsafe {
+        let mut opened = false;
+        for attempt in 0..5 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            if attempt < 4 {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if !opened {
+            return Err("could not open Windows clipboard".to_owned());
+        }
+
+        let hmem = GetClipboardData(CF_UNICODETEXT);
+        if hmem.is_null() {
+            let _ = CloseClipboard();
+            return Ok(String::new());
+        }
+        let max_units = GlobalSize(hmem) / std::mem::size_of::<u16>();
+        if max_units == 0 {
+            let _ = CloseClipboard();
+            return Ok(String::new());
+        }
+        let ptr = GlobalLock(hmem) as *const u16;
+        if ptr.is_null() {
+            let _ = CloseClipboard();
+            return Err("GlobalLock failed for clipboard".to_owned());
+        }
+        let slice = std::slice::from_raw_parts(ptr, max_units);
+        let text = decode_utf16_nul(slice);
+        let _ = GlobalUnlock(hmem);
+        let _ = CloseClipboard();
+        Ok(text)
+    }
+}
+
+fn read_from_clipboard() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        read_from_windows_clipboard()
+    }
+    #[cfg(not(windows))]
+    {
+        let candidates: &[(&str, &[&str])] = &[
+            ("wl-paste", &["--no-newline"]),
+            ("xclip", &["-o", "-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--output"]),
+            ("pbpaste", &[]),
+        ];
+        for (bin, args) in candidates {
+            if let Ok(output) = Command::new(bin).args(*args).output()
+                && output.status.success()
+                && let Ok(text) = String::from_utf8(output.stdout)
+            {
+                return Ok(text);
+            }
+        }
+        Err("no clipboard tool available (wl-paste / xclip / xsel / pbpaste)".to_owned())
+    }
+}
+
+fn paste_from_clipboard(state: &mut TuiState) {
+    match read_from_clipboard() {
+        Ok(text) if !text.is_empty() => {
+            let len = text.len();
+            state.input.insert_str(&text);
+            state.status_note = format!("pasted {len} bytes");
+        }
+        Ok(_) => {
+            state.status_note = "clipboard is empty".to_owned();
+        }
+        Err(_) => {
+            state.status_note = "paste failed".to_owned();
+        }
+    }
 }
 
 fn summarize_tool_args(name: &str, raw: &str) -> String {
@@ -3536,7 +4090,7 @@ fn build_subagent_tile_parts(
         SubagentStatus::Failed | SubagentStatus::Interrupted => th.err,
     };
     let (state_text, state_col) = if let Some(ref tool) = tile.current_tool {
-        (format!("⚙ {tool}…"), th.gold)
+        (format!("▸ {tool}…"), th.gold)
     } else {
         (
             format!(
@@ -3654,11 +4208,29 @@ fn wrap_spans_to_width(spans: Vec<Span<'static>>, max_w: usize) -> Vec<(Vec<Span
     use unicode_width::UnicodeWidthChar;
 
     let cap = max_w.max(1);
-    let mut flat: Vec<(char, Style, usize)> = Vec::new();
+    let mut flat: Vec<(String, Style, usize)> = Vec::new();
     for sp in spans {
+        let mut span_clusters: Vec<String> = Vec::new();
         for ch in sp.content.chars() {
-            let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-            flat.push((ch, sp.style, cw));
+            let join_prev = if let Some(prev) = span_clusters.last() {
+                prev.ends_with('\u{200D}')
+                    || matches!(ch, '\u{FE0F}' | '\u{FE0E}' | '\u{200D}' | '\u{20E3}')
+                    || ('\u{1F3FB}'..='\u{1F3FF}').contains(&ch)
+                    || (UnicodeWidthChar::width(ch) == Some(0) && !ch.is_control())
+            } else {
+                false
+            };
+            if join_prev {
+                if let Some(prev) = span_clusters.last_mut() {
+                    prev.push(ch);
+                }
+            } else {
+                span_clusters.push(ch.to_string());
+            }
+        }
+        for cluster in span_clusters {
+            let cw = UnicodeWidthStr::width(cluster.as_str());
+            flat.push((cluster, sp.style, cw));
         }
     }
     if flat.is_empty() {
@@ -3682,15 +4254,15 @@ fn wrap_spans_to_width(spans: Vec<Span<'static>>, max_w: usize) -> Vec<(Vec<Span
             (end, end)
         } else if let Some(ws_idx) = (start..end)
             .rev()
-            .find(|&idx| flat[idx].0.is_whitespace())
+            .find(|&idx| flat[idx].0.chars().all(char::is_whitespace))
             .filter(|&idx| idx > start)
         {
             let mut trimmed_end = ws_idx;
-            while trimmed_end > start && flat[trimmed_end - 1].0.is_whitespace() {
+            while trimmed_end > start && flat[trimmed_end - 1].0.chars().all(char::is_whitespace) {
                 trimmed_end -= 1;
             }
             let mut ns = ws_idx;
-            while ns < flat.len() && flat[ns].0.is_whitespace() {
+            while ns < flat.len() && flat[ns].0.chars().all(char::is_whitespace) {
                 ns += 1;
             }
             (trimmed_end, ns)
@@ -3699,24 +4271,23 @@ fn wrap_spans_to_width(spans: Vec<Span<'static>>, max_w: usize) -> Vec<(Vec<Span
         };
 
         let mut row_spans: Vec<Span<'static>> = Vec::new();
-        let mut row_w = 0usize;
         if emit_end > start {
             let mut cur_style = flat[start].1;
             let mut buf = String::new();
-            for &(ch, st, cw) in &flat[start..emit_end] {
-                if st != cur_style {
+            for (cluster, st, _) in &flat[start..emit_end] {
+                if *st != cur_style {
                     if !buf.is_empty() {
                         row_spans.push(Span::styled(std::mem::take(&mut buf), cur_style));
                     }
-                    cur_style = st;
+                    cur_style = *st;
                 }
-                buf.push(ch);
-                row_w += cw;
+                buf.push_str(cluster);
             }
             if !buf.is_empty() {
                 row_spans.push(Span::styled(buf, cur_style));
             }
         }
+        let row_w: usize = row_spans.iter().map(Span::width).sum();
         rows.push((row_spans, row_w));
         start = next_start;
     }
@@ -3736,9 +4307,155 @@ fn clip_chars(s: &str, max_chars: usize) -> String {
 }
 
 fn enter_is_burst_paste(batch: &[Event], idx: usize) -> bool {
-    batch[idx + 1..]
+    if batch[idx + 1..]
         .iter()
         .any(|e| matches!(e, Event::Key(k) if k.kind != KeyEventKind::Release))
+    {
+        return true;
+    }
+    let char_count = batch
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                Event::Key(k) if k.kind != KeyEventKind::Release && matches!(k.code, KeyCode::Char(_))
+            )
+        })
+        .count();
+    char_count >= 6
+}
+
+fn is_plain_char(ev: &Event, ch: char) -> bool {
+    matches!(
+        ev,
+        Event::Key(k)
+            if k.kind != KeyEventKind::Release
+                && k.code == KeyCode::Char(ch)
+                && !k.modifiers.contains(KeyModifiers::CONTROL)
+                && !k.modifiers.contains(KeyModifiers::ALT)
+    )
+}
+
+fn sanitize_leaked_sgr_mouse(batch: Vec<Event>) -> Vec<Event> {
+    let mut keys: Vec<(usize, KeyEvent)> = Vec::new();
+    for (idx, ev) in batch.iter().enumerate() {
+        if let Event::Key(k) = ev
+            && k.kind != KeyEventKind::Release
+        {
+            keys.push((idx, *k));
+        }
+    }
+    if keys.len() < 7 {
+        return batch;
+    }
+
+    let mut drop_mask = vec![false; batch.len()];
+    let mut pos = 0;
+    while pos < keys.len() {
+        let (start_batch_idx, start_key) = keys[pos];
+        let is_lt = start_key.code == KeyCode::Char('<')
+            && !start_key.modifiers.contains(KeyModifiers::CONTROL)
+            && !start_key.modifiers.contains(KeyModifiers::ALT);
+        if !is_lt {
+            pos += 1;
+            continue;
+        }
+
+        let mut cur = pos + 1;
+        // 1..=4 ASCII digits (button code)
+        let b_start = cur;
+        while cur < keys.len()
+            && cur - b_start < 4
+            && matches!(keys[cur].1.code, KeyCode::Char(c) if c.is_ascii_digit())
+            && !keys[cur].1.modifiers.contains(KeyModifiers::CONTROL)
+            && !keys[cur].1.modifiers.contains(KeyModifiers::ALT)
+        {
+            cur += 1;
+        }
+        let b_len = cur - b_start;
+        if b_len == 0 || cur >= keys.len() || !is_plain_char(&batch[keys[cur].0], ';') {
+            pos += 1;
+            continue;
+        }
+        cur += 1; // ';'
+
+        // optional '-' + 1..=5 ASCII digits (x)
+        if cur < keys.len() && is_plain_char(&batch[keys[cur].0], '-') {
+            cur += 1;
+        }
+        let x_start = cur;
+        while cur < keys.len()
+            && cur - x_start < 5
+            && matches!(keys[cur].1.code, KeyCode::Char(c) if c.is_ascii_digit())
+            && !keys[cur].1.modifiers.contains(KeyModifiers::CONTROL)
+            && !keys[cur].1.modifiers.contains(KeyModifiers::ALT)
+        {
+            cur += 1;
+        }
+        let x_len = cur - x_start;
+        if x_len == 0 || cur >= keys.len() || !is_plain_char(&batch[keys[cur].0], ';') {
+            pos += 1;
+            continue;
+        }
+        cur += 1; // ';'
+
+        // optional '-' + 1..=5 ASCII digits (y)
+        if cur < keys.len() && is_plain_char(&batch[keys[cur].0], '-') {
+            cur += 1;
+        }
+        let y_start = cur;
+        while cur < keys.len()
+            && cur - y_start < 5
+            && matches!(keys[cur].1.code, KeyCode::Char(c) if c.is_ascii_digit())
+            && !keys[cur].1.modifiers.contains(KeyModifiers::CONTROL)
+            && !keys[cur].1.modifiers.contains(KeyModifiers::ALT)
+        {
+            cur += 1;
+        }
+        let y_len = cur - y_start;
+        if y_len == 0
+            || cur >= keys.len()
+            || !(is_plain_char(&batch[keys[cur].0], 'M')
+                || is_plain_char(&batch[keys[cur].0], 'm'))
+        {
+            pos += 1;
+            continue;
+        }
+
+        let end_batch_idx = keys[cur].0;
+        let mut drop_end = end_batch_idx;
+        if let Some(Event::Key(rk)) = batch.get(drop_end + 1)
+            && rk.kind == KeyEventKind::Release
+            && rk.code == keys[cur].1.code
+        {
+            drop_end += 1;
+        }
+        let mut drop_start = start_batch_idx;
+        let mut back = pos;
+        if back > 0
+            && (is_plain_char(&batch[keys[back - 1].0], '[')
+                || is_plain_char(&batch[keys[back - 1].0], '{'))
+        {
+            back -= 1;
+            drop_start = keys[back].0;
+        }
+        if back > 0 && keys[back - 1].1.code == KeyCode::Esc {
+            drop_start = keys[back - 1].0;
+        }
+        for slot in &mut drop_mask[drop_start..=drop_end] {
+            *slot = true;
+        }
+        pos = cur + 1;
+    }
+
+    if !drop_mask.iter().any(|&d| d) {
+        return batch;
+    }
+    batch
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, ev)| (!drop_mask[i]).then_some(ev))
+        .collect()
 }
 
 pub fn run_tui(
@@ -3898,9 +4615,14 @@ pub fn run_tui(
     state.prompt_queue = Arc::clone(&prompt_queue);
     apply_window_chrome(&state.theme);
     let mut should_quit = false;
+    let mut last_key_at: Option<Instant> = None;
+    let mut needs_redraw = true;
+    let mut last_draw = Instant::now();
+    let mut had_copy_flash = false;
 
     while !should_quit {
         while let Ok(msg) = ev_rx.try_recv() {
+            needs_redraw = true;
             match msg {
                 WorkerMsg::Event(ev) => state.apply_agent_event(ev),
                 WorkerMsg::Done(outcome, snapshot, est, epoch) => {
@@ -3976,35 +4698,88 @@ pub fn run_tui(
                 }
             }
         }
-        if state.busy {
+        if state.busy && last_draw.elapsed() >= Duration::from_millis(33) {
             state.spinner_tick = state.spinner_tick.wrapping_add(1);
+            needs_redraw = true;
+        }
+        if had_copy_flash
+            && state
+                .copy_flash
+                .is_none_or(|(_, at)| at.elapsed() >= Duration::from_millis(1500))
+        {
+            had_copy_flash = false;
+            needs_redraw = true;
         }
 
-        if term.terminal.draw(|f| state.draw(f)).is_err() {
-            break;
+        if needs_redraw {
+            if term.terminal.draw(|f| state.draw(f)).is_err() {
+                break;
+            }
+            needs_redraw = false;
+            last_draw = Instant::now();
+            had_copy_flash = state.copy_flash.is_some();
         }
 
         if !event::poll(Duration::from_millis(33)).unwrap_or(false) {
             continue;
         }
         let term_w = term.terminal.size().map(|s| s.width).unwrap_or(120);
+        let drain_start = Instant::now();
         let mut batch = Vec::new();
+        let mut non_release_keys = 0usize;
         let mut broke = false;
         loop {
             let Ok(ev) = event::read() else {
                 broke = true;
                 break;
             };
+            let coalesce_wait = match &ev {
+                Event::Key(k) if k.kind != KeyEventKind::Release => {
+                    non_release_keys += 1;
+                    let wait = if k.code == KeyCode::Enter
+                        && (non_release_keys >= 2
+                            || last_key_at
+                                .is_some_and(|t| t.elapsed() < Duration::from_millis(60)))
+                    {
+                        Some(Duration::from_millis(30))
+                    } else if matches!(k.code, KeyCode::Esc | KeyCode::Char('<')) {
+                        Some(Duration::from_millis(5))
+                    } else {
+                        None
+                    };
+                    if matches!(k.code, KeyCode::Char(_) | KeyCode::Enter) {
+                        last_key_at = Some(Instant::now());
+                    }
+                    wait
+                }
+                _ => None,
+            };
             batch.push(ev);
-            if batch.len() >= 2048 || !event::poll(Duration::ZERO).unwrap_or(false) {
+            if batch.len() >= 16384 {
                 break;
             }
+            if !event::poll(Duration::ZERO).unwrap_or(false) {
+                let wait = coalesce_wait.or_else(|| {
+                    (non_release_keys >= 4 && drain_start.elapsed() < Duration::from_millis(120))
+                        .then(|| Duration::from_millis(8))
+                });
+                match wait {
+                    Some(w) if event::poll(w).unwrap_or(false) => continue,
+                    _ => break,
+                }
+            }
         }
+        let batch = sanitize_leaked_sgr_mouse(batch);
         for (idx, ev) in batch.iter().enumerate() {
             match ev {
-                Event::Mouse(m) => match m.kind {
+                Event::Mouse(m) => {
+                    if !matches!(m.kind, MouseEventKind::Moved) {
+                        needs_redraw = true;
+                    }
+                    match m.kind {
                     MouseEventKind::ScrollUp => state.scroll_up(3),
                     MouseEventKind::ScrollDown => state.scroll_down(3),
+                    MouseEventKind::Down(MouseButton::Right) => paste_from_clipboard(&mut state),
                     MouseEventKind::Down(MouseButton::Left) if m.row == 0 => {
                         if let Some((_, _, tab)) = state
                             .tab_hits
@@ -4015,7 +4790,7 @@ pub fn run_tui(
                             state.tab = tab;
                         }
                     }
-                    MouseEventKind::Down(MouseButton::Left) if state.tab == Tab::Chat => {
+                    MouseEventKind::Down(MouseButton::Left) => {
                         if let Some((_, _, target)) = state
                             .copy_hits
                             .iter()
@@ -4027,6 +4802,11 @@ pub fn run_tui(
                             .map(|(x, y, t)| (*x, *y, t.clone()))
                         {
                             let (key, maybe_text) = match target {
+                                CopyTarget::Input => (
+                                    (usize::MAX, None),
+                                    (!state.input.text.is_empty())
+                                        .then(|| state.input.text.clone()),
+                                ),
                                 CopyTarget::Entry(idx) => (
                                     (idx, None),
                                     state.entries.get(idx).and_then(entry_copy_text),
@@ -4051,8 +4831,13 @@ pub fn run_tui(
                         }
                     }
                     _ => {}
-                },
+                }
+                }
+                Event::Resize(_, _) => {
+                    needs_redraw = true;
+                }
                 Event::Paste(text) => {
+                    needs_redraw = true;
                     state.input.insert_str(text);
                 }
                 Event::Key(key) => {
@@ -4060,6 +4845,7 @@ pub fn run_tui(
                     if key.kind == KeyEventKind::Release {
                         continue;
                     }
+                    needs_redraw = true;
                     if key.code == KeyCode::Enter
                         && !key.modifiers.contains(KeyModifiers::SHIFT)
                         && !key.modifiers.contains(KeyModifiers::ALT)
@@ -4137,10 +4923,55 @@ fn handle_key(
                 interrupt.store(true, Ordering::SeqCst);
                 clear_prompt_queue(state);
                 state.status_note = "interrupting...".to_owned();
+            } else if !state.input.text.is_empty() {
+                let text = state.input.text.clone();
+                match copy_to_clipboard(&text) {
+                    Ok(()) => {
+                        state.copy_flash = Some(((usize::MAX, None), Instant::now()));
+                        state.status_note = format!(
+                            "copied input ({} bytes) — ctrl+c again on empty input to quit",
+                            text.len()
+                        );
+                    }
+                    Err(_) => {
+                        state.status_note = "copy failed".to_owned();
+                    }
+                }
             } else {
                 *should_quit = true;
             }
         }
+        KeyCode::Char('c') if alt => {
+            if !state.input.text.is_empty() {
+                let text = state.input.text.clone();
+                match copy_to_clipboard(&text) {
+                    Ok(()) => {
+                        state.copy_flash = Some(((usize::MAX, None), Instant::now()));
+                        state.status_note = format!("copied input ({} bytes)", text.len());
+                    }
+                    Err(_) => {
+                        state.status_note = "copy failed".to_owned();
+                    }
+                }
+            }
+        }
+        KeyCode::Char('x') if ctrl => {
+            if !state.input.text.is_empty() {
+                let text = state.input.text.clone();
+                match copy_to_clipboard(&text) {
+                    Ok(()) => {
+                        state.input.clear();
+                        state.copy_flash = Some(((usize::MAX, None), Instant::now()));
+                        state.status_note = format!("cut input ({} bytes)", text.len());
+                    }
+                    Err(_) => {
+                        state.status_note = "copy failed".to_owned();
+                    }
+                }
+            }
+        }
+        KeyCode::Char('v') | KeyCode::Char('V') if ctrl => paste_from_clipboard(state),
+        KeyCode::Insert if shift => paste_from_clipboard(state),
         KeyCode::Char('d') if ctrl => {
             if state.input.text.is_empty() && !state.busy {
                 *should_quit = true;
@@ -4549,8 +5380,21 @@ fn handle_key(
                             Some((rev, text)) => format!("rev {rev} ({} chars)", text.len()),
                             None => "none".to_owned(),
                         };
+                        let agents_md_str = if state.agents_md.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            state
+                                .agents_md
+                                .iter()
+                                .map(|e| {
+                                    let trunc = if e.truncated { ", truncated" } else { "" };
+                                    format!("{} ({} B{trunc})", e.scope, e.bytes)
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
                         state.entries.push(Entry::Notice(format!(
-                            "context: ~{} / {ctx_str} est tokens ({pct}) | epoch {} | {} messages | plan: {plan_str}",
+                            "context: ~{} / {ctx_str} est tokens ({pct}) | epoch {} | {} messages | plan: {plan_str} | agents.md: {agents_md_str}",
                             state.est_tokens, state.epoch, state.msg_count
                         )));
                     }
@@ -5123,6 +5967,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            agents_md: Vec::new(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -5220,6 +6065,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            agents_md: Vec::new(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -5284,17 +6130,25 @@ mod tests {
     }
 
     #[test]
-    fn encodes_utf16le_with_bom_for_windows_clipboard() {
-        let sample = "✅ → — ⚠️";
-        let bytes = encode_utf16le_with_bom(sample);
-        assert_eq!(&bytes[..2], &[0xFF, 0xFE]);
-        let units: Vec<u16> = bytes[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .collect();
-        assert_eq!(String::from_utf16(&units).unwrap(), sample);
+    fn encodes_utf16_nul_without_bom_for_windows_clipboard() {
+        for sample in ["pwsh", "✅ → — ⚠️"] {
+            let units = encode_utf16_nul(sample);
+            assert_ne!(units.first().copied(), Some(0xFEFF));
+            assert_eq!(units.last().copied(), Some(0));
+            let decoded = String::from_utf16(&units[..units.len() - 1]).unwrap();
+            assert_eq!(decoded, sample);
+        }
+    }
+
+    #[test]
+    fn decodes_utf16_nul_and_strips_bom_for_windows_paste() {
+        let mut normal = encode_utf16_nul(r"E:\Blood-Coding");
+        normal.extend_from_slice(&[b'X' as u16, b'Y' as u16]); // trailing garbage after NUL
+        assert_eq!(decode_utf16_nul(&normal), r"E:\Blood-Coding");
+
+        let mut with_bom = vec![0xFEFF];
+        with_bom.extend(encode_utf16_nul(r"E:\Blood-Coding"));
+        assert_eq!(decode_utf16_nul(&with_bom), r"E:\Blood-Coding");
     }
 
     #[test]
@@ -5348,6 +6202,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            agents_md: Vec::new(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -5442,6 +6297,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            agents_md: Vec::new(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -5484,6 +6340,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            agents_md: Vec::new(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -5544,6 +6401,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            agents_md: Vec::new(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -5605,6 +6463,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            agents_md: Vec::new(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -5662,6 +6521,78 @@ mod tests {
     }
 
     #[test]
+    fn enter_burst_paste_detects_trailing_newline_after_paste() {
+        let mut batch: Vec<Event> = "abcdef"
+            .chars()
+            .map(|c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)))
+            .collect();
+        batch.push(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(enter_is_burst_paste(&batch, batch.len() - 1));
+    }
+
+    #[test]
+    fn sanitize_leaked_sgr_mouse_strips_sequences_and_preserves_text() {
+        let to_events = |s: &str| -> Vec<Event> {
+            s.chars()
+                .map(|c| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)))
+                .collect()
+        };
+        let to_string = |evs: Vec<Event>| -> String {
+            evs.into_iter()
+                .filter_map(|e| match e {
+                    Event::Key(k) if k.kind != KeyEventKind::Release => match k.code {
+                        KeyCode::Char(c) => Some(c),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            to_string(sanitize_leaked_sgr_mouse(to_events("<65;58;15M"))),
+            ""
+        );
+        assert_eq!(
+            to_string(sanitize_leaked_sgr_mouse(to_events(
+                "<65;58;15M{<64;58;15M"
+            ))),
+            ""
+        );
+
+        let mut esc_seq = vec![
+            Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char('['),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            )),
+        ];
+        for c in "<64;120;-40M".chars() {
+            esc_seq.push(Event::Key(KeyEvent::new(
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+            )));
+            esc_seq.push(Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Char(c),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            )));
+        }
+        assert!(sanitize_leaked_sgr_mouse(esc_seq).is_empty());
+
+        assert_eq!(
+            to_string(sanitize_leaked_sgr_mouse(to_events("hello <world>"))),
+            "hello <world>"
+        );
+        assert_eq!(
+            to_string(sanitize_leaked_sgr_mouse(to_events("a < 5; b > 3"))),
+            "a < 5; b > 3"
+        );
+    }
+
+    #[test]
     fn agents_tab_tracks_running_subagent_tiles_and_chat_progress() {
         let info = RuntimeInfo {
             desktop_ready: false,
@@ -5673,6 +6604,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            agents_md: Vec::new(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -5791,6 +6723,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            agents_md: Vec::new(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -5900,6 +6833,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            agents_md: Vec::new(),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -5954,5 +6888,138 @@ mod tests {
             .map(|(spans, _)| spans.into_iter().map(|s| s.content.into_owned()).collect())
             .collect();
         assert_eq!(long_texts, vec!["abcde", "fghij", "kl"]);
+    }
+
+    #[test]
+    fn wrap_spans_matches_line_width_for_keycap_and_vs16_emojis() {
+        for sample in [
+            "## 3\u{FE0F}\u{20E3} Quick verification",
+            "│ 1\u{FE0F}\u{20E3} │ ⚠️ ok │",
+        ] {
+            let rows = wrap_spans_to_width(vec![Span::raw(sample)], 80);
+            for (row_spans, row_w) in &rows {
+                assert_eq!(*row_w, Line::from(row_spans.clone()).width(), "sample={sample}");
+            }
+        }
+
+        let boundary = wrap_spans_to_width(vec![Span::raw("a3\u{FE0F}\u{20E3}b")], 2);
+        let texts: Vec<String> = boundary
+            .into_iter()
+            .map(|(spans, row_w)| {
+                assert_eq!(row_w, Line::from(spans.clone()).width());
+                spans.into_iter().map(|s| s.content.into_owned()).collect()
+            })
+            .collect();
+        assert_eq!(texts, vec!["a", "3\u{FE0F}\u{20E3}", "b"]);
+    }
+
+    #[test]
+    fn normalizes_clipboard_trailing_newlines() {
+        assert_eq!(normalize_for_clipboard("pwsh\r\n"), "pwsh");
+        assert_eq!(normalize_for_clipboard("a\nb\n\n"), "a\nb");
+        assert_eq!(normalize_for_clipboard("line1\nline2\r"), "line1\nline2");
+        assert_eq!(normalize_for_clipboard("clean"), "clean");
+    }
+
+    #[test]
+    fn formats_work_timer_in_seconds_minutes_and_hours() {
+        assert_eq!(fmt_secs(0.4), "0.4s");
+        assert_eq!(fmt_secs(59.9), "59.9s");
+        assert_eq!(fmt_secs(60.0), "1m00s");
+        assert_eq!(fmt_secs(379.0), "6m19s");
+        assert_eq!(fmt_secs(3665.0), "1h01m05s");
+        assert_eq!(fmt_ms(65_000), "1m05s");
+        assert_eq!(fmt_ms(1_500), "1.5s");
+        assert_eq!(fmt_ms(42), "42ms");
+    }
+
+    #[test]
+    fn per_entry_cache_reuses_prior_entries_during_streaming_and_slices_viewport() {
+        let info = RuntimeInfo {
+            desktop_ready: false,
+            maze_ready: false,
+            maze_client: None,
+            catalogue: Arc::new(Catalogue::empty()),
+            mcp_tools: 0,
+            cron_jobs: 0,
+            read_only: false,
+            subagents: new_subagent_store(),
+            todos: new_todo_store(),
+            agents_md: Vec::new(),
+        };
+        let mut st = TuiState::new(
+            "m".to_owned(),
+            "http://x/v1".to_owned(),
+            String::new(),
+            info,
+            vec![],
+            None,
+            std::env::temp_dir().join("ariadne-tui-cache-sessions"),
+            std::env::temp_dir().join("ariadne-tui-cache-cron"),
+            std::env::temp_dir().join("ariadne-tui-cache-gateway"),
+            std::env::temp_dir().join("ariadne-tui-cache-history.txt"),
+            AriadneHome::new(std::env::temp_dir().join("ariadne-tui-cache-home")),
+            Config::default(),
+            None,
+            false,
+            102_400,
+        );
+        for i in 0..25 {
+            st.entries.push(Entry::User {
+                text: format!("Question {i}"),
+                clock: "12:00:00".to_owned(),
+            });
+            st.entries.push(Entry::Assistant {
+                text: format!("Answer {i}\n\n```rust\nfn f_{i}() {{}}\n```"),
+                ms: 120,
+            });
+        }
+        let body_w = 80usize;
+        let inner_w = 81usize;
+        st.sync_entry_cache(body_w, inner_w);
+        assert_eq!(st.entry_cache.len(), st.entries.len());
+        let prior_fps: Vec<(u64, usize)> = st.entry_cache[..st.entries.len() - 1]
+            .iter()
+            .map(|c| {
+                let c = c.as_ref().unwrap();
+                (c.fp, c.lines.len())
+            })
+            .collect();
+        let last_fp_before = st.entry_cache.last().unwrap().as_ref().unwrap().fp;
+
+        if let Some(Entry::Assistant { text, .. }) = st.entries.last_mut() {
+            text.push_str("\nStreaming more text.");
+        }
+        st.sync_entry_cache(body_w, inner_w);
+        let prior_fps_after: Vec<(u64, usize)> = st.entry_cache[..st.entries.len() - 1]
+            .iter()
+            .map(|c| {
+                let c = c.as_ref().unwrap();
+                (c.fp, c.lines.len())
+            })
+            .collect();
+        assert_eq!(prior_fps, prior_fps_after);
+        assert_ne!(
+            st.entry_cache.last().unwrap().as_ref().unwrap().fp,
+            last_fp_before
+        );
+
+        let cached_vrows: usize = st.entry_cache.iter().flatten().map(|c| c.total_vrows).sum();
+        let (all_lines, _) = st.build_lines(body_w);
+        let full_vrows: usize = all_lines
+            .iter()
+            .map(|l| {
+                let w = l.width();
+                if w == 0 { 1 } else { w.div_ceil(inner_w) }
+            })
+            .sum();
+        assert_eq!(cached_vrows, full_vrows);
+
+        st.max_scroll = 100_000;
+        st.scroll = 70_000;
+        st.scroll_down(5_000);
+        assert_eq!(st.scroll, 75_000);
+        st.scroll_up(10_000);
+        assert_eq!(st.scroll, 65_000);
     }
 }
