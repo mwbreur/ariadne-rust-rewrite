@@ -6,7 +6,7 @@
 //! redirects so a redirect target cannot bypass the check.
 
 use std::io::Read;
-use std::net::{IpAddr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -144,9 +144,17 @@ fn parse_url_authority(raw: &str) -> Result<(String, String, u16), String> {
     Ok((scheme, host, port))
 }
 
-/// Validate a URL against SSRF targets (schemes, metadata names, private/local IPs).
-pub fn is_safe_url(raw: &str) -> Result<(), String> {
-    let (_scheme, host, port) = parse_url_authority(raw)?;
+/// Resolve a host exactly once using `resolver`, reject every non-public answer,
+/// and return the validated socket addresses so the HTTP client can pin to this
+/// exact answer set (preventing DNS-rebinding TOCTOU between validation and connect).
+fn resolve_public_addrs_with<F>(
+    host: &str,
+    port: u16,
+    resolver: F,
+) -> Result<Vec<SocketAddr>, String>
+where
+    F: FnOnce(&str, u16) -> Result<Vec<SocketAddr>, String>,
+{
     if host == "localhost"
         || host.ends_with(".localhost")
         || host == "metadata.google.internal"
@@ -155,28 +163,56 @@ pub fn is_safe_url(raw: &str) -> Result<(), String> {
         return Err(format!("refused host '{host}'"));
     }
 
-    // Check IP literals directly before attempting DNS resolution.
+    // Check IP literals directly without invoking DNS resolution.
     if let Ok(ip) = host.parse::<IpAddr>() {
         if is_forbidden_ip(ip) {
             return Err(format!("refused non-public IP '{ip}'"));
         }
-        return Ok(());
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
-    let addrs = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?;
-    let mut saw_any = false;
-    for sa in addrs {
-        saw_any = true;
+    let addrs = resolver(host, port)?;
+    if addrs.is_empty() {
+        return Err(format!("no addresses resolved for '{host}'"));
+    }
+    for sa in &addrs {
         if is_forbidden_ip(sa.ip()) {
             return Err(format!("refused resolved non-public IP '{}'", sa.ip()));
         }
     }
-    if !saw_any {
-        return Err(format!("no addresses resolved for '{host}'"));
+    Ok(addrs)
+}
+
+fn resolve_public_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    resolve_public_addrs_with(host, port, |h, p| {
+        (h, p)
+            .to_socket_addrs()
+            .map(|iter| iter.collect())
+            .map_err(|e| format!("DNS resolution failed for '{h}': {e}"))
+    })
+}
+
+/// Validate a URL against SSRF targets (schemes, metadata names, private/local IPs).
+pub fn is_safe_url(raw: &str) -> Result<(), String> {
+    let (_scheme, host, port) = parse_url_authority(raw)?;
+    resolve_public_addrs(&host, port).map(|_| ())
+}
+
+fn build_pinned_client(
+    host: &str,
+    resolved: &[SocketAddr],
+) -> Result<reqwest::blocking::Client, String> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .redirect(Policy::none())
+        .user_agent(concat!("ariadne-rs/", env!("CARGO_PKG_VERSION")));
+    if host.parse::<IpAddr>().is_err() {
+        builder = builder.resolve_to_addrs(host, resolved);
     }
-    Ok(())
+    builder
+        .build()
+        .map_err(|e| format!("web_fetch client error: {e}"))
 }
 
 /// Lightly strip `<script>`, `<style>`, and HTML tags for compact model input.
@@ -253,17 +289,13 @@ pub fn fetch_url_with_policy(
     max_bytes: usize,
     policy: &WebsitePolicy,
 ) -> Result<Value, String> {
-    let (_scheme, host, _port) = parse_url_authority(url)?;
+    let (_scheme, host, port) = parse_url_authority(url)?;
     policy.check_host(&host)?;
-    is_safe_url(url)?;
+    // Pin reqwest to the exact DNS answers that passed the SSRF policy so it
+    // cannot perform a second lookup at connect time (DNS-rebinding SSRF).
+    let resolved = resolve_public_addrs(&host, port)?;
     let cap = max_bytes.clamp(256, HARD_WEB_MAX_BYTES);
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(15))
-        .redirect(Policy::none())
-        .user_agent(concat!("ariadne-rs/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("web_fetch client error: {e}"))?;
+    let client = build_pinned_client(&host, &resolved)?;
 
     let resp = client
         .get(url)
@@ -392,5 +424,84 @@ mod tests {
         };
         assert!(open.check_host("anything.org").is_ok());
         assert!(open.check_host("blocked.test").is_err());
+    }
+
+    #[test]
+    fn resolve_public_addrs_resolves_once_and_rejects_mixed_or_mapped() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Pure public answer set: called exactly once.
+        let calls = AtomicUsize::new(0);
+        let pub_addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let out = resolve_public_addrs_with("example.com", 443, |h, p| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!((h, p), ("example.com", 443));
+            Ok(vec![pub_addr])
+        })
+        .unwrap();
+        assert_eq!(out, vec![pub_addr]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // IP literal bypasses resolver completely.
+        let calls = AtomicUsize::new(0);
+        let lit = resolve_public_addrs_with("1.1.1.1", 80, |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![])
+        })
+        .unwrap();
+        assert_eq!(lit, vec!["1.1.1.1:80".parse().unwrap()]);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Mixed public + private answer must be rejected.
+        let mixed = resolve_public_addrs_with("rebind.example", 80, |_, _| {
+            Ok(vec![
+                "93.184.216.34:80".parse().unwrap(),
+                "127.0.0.1:80".parse().unwrap(),
+            ])
+        });
+        assert!(mixed.is_err());
+
+        // IPv4-mapped IPv6 metadata address must be rejected.
+        let mapped = resolve_public_addrs_with("rebind-v6.example", 80, |_, _| {
+            Ok(vec!["[::ffff:169.254.169.254]:80".parse().unwrap()])
+        });
+        assert!(mapped.is_err());
+
+        // Empty DNS result must be rejected.
+        let empty = resolve_public_addrs_with("empty.example", 80, |_, _| Ok(vec![]));
+        assert!(empty.is_err());
+    }
+
+    #[test]
+    fn pinned_client_connects_to_validated_addr_and_preserves_host_header() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            );
+            req
+        });
+
+        let client = build_pinned_client("rebind.invalid", &[addr]).unwrap();
+        let url = format!("http://rebind.invalid:{}/hello", addr.port());
+        let resp = client.get(&url).send().unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        assert_eq!(resp.text().unwrap(), "ok");
+
+        let req = srv.join().unwrap().to_ascii_lowercase();
+        assert!(
+            req.contains(&format!("host: rebind.invalid:{}", addr.port()))
+                || req.contains("host: rebind.invalid\r\n"),
+            "missing original Host header in request: {req}"
+        );
     }
 }

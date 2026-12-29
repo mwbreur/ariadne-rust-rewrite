@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.17] - 2026-12-30
+
+### Fixed
+- **SSRF DNS-rebinding fix (#10)**: resolved hostnames once in `web_fetch` via `resolve_public_addrs_with`, rejected empty/mixed/private/mapped-IPv6 answers, and pinned `reqwest` connections with `resolve_to_addrs` while preserving the `Host` header, TLS SNI, and disabled redirects.
+- **Rollback-safe multi-file `apply_patch` (#11)**: added a 4-phase staged commit protocol (validate & exact-byte backup → stage all temp files → commit writes with race-safe `Add` → commit deletes) with reverse-order rollback on failure, explicit `PARTIAL ROLLBACK` reporting when restoration fails, and 7 deterministic failure-injection tests.
+- **Router-mode `n_ctx` detection**: ignored `n_ctx: 0` / `role: "router"` in `llama-server` `/props` and extracted `--ctx-size` / `-c` from `/v1/models` `status.args` so auto-compaction tracks the true window size in router mode.
+
 ## [1.3.16] - 2026-12-29
 
 ### Fixed
