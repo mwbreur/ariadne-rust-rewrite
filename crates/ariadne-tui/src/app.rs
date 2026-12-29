@@ -244,6 +244,10 @@ pub fn discover_agents_md(home_dir: &Path, cwd: &Path, max_bytes: usize) -> Load
     }
 }
 
+/// Thread-safe handle to the active `ModelConfig` so live `/provider` and `/model`
+/// switches propagate to newly spawned `delegate_task` subagents.
+pub type SharedModelConfig = Arc<Mutex<ariadne_core::ModelConfig>>;
+
 /// Live status of optional external pods and local knowledge detected at startup.
 #[derive(Clone)]
 pub struct RuntimeInfo {
@@ -257,6 +261,7 @@ pub struct RuntimeInfo {
     pub subagents: SubagentStore,
     pub todos: TodoStore,
     pub agents_md: Vec<AgentsMdEntry>,
+    pub active_model: SharedModelConfig,
 }
 
 /// Construct a `DesktopClient` from config, returning `None` if no transport is configured
@@ -617,6 +622,7 @@ fn run_one_subagent(
 
 fn make_delegate_tool(
     cfg: Config,
+    active_model: SharedModelConfig,
     child_registry: Arc<ToolRegistry>,
     parent_interrupt: Arc<AtomicBool>,
     subagents: SubagentStore,
@@ -665,11 +671,16 @@ fn make_delegate_tool(
                         .clamp(1, 32) as usize;
                     specs.push((g.to_owned(), extra.to_owned(), max_it));
                 }
+                let mut run_cfg = cfg.clone();
+                run_cfg.model = active_model
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
                 let results: Vec<Result<Value, String>> = std::thread::scope(|scope| {
                     let handles: Vec<_> = specs
                         .iter()
                         .map(|(g, extra, max_it)| {
-                            let cfg = &cfg;
+                            let cfg = &run_cfg;
                             let reg = &child_registry;
                             let intr = &parent_interrupt;
                             let store = &subagents;
@@ -714,8 +725,13 @@ fn make_delegate_tool(
                 .unwrap_or(12)
                 .clamp(1, 32) as usize;
 
+            let mut run_cfg = cfg.clone();
+            run_cfg.model = active_model
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
             let v = run_one_subagent(
-                &cfg,
+                &run_cfg,
                 &child_registry,
                 &parent_interrupt,
                 &subagents,
@@ -1098,6 +1114,7 @@ pub fn build_registry_with_interrupt(
         subagents: new_subagent_store(),
         todos,
         agents_md: Vec::new(),
+        active_model: Arc::new(Mutex::new(cfg.model.clone())),
     };
     (Arc::new(reg), info)
 }
@@ -1115,6 +1132,7 @@ pub fn build_agent(home: &AriadneHome, cfg: &Config) -> Result<(Agent, RuntimeIn
     }
     parent_reg.register(make_delegate_tool(
         cfg.clone(),
+        Arc::clone(&info.active_model),
         child_registry,
         Arc::clone(&interrupt),
         Arc::clone(&info.subagents),
@@ -1519,7 +1537,8 @@ mod tests {
         cfg.model.base_url = format!("http://{addr}/v1");
         let subagents = new_subagent_store();
         let entry = make_delegate_tool(
-            cfg,
+            cfg.clone(),
+            Arc::new(Mutex::new(cfg.model.clone())),
             Arc::new(ToolRegistry::new()),
             Arc::new(AtomicBool::new(false)),
             Arc::clone(&subagents),

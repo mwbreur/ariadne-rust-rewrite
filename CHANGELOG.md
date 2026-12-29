@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.14] - 2026-12-29
+
+### Added
+- **Zero-YAML `/provider` & `/model` manager**: added persistent `ProviderStore` (`<home>/state/providers.json`, atomic write with `0600` permissions on Unix, `$ENV_VAR`/`${ENV_VAR}` key resolution, masked display, name/URL/CTL validation, and built-in `limbo`/`ollama`/`lmstudio`/`openrouter`/`openai` presets).
+- **Interactive TUI modals & `OPTIONS` rows**: added `/provider` picker (`a` add form with `F2` presets & `Ctrl+V` paste, `t` async connection test, `d` delete, `Enter` switch live), live filterable `/model` picker (`/v1/models` with `Ctrl+R` refresh), and `provider` / `model` rows on the `OPTIONS` tab (`F4`).
+- **CLI parity**: added `ariadne provider [list|add <name> <url> [model] [key|$ENV]|use <name|default>|remove <name>|presets|test [name]]`.
+
+### Changed
+- **Live mid-session provider hot-swap**: added `Agent::set_llm` so switching providers preserves conversation history, shares the active `ModelConfig` with `delegate_task` subagents, and asynchronously re-probes `/props` + `/v1/models` to refresh `n_ctx`, `vision`, and cached model lists.
+
 ## [1.3.13] - 2026-12-29
 
 ### Added
