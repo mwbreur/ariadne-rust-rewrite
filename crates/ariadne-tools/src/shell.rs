@@ -150,9 +150,26 @@ fn build_command(cmd: &str) -> (Command, TempScript) {
 }
 
 #[cfg(not(windows))]
+fn resolve_unix_shell() -> std::ffi::OsString {
+    if let Ok(prefix) = std::env::var("PREFIX") {
+        let termux_sh = std::path::PathBuf::from(prefix).join("bin/sh");
+        if termux_sh.exists() {
+            return termux_sh.into_os_string();
+        }
+    }
+    for candidate in ["/bin/sh", "/system/bin/sh"] {
+        let p = std::path::Path::new(candidate);
+        if p.exists() {
+            return p.as_os_str().to_owned();
+        }
+    }
+    std::ffi::OsString::from("sh")
+}
+
+#[cfg(not(windows))]
 fn build_command(cmd: &str) -> (Command, TempScript) {
     use std::os::unix::process::CommandExt;
-    let mut c = Command::new("sh");
+    let mut c = Command::new(resolve_unix_shell());
     c.arg("-c").arg(cmd);
     // Put the shell in its own process group so timeouts can kill the whole tree.
     c.process_group(0);

@@ -60,8 +60,82 @@ jobs:
           name: ${{ matrix.artifact }}
           path: dist/ariadne-*
 
+  android:
+    name: ariadne-android-arm64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Locate or install Android NDK
+        shell: bash
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_DIR=""
+          if [ -d "${SDK}/ndk" ]; then
+            NDK_DIR="$(ls -1d "${SDK}/ndk/"* 2>/dev/null | sort -V | tail -n1 || true)"
+          fi
+          if [ -z "${NDK_DIR}" ] || [ ! -x "${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" ]; then
+            yes | "${SDK}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+            "${SDK}/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+            NDK_DIR="${SDK}/ndk/27.2.12479018"
+          fi
+          CLANG="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          test -x "${CLANG}"
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${CLANG}" >> "${GITHUB_ENV}"
+          echo "CC_aarch64_linux_android=${CLANG}" >> "${GITHUB_ENV}"
+          echo "AR_aarch64_linux_android=${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" >> "${GITHUB_ENV}"
+
+      - name: Build aarch64-linux-android Rust binary
+        run: cargo build --release --target aarch64-linux-android --bin ariadne
+
+      - name: Stage native lib and launcher icon
+        run: |
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          mkdir -p android/app/src/main/res/mipmap-xxxhdpi
+          cp target/aarch64-linux-android/release/ariadne android/app/src/main/jniLibs/arm64-v8a/libariadne.so
+          cp assets/ariadne.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          cp assets/ariadne.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png
+
+      - name: Build APK
+        run: gradle -p android assembleRelease
+
+      - name: Stage versioned Android artifacts
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME}"
+          else
+            VER="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          fi
+          mkdir -p dist
+          APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
+          test -s "${APK_SRC}"
+          unzip -l "${APK_SRC}" | grep "lib/arm64-v8a/libariadne.so"
+          cp "${APK_SRC}" "dist/ariadne-${VER}-android-arm64.apk"
+          cp target/aarch64-linux-android/release/ariadne "dist/ariadne-${VER}-android-arm64"
+          ls -lh dist/ariadne-*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ariadne-android-arm64
+          path: dist/ariadne-*
+
   publish:
-    needs: build
+    needs: [build, android]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:

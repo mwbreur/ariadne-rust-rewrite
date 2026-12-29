@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.18] - 2026-12-30
+
+### Added
+- **One-tap Android APK (`android/`)**: native Kotlin/WebView wrapper that embeds `libariadne.so` (`arm64-v8a`), launches `ariadne --serve 127.0.0.1:18491` with a random per-launch bearer token, auto-authenticates via `#token=`, wires file/image upload (`onShowFileChooser`), and provides clean error + retry UI.
+- **Web Mission Control Provider Manager**: added `/api/providers` (`GET`/`POST`), `/api/providers/use`, `/api/providers/remove`, and `/api/providers/test` endpoints backed by live `ProviderStore` loading, plus a touch-friendly Providers card (OpenRouter, Limbo/LAN, Ollama, OpenAI presets) in `dashboard.html`.
+- **Android & Termux runtime support**: resolved `$PREFIX/bin/sh` / `/bin/sh` / `/system/bin/sh` in `shell.rs` and added `termux-clipboard-set` / `termux-clipboard-get` fallbacks in `tui.rs`.
+- **Android CI & Release artifacts**: added `.github/workflows/android.yml` and an `android` release job publishing both `ariadne-vX.Y.Z-android-arm64.apk` and standalone Termux `ariadne-vX.Y.Z-android-arm64` binaries.
+
 ## [1.3.17] - 2026-12-30
 
 ### Fixed

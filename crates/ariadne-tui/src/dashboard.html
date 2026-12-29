@@ -430,6 +430,29 @@
   </div>
 
   <div class="stack">
+    <section class="card">
+      <h2>
+        <span>Providers <span id="prov-active" class="muted" style="font-weight:400">default</span></span>
+        <button id="btn-prov-default" class="mini" type="button">Use Default</button>
+      </h2>
+      <div class="chips" style="margin-bottom:8px">
+        <button class="mini prov-preset" type="button" data-name="openrouter" data-url="https://openrouter.ai/api/v1" data-model="">OpenRouter</button>
+        <button class="mini prov-preset" type="button" data-name="limbo" data-url="http://192.168.1.8:8080/v1" data-model="">Limbo / LAN</button>
+        <button class="mini prov-preset" type="button" data-name="ollama" data-url="http://127.0.0.1:11434/v1" data-model="">Ollama</button>
+        <button class="mini prov-preset" type="button" data-name="openai" data-url="https://api.openai.com/v1" data-model="">OpenAI</button>
+      </div>
+      <ul id="prov-list" class="list" style="margin-bottom:8px"><li class="muted">No saved providers yet</li></ul>
+      <form id="prov-form" class="inline-form" style="flex-wrap:wrap">
+        <input id="prov-name" placeholder="name (e.g. openrouter)" required style="min-width:120px;flex:1">
+        <input id="prov-url" placeholder="https://.../v1" required style="min-width:180px;flex:2">
+        <input id="prov-key" type="password" placeholder="API key (optional)" style="min-width:140px;flex:1">
+        <input id="prov-model" placeholder="model (optional)" style="min-width:140px;flex:1">
+        <button id="btn-prov-test" class="mini" type="button">Test</button>
+        <button class="mini" type="submit">Save &amp; Use</button>
+      </form>
+      <div id="prov-msg" class="muted" style="font-size:0.72rem;margin-top:6px"></div>
+    </section>
+
     <section id="desktop-card" class="card" style="display:none">
       <h2>
         <span>Live Desktop Preview <span id="desk-meta" class="muted" style="font-weight:400"></span></span>
@@ -513,6 +536,14 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const tokenEl = $('token');
+if (location.hash && location.hash.startsWith('#token=')) {
+  const hashTok = decodeURIComponent(location.hash.slice(7));
+  if (hashTok) {
+    sessionStorage.setItem('ariadne_token', hashTok);
+    tokenEl.style.display = 'none';
+  }
+  history.replaceState(null, '', location.pathname + location.search);
+}
 tokenEl.value = sessionStorage.getItem('ariadne_token') || '';
 tokenEl.addEventListener('input', () => sessionStorage.setItem('ariadne_token', tokenEl.value.trim()));
 
@@ -1297,8 +1328,140 @@ $('desk-img').addEventListener('click', () => {
   $('modal-bg').style.display = 'flex';
 });
 
+async function loadProviders() {
+  try {
+    const res = await fetch('/api/providers', { headers: authHeaders() });
+    if (!res.ok) return;
+    const d = await res.json();
+    $('prov-active').textContent = d.active || 'default';
+    const ul = $('prov-list');
+    ul.innerHTML = '';
+    const list = d.providers || [];
+    if (!list.length) {
+      ul.innerHTML = '<li class="muted">Using config.yaml default (' + escHtml(d.default_base_url || '') + ')</li>';
+      return;
+    }
+    for (const p of list) {
+      const li = document.createElement('li');
+      const isActive = d.active === p.name;
+      li.style.display = 'flex';
+      li.style.justifyContent = 'space-between';
+      li.style.alignItems = 'center';
+      li.style.gap = '6px';
+      li.innerHTML = '<span><strong>' + escHtml(p.name) + '</strong>' +
+        (isActive ? ' <span class="badge ok">active</span>' : '') +
+        ' <span class="muted" style="font-size:0.72rem">' + escHtml(p.base_url) +
+        (p.model ? ' · ' + escHtml(p.model) : '') +
+        ' · key:' + escHtml(p.api_key_masked || 'none') + '</span></span>' +
+        '<span style="display:flex;gap:4px"></span>';
+      const actions = li.lastElementChild;
+      if (!isActive) {
+        const useBtn = document.createElement('button');
+        useBtn.type = 'button';
+        useBtn.className = 'mini';
+        useBtn.textContent = 'Use';
+        useBtn.addEventListener('click', async () => {
+          await fetch('/api/providers/use', {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ name: p.name }),
+          });
+          await Promise.all([loadProviders(), loadModels(), refresh(), runDoctor()]);
+        });
+        actions.appendChild(useBtn);
+      }
+      const rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.className = 'mini danger';
+      rmBtn.textContent = 'Del';
+      rmBtn.addEventListener('click', async () => {
+        await fetch('/api/providers/remove', {
+          method: 'POST',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ name: p.name }),
+        });
+        await Promise.all([loadProviders(), loadModels(), refresh(), runDoctor()]);
+      });
+      actions.appendChild(rmBtn);
+      ul.appendChild(li);
+    }
+  } catch {}
+}
+
+document.querySelectorAll('.prov-preset').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    $('prov-name').value = btn.dataset.name || '';
+    $('prov-url').value = btn.dataset.url || '';
+    $('prov-model').value = btn.dataset.model || '';
+    $('prov-key').focus();
+    $('prov-msg').textContent = 'Preset loaded — enter API key (if needed) and tap Test or Save & Use.';
+  });
+});
+
+$('btn-prov-default').addEventListener('click', async () => {
+  await fetch('/api/providers/use', {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ name: 'default' }),
+  });
+  $('prov-msg').textContent = 'Switched to config.yaml default provider.';
+  await Promise.all([loadProviders(), loadModels(), refresh(), runDoctor()]);
+});
+
+$('btn-prov-test').addEventListener('click', async () => {
+  const base_url = $('prov-url').value.trim();
+  const api_key = $('prov-key').value.trim();
+  const msg = $('prov-msg');
+  if (!base_url) { msg.textContent = 'Enter a Base URL first.'; return; }
+  msg.textContent = 'Testing /v1/models…';
+  try {
+    const res = await fetch('/api/providers/test', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ base_url, api_key }),
+    });
+    const d = await res.json();
+    if (!d.ok) { msg.textContent = 'Failed: ' + (d.error || ('HTTP ' + res.status)); return; }
+    msg.textContent = 'OK — ' + d.count + ' model(s) found.';
+    if (d.models && d.models.length) {
+      const sel = $('model-select');
+      sel.innerHTML = '';
+      for (const m of d.models) {
+        const opt = document.createElement('option');
+        opt.value = m;
+        opt.textContent = m;
+        sel.appendChild(opt);
+      }
+      if (!$('prov-model').value.trim()) $('prov-model').value = d.models[0];
+    }
+  } catch (e) { msg.textContent = String(e); }
+});
+
+$('prov-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const msg = $('prov-msg');
+  const body = {
+    name: $('prov-name').value.trim(),
+    base_url: $('prov-url').value.trim(),
+    api_key: $('prov-key').value.trim(),
+    model: $('prov-model').value.trim(),
+    activate: true,
+  };
+  const res = await fetch('/api/providers', {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(body),
+  });
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok || !d.ok) { msg.textContent = d.error || ('HTTP ' + res.status); return; }
+  $('prov-key').value = '';
+  msg.textContent = 'Saved & activated ' + body.name + '.';
+  await Promise.all([loadProviders(), loadModels(), refresh(), runDoctor()]);
+});
+
 refresh();
 runDoctor();
+loadProviders();
 loadModels();
 refreshGit();
 setInterval(() => { refresh(); refreshGit(); }, 15000);
