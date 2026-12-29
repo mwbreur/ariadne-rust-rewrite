@@ -228,6 +228,8 @@ pub struct AgentConfig {
     pub system_prompt: String,
     pub reasoning_effort: String,
     pub thinking_budget: u64,
+    pub load_agents_md: bool,
+    pub agents_md_max_bytes: usize,
     pub retry: RetryConfig,
 }
 
@@ -238,6 +240,8 @@ impl Default for AgentConfig {
             system_prompt: String::new(),
             reasoning_effort: String::new(),
             thinking_budget: 0,
+            load_agents_md: true,
+            agents_md_max_bytes: 24_576,
             retry: RetryConfig::default(),
         }
     }
@@ -427,6 +431,15 @@ impl Config {
                 && !trimmed.eq_ignore_ascii_case("false")
             {
                 self.memory.auto_soak = false;
+            }
+        }
+        if let Ok(v) = std::env::var("DD_NO_AGENTS_MD") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("0")
+                && !trimmed.eq_ignore_ascii_case("false")
+            {
+                self.agent.load_agents_md = false;
             }
         }
         if let Ok(v) = std::env::var("DESKTOPD_SOCKET")
@@ -648,5 +661,21 @@ command_denylist: ["mkfs", "dd"]
         assert_eq!(cfg.tool_output.max_bytes, 16_000);
         assert_eq!(cfg.tool_output.max_lines, 3_000);
         assert_eq!(cfg.command_denylist, vec!["mkfs", "dd"]);
+        assert!(cfg.agent.load_agents_md);
+        assert_eq!(cfg.agent.agents_md_max_bytes, 24_576);
+    }
+
+    #[test]
+    fn parses_agents_md_config_overrides() {
+        let cfg = Config::from_yaml_str(
+            r#"
+agent:
+  load_agents_md: false
+  agents_md_max_bytes: 8192
+"#,
+        )
+        .unwrap();
+        assert!(!cfg.agent.load_agents_md);
+        assert_eq!(cfg.agent.agents_md_max_bytes, 8_192);
     }
 }
