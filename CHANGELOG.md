@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.16] - 2026-12-29
+
+### Fixed
+- **Auto-detect & clean displayed model name**: extracted `model_alias` / `model_path` from `llama-server` `/props` (with single-model `/v1/models` fallback) whenever `model.name` is empty, both at startup and after `/provider` switch. Normalized local GGUF paths (stripping directories and `.gguf`) at UI render sites while keeping provider slugs like `qwen/qwen3-coder:free` intact and leaving multi-model APIs empty for `/model` selection.
+
 ## [1.3.15] - 2026-12-29
 
 ### Changed

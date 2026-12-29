@@ -13,8 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ariadne_agent::{
-    AgentEvent, CallMetrics, OpenAiClient, RunOutcome, fetch_model_context_length,
-    fetch_models_list, probe_models_endpoint, probe_server_props,
+    AgentEvent, CallMetrics, OpenAiClient, RunOutcome, clean_model_display_name,
+    fetch_model_context_length, fetch_models_list, probe_models_endpoint, probe_server_props,
 };
 use ariadne_core::{
     AriadneHome, Config, Message, ModelConfig, ProviderProfile, ProviderStore, Session,
@@ -315,6 +315,7 @@ enum WorkerMsg {
     ProviderProbed {
         base_url: String,
         model: String,
+        server_model: Option<String>,
         n_ctx: u64,
         vision: Option<bool>,
         models: Result<Vec<String>, String>,
@@ -1467,7 +1468,10 @@ impl TuiState {
             lines.push(Line::from(spans));
         }
         lines.push(Line::raw(""));
-        let sub = format!("ariadne agent harness  ·  {}", self.model);
+        let sub = format!(
+            "ariadne agent harness  ·  {}",
+            clean_model_display_name(&self.model)
+        );
         lines.push(Line::from(vec![
             Span::raw(pad_left(UnicodeWidthStr::width(sub.as_str()))),
             Span::styled(sub, Style::default().fg(th.muted)),
@@ -2373,7 +2377,7 @@ impl TuiState {
             ])
         };
         let session_lines = vec![
-            s_row("model", self.model.clone(), val),
+            s_row("model", clean_model_display_name(&self.model), val),
             s_row("server", server.to_owned(), val),
             s_row(
                 "effort",
@@ -2894,7 +2898,7 @@ impl TuiState {
                 };
                 let lines = vec![
                     Line::from(Span::styled("ENGINE", head)),
-                    kv("model", self.model.clone()),
+                    kv("model", clean_model_display_name(&self.model)),
                     kv("endpoint", self.base_url.clone()),
                     kv(
                         "context",
@@ -3096,7 +3100,7 @@ impl TuiState {
                     .clone()
                     .unwrap_or_else(|| "default".to_owned());
                 let prov_choice = format!("{active_prov_label} ({})", self.base_url);
-                let model_choice = self.model.clone();
+                let model_choice = clean_model_display_name(&self.model);
                 let opts: [(&str, Vec<String>, usize, &str); 7] = [
                     (
                         "verbosity",
@@ -3210,7 +3214,10 @@ impl TuiState {
                 ]));
                 lines.push(Line::from(vec![
                     Span::styled("  model     ", Style::default().fg(th.label)),
-                    Span::styled(self.model.clone(), Style::default().fg(th.text)),
+                    Span::styled(
+                        clean_model_display_name(&self.model),
+                        Style::default().fg(th.text),
+                    ),
                 ]));
                 lines.push(Line::from(vec![
                     Span::styled("  endpoint  ", Style::default().fg(th.label)),
@@ -4972,6 +4979,7 @@ pub fn run_tui(
                         let mdl = mcfg.name;
                         thread::spawn(move || {
                             let props = probe_server_props(&url, &key, Duration::from_secs(2));
+                            let server_model = props.as_ref().and_then(|p| p.model_name.clone());
                             let n_ctx = fetch_model_context_length(
                                 &url,
                                 &key,
@@ -4985,6 +4993,7 @@ pub fn run_tui(
                             let _ = tx.send(WorkerMsg::ProviderProbed {
                                 base_url: url,
                                 model: mdl,
+                                server_model,
                                 n_ctx,
                                 vision,
                                 models,
@@ -5004,6 +5013,7 @@ pub fn run_tui(
                     thread::spawn(move || {
                         let props =
                             probe_server_props(&base_url, &api_key, Duration::from_secs(2));
+                        let server_model = props.as_ref().and_then(|p| p.model_name.clone());
                         let n_ctx = fetch_model_context_length(
                             &base_url,
                             &api_key,
@@ -5018,6 +5028,7 @@ pub fn run_tui(
                         let _ = tx.send(WorkerMsg::ProviderProbed {
                             base_url,
                             model,
+                            server_model,
                             n_ctx,
                             vision,
                             models,
@@ -5065,20 +5076,32 @@ pub fn run_tui(
     });
 
     let mut term = TerminalGuard::enter();
+    let server_props = ariadne_agent::probe_server_props(
+        &cfg.model.base_url,
+        &cfg.model.api_key,
+        Duration::from_secs(2),
+    );
+    let mut model = model;
+    if model.trim().is_empty() {
+        if let Some(name) = server_props.as_ref().and_then(|p| p.model_name.clone()) {
+            model = name;
+        } else if let Ok(ms) = fetch_models_list(
+            &cfg.model.base_url,
+            &cfg.model.api_key,
+            Duration::from_secs(2),
+        )
+            && ms.len() == 1
+        {
+            model = clean_model_display_name(&ms[0]);
+        }
+    }
     let n_ctx = fetch_model_context_length(
         &cfg.model.base_url,
         &cfg.model.api_key,
         &model,
         Duration::from_secs(2),
     )
-    .or_else(|| {
-        ariadne_agent::probe_server_props(
-            &cfg.model.base_url,
-            &cfg.model.api_key,
-            Duration::from_secs(2),
-        )
-        .and_then(|p| p.n_ctx)
-    })
+    .or_else(|| server_props.as_ref().and_then(|p| p.n_ctx))
     .unwrap_or(0);
     let mut state = TuiState::new(
         model,
@@ -5185,11 +5208,21 @@ pub fn run_tui(
                 WorkerMsg::ProviderProbed {
                     base_url,
                     model: probed_model,
+                    server_model,
                     n_ctx,
                     vision,
                     models,
                 } => {
                     if base_url == state.base_url {
+                        if state.model.trim().is_empty() {
+                            if let Some(sm) = server_model {
+                                state.model = sm;
+                            } else if let Ok(ref ms) = models
+                                && ms.len() == 1
+                            {
+                                state.model = clean_model_display_name(&ms[0]);
+                            }
+                        }
                         if n_ctx > 0 && (probed_model.is_empty() || probed_model == state.model) {
                             state.n_ctx = n_ctx;
                             let _ = cmd_tx.send(UiCmd::SetWindow(n_ctx as i64));
@@ -6584,7 +6617,11 @@ fn apply_provider_switch(state: &mut TuiState, name: &str, cmd_tx: &mpsc::Sender
     if let Ok(mut am) = state.active_model.lock() {
         *am = next_cfg.clone();
     }
-    state.status_note = format!("provider: {label} ({})", state.model);
+    state.status_note = if state.model.is_empty() {
+        format!("provider: {label}")
+    } else {
+        format!("provider: {label} ({})", clean_model_display_name(&state.model))
+    };
     let _ = cmd_tx.send(UiCmd::SetProvider(next_cfg));
 }
 
