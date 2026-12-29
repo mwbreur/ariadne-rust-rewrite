@@ -165,7 +165,7 @@ enum ActiveModal {
         note: String,
     },
     ProviderAdd {
-        fields: [String; 4], // [name, base_url, model, api_key]
+        fields: [String; 4], // [name, base_url, api_key, model]
         focus: usize,
         preset_idx: usize,
         err: String,
@@ -3629,8 +3629,8 @@ impl TuiState {
                 let labels = [
                     ("Name", "e.g. openrouter or my-limbo"),
                     ("Base URL", "http://127.0.0.1:8080/v1"),
-                    ("Model", "optional default model"),
                     ("API Key", "literal or $OPENROUTER_API_KEY"),
+                    ("Model", "leave empty to pick from /v1/models"),
                 ];
                 let mut lines = vec![
                     Line::from(Span::styled(
@@ -3642,7 +3642,7 @@ impl TuiState {
                 for (idx, (label, hint)) in labels.iter().enumerate() {
                     let is_focus = *focus == idx;
                     let raw = &fields[idx];
-                    let shown = if idx == 3 && !raw.is_empty() && !raw.starts_with('$') {
+                    let shown = if idx == 2 && !raw.is_empty() && !raw.starts_with('$') {
                         "•".repeat(raw.chars().count().min(40))
                     } else {
                         raw.clone()
@@ -5867,11 +5867,20 @@ fn handle_key(
                                         state.entries.push(Entry::Error(e));
                                         return;
                                     }
+                                    let model_empty = parts
+                                        .get(3)
+                                        .copied()
+                                        .unwrap_or("")
+                                        .trim()
+                                        .is_empty();
                                     apply_provider_switch(state, &norm, cmd_tx);
                                     state.entries.push(Entry::Notice(format!(
                                         "saved and switched to provider '{norm}' ({})",
                                         state.base_url
                                     )));
+                                    if model_empty {
+                                        open_model_picker(state, cmd_tx);
+                                    }
                                 }
                                 Some("use") if parts.len() >= 2 => {
                                     apply_provider_switch(state, parts[1], cmd_tx);
@@ -6622,7 +6631,7 @@ fn handle_modal_key(
                     let presets = builtin_provider_presets();
                     let p = &presets[0];
                     state.active_modal = Some(ActiveModal::ProviderAdd {
-                        fields: [p.name.clone(), p.base_url.clone(), p.model.clone(), p.api_key.clone()],
+                        fields: [p.name.clone(), p.base_url.clone(), p.api_key.clone(), p.model.clone()],
                         focus: 2,
                         preset_idx: 1,
                         err: String::new(),
@@ -6678,30 +6687,32 @@ fn handle_modal_key(
             preset_idx,
             err,
         } => {
-            let try_save = |state: &mut TuiState, fields: &[String; 4]| -> Result<String, String> {
-                let name = ProviderStore::validate_name(&fields[0])?;
-                let profile = ProviderProfile {
-                    name: name.clone(),
-                    base_url: fields[1].clone(),
-                    model: fields[2].clone(),
-                    api_key: fields[3].clone(),
-                    vision: true,
-                    reasoning_effort: String::new(),
-                    referer: if fields[1].contains("openrouter.ai") {
-                        "https://github.com/ITERFORM/Ariadne".to_owned()
-                    } else {
-                        String::new()
-                    },
-                    app_title: if fields[1].contains("openrouter.ai") {
-                        "Ariadne".to_owned()
-                    } else {
-                        String::new()
-                    },
+            let try_save =
+                |state: &mut TuiState, fields: &[String; 4]| -> Result<(String, bool), String> {
+                    let name = ProviderStore::validate_name(&fields[0])?;
+                    let model_empty = fields[3].trim().is_empty();
+                    let profile = ProviderProfile {
+                        name: name.clone(),
+                        base_url: fields[1].clone(),
+                        api_key: fields[2].clone(),
+                        model: fields[3].clone(),
+                        vision: true,
+                        reasoning_effort: String::new(),
+                        referer: if fields[1].contains("openrouter.ai") {
+                            "https://github.com/ITERFORM/Ariadne".to_owned()
+                        } else {
+                            String::new()
+                        },
+                        app_title: if fields[1].contains("openrouter.ai") {
+                            "Ariadne".to_owned()
+                        } else {
+                            String::new()
+                        },
+                    };
+                    state.provider_store.upsert(profile)?;
+                    state.provider_store.save(&state.home.providers_file())?;
+                    Ok((name, model_empty))
                 };
-                state.provider_store.upsert(profile)?;
-                state.provider_store.save(&state.home.providers_file())?;
-                Ok(name)
-            };
             match key.code {
                 KeyCode::Esc => open_provider_picker(state),
                 KeyCode::Tab | KeyCode::Down => {
@@ -6715,17 +6726,20 @@ fn handle_modal_key(
                 KeyCode::F(2) => {
                     let presets = builtin_provider_presets();
                     let p = &presets[*preset_idx % presets.len()];
-                    *fields = [p.name.clone(), p.base_url.clone(), p.model.clone(), p.api_key.clone()];
+                    *fields = [p.name.clone(), p.base_url.clone(), p.api_key.clone(), p.model.clone()];
                     *preset_idx = (*preset_idx + 1) % presets.len();
                     err.clear();
                     state.active_modal = Some(modal);
                 }
                 KeyCode::Char('s') | KeyCode::Char('S') if ctrl => match try_save(state, fields) {
-                    Ok(name) => {
+                    Ok((name, model_empty)) => {
                         apply_provider_switch(state, &name, cmd_tx);
                         state.entries.push(Entry::Notice(format!(
                             "saved and switched to provider '{name}'"
                         )));
+                        if model_empty {
+                            open_model_picker(state, cmd_tx);
+                        }
                     }
                     Err(e) => {
                         *err = e;
@@ -6738,11 +6752,14 @@ fn handle_modal_key(
                         state.active_modal = Some(modal);
                     } else {
                         match try_save(state, fields) {
-                            Ok(name) => {
+                            Ok((name, model_empty)) => {
                                 apply_provider_switch(state, &name, cmd_tx);
                                 state.entries.push(Entry::Notice(format!(
                                     "saved and switched to provider '{name}'"
                                 )));
+                                if model_empty {
+                                    open_model_picker(state, cmd_tx);
+                                }
                             }
                             Err(e) => {
                                 *err = e;
@@ -8101,7 +8118,7 @@ mod tests {
         handle_key(press(KeyCode::Char('a')), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
         assert!(matches!(st.active_modal, Some(ActiveModal::ProviderAdd { .. })));
 
-        // Type name, URL, model, and env key, then save on Enter at field 3.
+        // Type name, URL, env key, and leave model blank to auto-open ModelPicker.
         for c in "or".chars() {
             handle_key(press(KeyCode::Char(c)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
         }
@@ -8110,32 +8127,33 @@ mod tests {
             handle_key(press(KeyCode::Char(c)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
         }
         handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
-        for c in "qwen/qwen-3".chars() {
-            handle_key(press(KeyCode::Char(c)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
-        }
-        handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
         for c in "$OPENROUTER_API_KEY".chars() {
             handle_key(press(KeyCode::Char(c)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
         }
         handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        // Save with empty Model field -> switches provider and auto-opens live ModelPicker.
+        handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
 
-        assert!(st.active_modal.is_none());
-        assert_eq!(st.model, "qwen/qwen-3");
+        assert!(matches!(
+            st.active_modal,
+            Some(ActiveModal::ModelPicker { loading: true, .. })
+        ));
         assert_eq!(st.base_url, "https://openrouter.ai/api/v1");
-        assert!(matches!(rx.try_recv(), Ok(UiCmd::SetProvider(m)) if m.name == "qwen/qwen-3"));
+        assert!(matches!(rx.try_recv(), Ok(UiCmd::SetProvider(_))));
+        assert!(matches!(rx.try_recv(), Ok(UiCmd::ProbeModels { .. })));
 
         let saved = ProviderStore::load_or_default(&st.home.providers_file()).unwrap();
         assert_eq!(saved.active.as_deref(), Some("or"));
         assert_eq!(saved.providers.len(), 1);
+        assert!(saved.providers[0].model.is_empty());
 
-        // Open /model picker, filter, and switch model.
+        // Filter and pick a model from the auto-opened ModelPicker.
         st.available_models = vec!["alpha-1".to_owned(), "beta-2".to_owned()];
-        open_model_picker(&mut st, &tx);
-        assert!(matches!(rx.try_recv(), Ok(UiCmd::ProbeModels { .. })));
         for c in "beta".chars() {
             handle_key(press(KeyCode::Char(c)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
         }
         handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert!(st.active_modal.is_none());
         assert_eq!(st.model, "beta-2");
         assert!(matches!(rx.try_recv(), Ok(UiCmd::SetModel(m)) if m == "beta-2"));
         let saved2 = ProviderStore::load_or_default(&st.home.providers_file()).unwrap();

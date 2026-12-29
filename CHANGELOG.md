@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.15] - 2026-12-29
+
+### Changed
+- **Streamlined Add Provider → Model Picker flow**: reordered the `/provider` Add form to `Name → Base URL → API Key → Model` and automatically opened the live filterable `/model` picker (`/v1/models`) whenever a new provider is saved with an empty `Model` (both in the modal and `/provider add`).
+
 ## [1.3.14] - 2026-12-29
 
 ### Added
