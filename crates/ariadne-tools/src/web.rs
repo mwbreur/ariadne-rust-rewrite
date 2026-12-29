@@ -6,7 +6,7 @@
 //! redirects so a redirect target cannot bypass the check.
 
 use std::io::Read;
-use std::net::{IpAddr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -144,9 +144,9 @@ fn parse_url_authority(raw: &str) -> Result<(String, String, u16), String> {
     Ok((scheme, host, port))
 }
 
-/// Validate a URL against SSRF targets (schemes, metadata names, private/local IPs).
-pub fn is_safe_url(raw: &str) -> Result<(), String> {
-    let (_scheme, host, port) = parse_url_authority(raw)?;
+/// Resolve a host exactly once, reject every non-public answer, and return the
+/// validated socket addresses so the HTTP client can use this same answer set.
+fn resolve_public_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     if host == "localhost"
         || host.ends_with(".localhost")
         || host == "metadata.google.internal"
@@ -155,28 +155,32 @@ pub fn is_safe_url(raw: &str) -> Result<(), String> {
         return Err(format!("refused host '{host}'"));
     }
 
-    // Check IP literals directly before attempting DNS resolution.
     if let Ok(ip) = host.parse::<IpAddr>() {
         if is_forbidden_ip(ip) {
             return Err(format!("refused non-public IP '{ip}'"));
         }
-        return Ok(());
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
-    let addrs = (host.as_str(), port)
+    let addrs = (host, port)
         .to_socket_addrs()
-        .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?;
-    let mut saw_any = false;
-    for sa in addrs {
-        saw_any = true;
+        .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?
+        .collect::<Vec<_>>();
+    if addrs.is_empty() {
+        return Err(format!("no addresses resolved for '{host}'"));
+    }
+    for sa in &addrs {
         if is_forbidden_ip(sa.ip()) {
             return Err(format!("refused resolved non-public IP '{}'", sa.ip()));
         }
     }
-    if !saw_any {
-        return Err(format!("no addresses resolved for '{host}'"));
-    }
-    Ok(())
+    Ok(addrs)
+}
+
+/// Validate a URL against SSRF targets (schemes, metadata names, private/local IPs).
+pub fn is_safe_url(raw: &str) -> Result<(), String> {
+    let (_scheme, host, port) = parse_url_authority(raw)?;
+    resolve_public_addrs(&host, port).map(|_| ())
 }
 
 /// Lightly strip `<script>`, `<style>`, and HTML tags for compact model input.
@@ -253,15 +257,24 @@ pub fn fetch_url_with_policy(
     max_bytes: usize,
     policy: &WebsitePolicy,
 ) -> Result<Value, String> {
-    let (_scheme, host, _port) = parse_url_authority(url)?;
+    let (_scheme, host, port) = parse_url_authority(url)?;
     policy.check_host(&host)?;
-    is_safe_url(url)?;
-    let cap = max_bytes.clamp(256, HARD_WEB_MAX_BYTES);
-    let client = reqwest::blocking::Client::builder()
+    // Pin reqwest to the exact DNS answers that passed the SSRF policy. Without
+    // this override, reqwest would resolve the hostname again at connect time,
+    // allowing DNS rebinding to change a public validation answer into a
+    // private/metadata destination.
+    let resolved = resolve_public_addrs(&host, port)?;
+    let is_ip_literal = host.parse::<IpAddr>().is_ok();
+    let mut builder = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
         .redirect(Policy::none())
-        .user_agent(concat!("ariadne-rs/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("ariadne-rs/", env!("CARGO_PKG_VERSION")));
+    if !is_ip_literal {
+        builder = builder.resolve_to_addrs(&host, &resolved);
+    }
+    let cap = max_bytes.clamp(256, HARD_WEB_MAX_BYTES);
+    let client = builder
         .build()
         .map_err(|e| format!("web_fetch client error: {e}"))?;
 
