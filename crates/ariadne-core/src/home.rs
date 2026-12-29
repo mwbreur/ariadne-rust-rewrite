@@ -61,6 +61,10 @@ impl AriadneHome {
         self.state().join("sessions")
     }
 
+    pub fn providers_file(&self) -> PathBuf {
+        self.state().join("providers.json")
+    }
+
     pub fn cron(&self) -> PathBuf {
         self.root.join("cron")
     }

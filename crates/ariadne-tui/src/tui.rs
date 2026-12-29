@@ -12,10 +12,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ariadne_agent::{AgentEvent, CallMetrics, RunOutcome, fetch_model_context_length, probe_models_endpoint};
+use ariadne_agent::{
+    AgentEvent, CallMetrics, OpenAiClient, RunOutcome, fetch_model_context_length,
+    fetch_models_list, probe_models_endpoint, probe_server_props,
+};
 use ariadne_core::{
-    AriadneHome, Config, Message, Session, derive_title, list_sessions, load_session,
-    new_session_id, now_unix, save_session,
+    AriadneHome, Config, Message, ModelConfig, ProviderProfile, ProviderStore, Session,
+    builtin_provider_presets, derive_title, list_sessions, load_session, new_session_id, now_unix,
+    save_session,
 };
 use ariadne_cron::JobStore;
 use ariadne_gateway::DeviceStore;
@@ -39,8 +43,8 @@ use serde_json::{Value, json};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{
-    AgentsMdEntry, RuntimeInfo, SubagentStatus, SubagentStore, SubagentTile, TodoItem, TodoStatus,
-    TodoStore, build_agent,
+    AgentsMdEntry, RuntimeInfo, SharedModelConfig, SubagentStatus, SubagentStore, SubagentTile,
+    TodoItem, TodoStatus, TodoStore, build_agent,
 };
 use crate::markdown::{Skin, Theme, lerp_rgb, render_markdown_with_blocks_width, tri_gradient_spans};
 
@@ -90,6 +94,7 @@ const SLASH_COMMANDS: &[&str] = &[
     "/new",
     "/pin",
     "/plan",
+    "/provider",
     "/quit",
     "/reasoning",
     "/rebase",
@@ -141,12 +146,36 @@ enum UiCmd {
     Send(String),
     Restore(Vec<Message>),
     SetModel(String),
+    SetProvider(ModelConfig),
+    SetWindow(i64),
+    ProbeModels { base_url: String, api_key: String, model: String },
+    TestProvider { name: String, base_url: String, api_key: String },
     SetEffort(String),
     SetMaxTurns(usize),
     Compact,
     Rebase(Option<String>),
     Reset,
     Quit,
+}
+
+#[derive(Debug, Clone)]
+enum ActiveModal {
+    ProviderPicker {
+        selected: usize,
+        note: String,
+    },
+    ProviderAdd {
+        fields: [String; 4], // [name, base_url, model, api_key]
+        focus: usize,
+        preset_idx: usize,
+        err: String,
+    },
+    ModelPicker {
+        filter: String,
+        selected: usize,
+        loading: bool,
+        err: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,6 +312,14 @@ enum WorkerMsg {
     Rebased { before: i64, after: i64, epoch: u64 },
     ApprovalRequest { name: String, args: String, reply: mpsc::Sender<bool> },
     MazeCounts(u64, u64),
+    ProviderProbed {
+        base_url: String,
+        model: String,
+        n_ctx: u64,
+        vision: Option<bool>,
+        models: Result<Vec<String>, String>,
+    },
+    ProviderTestResult(String),
 }
 
 fn fmt_tok(n: u64) -> String {
@@ -579,6 +616,7 @@ enum SlashCmd {
     Doctor,
     Gateway(Option<String>),
     Model(Option<String>),
+    Provider(Option<String>),
     Effort(Option<String>),
     Reasoning(Option<String>),
     Verbose(Option<String>),
@@ -623,6 +661,7 @@ fn parse_slash(raw: &str) -> Option<SlashCmd> {
         "/doctor" => Some(SlashCmd::Doctor),
         "/gateway" => Some(SlashCmd::Gateway(arg.map(str::to_owned))),
         "/model" => Some(SlashCmd::Model(arg.map(str::to_owned))),
+        "/provider" => Some(SlashCmd::Provider(arg.map(str::to_owned))),
         "/effort" => Some(SlashCmd::Effort(arg.map(str::to_owned))),
         "/reasoning" => Some(SlashCmd::Reasoning(arg.map(str::to_owned))),
         "/verbose" => Some(SlashCmd::Verbose(arg.map(str::to_owned))),
@@ -944,6 +983,11 @@ struct TuiState {
     subagents: SubagentStore,
     todos: TodoStore,
     agents_md: Vec<AgentsMdEntry>,
+    base_model_cfg: ModelConfig,
+    provider_store: ProviderStore,
+    active_model: SharedModelConfig,
+    available_models: Vec<String>,
+    active_modal: Option<ActiveModal>,
 }
 
 impl TuiState {
@@ -1023,6 +1067,12 @@ impl TuiState {
         };
         let init_msgs = resumed.map_or(0, |s| s.messages.len());
         let max_turns = cfg.agent.max_iterations;
+        let base_model_cfg = Config::load_or_default(&home.config_file())
+            .map(|c| c.model)
+            .unwrap_or_else(|_| cfg.model.clone());
+        let provider_store =
+            ProviderStore::load_or_default(&home.providers_file()).unwrap_or_default();
+        let active_model = Arc::clone(&info.active_model);
         let init_status = if info.agents_md.is_empty() {
             "idle".to_owned()
         } else {
@@ -1091,6 +1141,11 @@ impl TuiState {
             subagents: info.subagents,
             todos: info.todos,
             agents_md: info.agents_md,
+            base_model_cfg,
+            provider_store,
+            active_model,
+            available_models: Vec::new(),
+            active_modal: None,
             sessions_dir,
             cron_dir,
             gateway_dir,
@@ -3035,34 +3090,49 @@ impl TuiState {
                     )),
                     Line::raw(""),
                 ];
-                let opts: [(&str, &[&str], usize, &str); 5] = [
+                let active_prov_label = self
+                    .provider_store
+                    .active
+                    .clone()
+                    .unwrap_or_else(|| "default".to_owned());
+                let prov_choice = format!("{active_prov_label} ({})", self.base_url);
+                let model_choice = self.model.clone();
+                let opts: [(&str, Vec<String>, usize, &str); 7] = [
                     (
                         "verbosity",
-                        &["off", "normal", "on"],
+                        vec!["off".to_owned(), "normal".to_owned(), "on".to_owned()],
                         self.verbosity.index(),
                         "cap tool & memory card rows (same as /verbose)",
                     ),
                     (
                         "reasoning",
-                        &["hide", "tail", "full"],
+                        vec!["hide".to_owned(), "tail".to_owned(), "full".to_owned()],
                         self.reason_view.index(),
                         "thought boxes: hidden, newest 10 lines, or full",
                     ),
                     (
                         "sidebar",
-                        &["auto", "hidden"],
+                        vec!["auto".to_owned(), "hidden".to_owned()],
                         usize::from(self.sidebar_override == Some(false)),
                         "right-side session / engine / tape / tools panel",
                     ),
                     (
                         "confirm",
-                        &["off", "on"],
+                        vec!["off".to_owned(), "on".to_owned()],
                         usize::from(self.confirm_mode),
                         "prompt [y/N] before running mutating tools",
                     ),
                     (
                         "skin",
-                        &["neural", "sable", "slate", "amber", "mint", "graphite", "paper"],
+                        vec![
+                            "neural".to_owned(),
+                            "sable".to_owned(),
+                            "slate".to_owned(),
+                            "amber".to_owned(),
+                            "mint".to_owned(),
+                            "graphite".to_owned(),
+                            "paper".to_owned(),
+                        ],
                         match th.skin {
                             Skin::Neural => 0,
                             Skin::Sable => 1,
@@ -3073,6 +3143,18 @@ impl TuiState {
                             Skin::Paper => 6,
                         },
                         "live color palette, persisted (Ctrl+L / /skin)",
+                    ),
+                    (
+                        "provider",
+                        vec![prov_choice],
+                        0,
+                        "←→ cycle saved providers · enter opens /provider manager",
+                    ),
+                    (
+                        "model",
+                        vec![model_choice],
+                        0,
+                        "←→ cycle discovered models · enter opens live /model picker",
                     ),
                 ];
                 for (i, (name, choices, cur, help)) in opts.iter().enumerate() {
@@ -3408,6 +3490,311 @@ impl TuiState {
                 )
                 .wrap(Wrap { trim: false });
             frame.render_widget(overlay, modal);
+        }
+        if let Some(ref active_modal) = self.active_modal {
+            self.draw_active_modal(frame, area, active_modal);
+        }
+    }
+
+    fn filtered_models(&self, filter: &str) -> Vec<String> {
+        let needle = filter.trim().to_ascii_lowercase();
+        self.available_models
+            .iter()
+            .filter(|m| needle.is_empty() || m.to_ascii_lowercase().contains(&needle))
+            .cloned()
+            .collect()
+    }
+
+    fn draw_active_modal(
+        &self,
+        frame: &mut ratatui::Frame<'_>,
+        area: Rect,
+        modal_state: &ActiveModal,
+    ) {
+        let th = &self.theme;
+        match modal_state {
+            ActiveModal::ProviderPicker { selected, note } => {
+                let mw = area.width.saturating_sub(6).clamp(40, 78);
+                let row_count = (self.provider_store.providers.len() + 1) as u16;
+                let mh = (row_count + 7).min(area.height.saturating_sub(4)).max(10);
+                let rect = Rect::new(
+                    area.x + area.width.saturating_sub(mw) / 2,
+                    area.y + area.height.saturating_sub(mh) / 2,
+                    mw,
+                    mh,
+                );
+                frame.render_widget(Clear, rect);
+                let mut lines = Vec::new();
+                let def_active = self.provider_store.active.is_none();
+                let def_sel = *selected == 0;
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        if def_sel { "▸ " } else { "  " },
+                        Style::default().fg(th.hot).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        if def_active { "* " } else { "  " },
+                        Style::default().fg(th.ok).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{:<14}", "default"),
+                        if def_sel {
+                            Style::default().fg(th.text).add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(th.label)
+                        },
+                    ),
+                    Span::styled(
+                        format!("{}  (config.yaml)", self.base_model_cfg.base_url),
+                        Style::default().fg(th.muted),
+                    ),
+                ]));
+                for (i, p) in self.provider_store.providers.iter().enumerate() {
+                    let sel = *selected == i + 1;
+                    let act = self
+                        .provider_store
+                        .active
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(&p.name));
+                    let model_txt = if p.model.is_empty() { "-" } else { &p.model };
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            if sel { "▸ " } else { "  " },
+                            Style::default().fg(th.hot).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            if act { "* " } else { "  " },
+                            Style::default().fg(th.ok).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("{:<14}", clip_chars(&p.name, 14)),
+                            if sel {
+                                Style::default().fg(th.text).add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(th.label)
+                            },
+                        ),
+                        Span::styled(
+                            format!("{}  {}  key:{}", p.base_url, model_txt, p.masked_api_key()),
+                            Style::default().fg(th.muted),
+                        ),
+                    ]));
+                }
+                if !note.is_empty() {
+                    lines.push(Line::raw(""));
+                    lines.push(Line::from(Span::styled(
+                        format!("  {note}"),
+                        Style::default().fg(th.gold),
+                    )));
+                }
+                lines.push(Line::raw(""));
+                lines.push(Line::from(Span::styled(
+                    "  ↑↓ select · enter switch · a add · p preset · t test · d delete · esc close",
+                    Style::default().fg(th.muted).add_modifier(Modifier::ITALIC),
+                )));
+                let overlay = Paragraph::new(lines)
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .border_type(BorderType::Rounded)
+                            .border_style(Style::default().fg(th.accent))
+                            .title(Span::styled(
+                                " Providers (/provider) ",
+                                Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
+                            )),
+                    )
+                    .wrap(Wrap { trim: false });
+                frame.render_widget(overlay, rect);
+            }
+            ActiveModal::ProviderAdd {
+                fields,
+                focus,
+                preset_idx,
+                err,
+            } => {
+                let mw = area.width.saturating_sub(6).clamp(44, 74);
+                let mh = 15u16.min(area.height.saturating_sub(4));
+                let rect = Rect::new(
+                    area.x + area.width.saturating_sub(mw) / 2,
+                    area.y + area.height.saturating_sub(mh) / 2,
+                    mw,
+                    mh,
+                );
+                frame.render_widget(Clear, rect);
+                let presets = builtin_provider_presets();
+                let preset_name = presets
+                    .get(*preset_idx % presets.len())
+                    .map(|p| p.name.as_str())
+                    .unwrap_or("limbo");
+                let labels = [
+                    ("Name", "e.g. openrouter or my-limbo"),
+                    ("Base URL", "http://127.0.0.1:8080/v1"),
+                    ("Model", "optional default model"),
+                    ("API Key", "literal or $OPENROUTER_API_KEY"),
+                ];
+                let mut lines = vec![
+                    Line::from(Span::styled(
+                        format!("  F2 cycles presets (next: {preset_name}) · Ctrl+V pastes"),
+                        Style::default().fg(th.muted),
+                    )),
+                    Line::raw(""),
+                ];
+                for (idx, (label, hint)) in labels.iter().enumerate() {
+                    let is_focus = *focus == idx;
+                    let raw = &fields[idx];
+                    let shown = if idx == 3 && !raw.is_empty() && !raw.starts_with('$') {
+                        "•".repeat(raw.chars().count().min(40))
+                    } else {
+                        raw.clone()
+                    };
+                    let val_span = if raw.is_empty() {
+                        Span::styled((*hint).to_owned(), Style::default().fg(th.dim))
+                    } else {
+                        Span::styled(
+                            format!("{shown}{}", if is_focus { "▏" } else { "" }),
+                            Style::default().fg(th.text),
+                        )
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            if is_focus { "▸ " } else { "  " },
+                            Style::default().fg(th.hot).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("{label:<10}"),
+                            if is_focus {
+                                Style::default().fg(th.gold).add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(th.label)
+                            },
+                        ),
+                        val_span,
+                    ]));
+                }
+                if !err.is_empty() {
+                    lines.push(Line::raw(""));
+                    lines.push(Line::from(Span::styled(
+                        format!("  ✗ {err}"),
+                        Style::default().fg(th.err),
+                    )));
+                }
+                lines.push(Line::raw(""));
+                lines.push(Line::from(Span::styled(
+                    "  Tab/↑↓ field · Enter next/save · Ctrl+S save · F2 preset · Esc back",
+                    Style::default().fg(th.muted).add_modifier(Modifier::ITALIC),
+                )));
+                let overlay = Paragraph::new(lines)
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .border_type(BorderType::Rounded)
+                            .border_style(Style::default().fg(th.accent))
+                            .title(Span::styled(
+                                " Add Provider ",
+                                Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
+                            )),
+                    )
+                    .wrap(Wrap { trim: false });
+                frame.render_widget(overlay, rect);
+            }
+            ActiveModal::ModelPicker {
+                filter,
+                selected,
+                loading,
+                err,
+            } => {
+                let filtered = self.filtered_models(filter);
+                let mw = area.width.saturating_sub(6).clamp(40, 74);
+                let mh = 18u16.min(area.height.saturating_sub(4)).max(10);
+                let rect = Rect::new(
+                    area.x + area.width.saturating_sub(mw) / 2,
+                    area.y + area.height.saturating_sub(mh) / 2,
+                    mw,
+                    mh,
+                );
+                frame.render_widget(Clear, rect);
+                let max_items = mh.saturating_sub(7) as usize;
+                let mut lines = vec![
+                    Line::from(vec![
+                        Span::styled("  filter: ", Style::default().fg(th.label)),
+                        Span::styled(
+                            format!("{filter}▏"),
+                            Style::default().fg(th.gold).add_modifier(Modifier::BOLD),
+                        ),
+                    ]),
+                    Line::raw(""),
+                ];
+                if *loading && filtered.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        "  loading models from /v1/models…",
+                        Style::default().fg(th.muted).add_modifier(Modifier::ITALIC),
+                    )));
+                } else if !err.is_empty() && filtered.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        format!("  ✗ {err}"),
+                        Style::default().fg(th.err),
+                    )));
+                    if !filter.trim().is_empty() {
+                        lines.push(Line::from(Span::styled(
+                            format!("  press Enter to use '{}' anyway", filter.trim()),
+                            Style::default().fg(th.muted),
+                        )));
+                    }
+                } else if filtered.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        if filter.trim().is_empty() {
+                            "  no models returned — type a model name and press Enter".to_owned()
+                        } else {
+                            format!("  no match — press Enter to use '{}'", filter.trim())
+                        },
+                        Style::default().fg(th.muted),
+                    )));
+                } else {
+                    let start = selected
+                        .saturating_sub(max_items.saturating_sub(1))
+                        .min(filtered.len().saturating_sub(max_items.max(1)));
+                    for (idx, m) in filtered.iter().enumerate().skip(start).take(max_items.max(1)) {
+                        let sel = idx == *selected;
+                        let cur = m == &self.model;
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                if sel { "▸ " } else { "  " },
+                                Style::default().fg(th.hot).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                if cur { "* " } else { "  " },
+                                Style::default().fg(th.ok).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                m.clone(),
+                                if sel {
+                                    Style::default().fg(th.text).add_modifier(Modifier::BOLD)
+                                } else {
+                                    Style::default().fg(th.label)
+                                },
+                            ),
+                        ]));
+                    }
+                }
+                lines.push(Line::raw(""));
+                lines.push(Line::from(Span::styled(
+                    "  type filter · ↑↓ select · enter switch · ctrl+r refresh · esc close",
+                    Style::default().fg(th.muted).add_modifier(Modifier::ITALIC),
+                )));
+                let overlay = Paragraph::new(lines)
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .border_type(BorderType::Rounded)
+                            .border_style(Style::default().fg(th.accent))
+                            .title(Span::styled(
+                                format!(" Models ({}) ", clip_chars(&self.base_url, 32)),
+                                Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
+                            )),
+                    )
+                    .wrap(Wrap { trim: false });
+                frame.render_widget(overlay, rect);
+            }
         }
     }
 }
@@ -4538,6 +4925,9 @@ pub fn run_tui(
         }));
     }
 
+    let worker_active_model = Arc::clone(&info.active_model);
+    let worker_retry = cfg.agent.retry.clone();
+    let worker_ev_tx = ev_tx.clone();
     let worker = thread::spawn(move || {
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
@@ -4554,7 +4944,103 @@ pub fn run_tui(
                     agent.restore_transcript(messages);
                 }
                 UiCmd::SetModel(name) => {
-                    agent.set_model(name);
+                    agent.set_model(name.clone());
+                    if let Ok(mut am) = worker_active_model.lock() {
+                        am.name = name;
+                    }
+                }
+                UiCmd::SetProvider(mcfg) => {
+                    if let Ok(client) = OpenAiClient::new(
+                        &mcfg.base_url,
+                        &mcfg.name,
+                        &mcfg.api_key,
+                        worker_retry.clone(),
+                    ) {
+                        let client = client.with_request_options(
+                            mcfg.reasoning_effort.clone(),
+                            mcfg.referer.clone(),
+                            mcfg.app_title.clone(),
+                            mcfg.extra.clone(),
+                        );
+                        agent.set_llm(Box::new(client), mcfg.vision);
+                        if let Ok(mut am) = worker_active_model.lock() {
+                            *am = mcfg.clone();
+                        }
+                        let tx = worker_ev_tx.clone();
+                        let url = mcfg.base_url;
+                        let key = mcfg.api_key;
+                        let mdl = mcfg.name;
+                        thread::spawn(move || {
+                            let props = probe_server_props(&url, &key, Duration::from_secs(2));
+                            let n_ctx = fetch_model_context_length(
+                                &url,
+                                &key,
+                                &mdl,
+                                Duration::from_secs(2),
+                            )
+                            .or_else(|| props.as_ref().and_then(|p| p.n_ctx))
+                            .unwrap_or(0);
+                            let vision = props.and_then(|p| p.vision);
+                            let models = fetch_models_list(&url, &key, Duration::from_secs(3));
+                            let _ = tx.send(WorkerMsg::ProviderProbed {
+                                base_url: url,
+                                model: mdl,
+                                n_ctx,
+                                vision,
+                                models,
+                            });
+                        });
+                    }
+                }
+                UiCmd::SetWindow(w) => {
+                    agent.set_window(w);
+                }
+                UiCmd::ProbeModels {
+                    base_url,
+                    api_key,
+                    model,
+                } => {
+                    let tx = worker_ev_tx.clone();
+                    thread::spawn(move || {
+                        let props =
+                            probe_server_props(&base_url, &api_key, Duration::from_secs(2));
+                        let n_ctx = fetch_model_context_length(
+                            &base_url,
+                            &api_key,
+                            &model,
+                            Duration::from_secs(2),
+                        )
+                        .or_else(|| props.as_ref().and_then(|p| p.n_ctx))
+                        .unwrap_or(0);
+                        let vision = props.and_then(|p| p.vision);
+                        let models =
+                            fetch_models_list(&base_url, &api_key, Duration::from_secs(4));
+                        let _ = tx.send(WorkerMsg::ProviderProbed {
+                            base_url,
+                            model,
+                            n_ctx,
+                            vision,
+                            models,
+                        });
+                    });
+                }
+                UiCmd::TestProvider {
+                    name,
+                    base_url,
+                    api_key,
+                } => {
+                    let tx = worker_ev_tx.clone();
+                    thread::spawn(move || {
+                        let msg = match fetch_models_list(
+                            &base_url,
+                            &api_key,
+                            Duration::from_secs(4),
+                        ) {
+                            Ok(ms) => format!("ok: {name} — {} model(s)", ms.len()),
+                            Err(e) => format!("failed: {name} — {e}"),
+                        };
+                        let _ = tx.send(WorkerMsg::ProviderTestResult(msg));
+                    });
                 }
                 UiCmd::SetEffort(level) => {
                     agent.set_reasoning_effort(level);
@@ -4695,6 +5181,52 @@ pub fn run_tui(
                 }
                 WorkerMsg::MazeCounts(nodes, edges) => {
                     state.maze_counts = Some((nodes, edges));
+                }
+                WorkerMsg::ProviderProbed {
+                    base_url,
+                    model: probed_model,
+                    n_ctx,
+                    vision,
+                    models,
+                } => {
+                    if base_url == state.base_url {
+                        if n_ctx > 0 && (probed_model.is_empty() || probed_model == state.model) {
+                            state.n_ctx = n_ctx;
+                            let _ = cmd_tx.send(UiCmd::SetWindow(n_ctx as i64));
+                        }
+                        if let Some(v) = vision {
+                            state.cfg.model.vision = v;
+                        }
+                        match models {
+                            Ok(ms) => {
+                                state.available_models = ms;
+                                if let Some(ActiveModal::ModelPicker {
+                                    loading, err, ..
+                                }) = &mut state.active_modal
+                                {
+                                    *loading = false;
+                                    err.clear();
+                                }
+                            }
+                            Err(e) => {
+                                if let Some(ActiveModal::ModelPicker {
+                                    loading, err, ..
+                                }) = &mut state.active_modal
+                                {
+                                    *loading = false;
+                                    *err = e;
+                                }
+                            }
+                        }
+                    }
+                }
+                WorkerMsg::ProviderTestResult(msg) => {
+                    state.status_note = msg.clone();
+                    if let Some(ActiveModal::ProviderPicker { note, .. }) =
+                        &mut state.active_modal
+                    {
+                        *note = msg;
+                    }
                 }
             }
         }
@@ -4913,6 +5445,10 @@ fn handle_key(
         return;
     }
 
+    if handle_modal_key(key, state, cmd_tx) {
+        return;
+    }
+
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -5018,10 +5554,10 @@ fn handle_key(
         KeyCode::Up if shift => state.scroll_up(3),
         KeyCode::Down if shift => state.scroll_down(3),
         KeyCode::Up if state.tab == Tab::Options => {
-            state.opt_sel = (state.opt_sel + 4) % 5;
+            state.opt_sel = (state.opt_sel + 6) % 7;
         }
         KeyCode::Down if state.tab == Tab::Options => {
-            state.opt_sel = (state.opt_sel + 1) % 5;
+            state.opt_sel = (state.opt_sel + 1) % 7;
         }
         KeyCode::Left | KeyCode::Right if state.tab == Tab::Options => {
             let back = key.code == KeyCode::Left;
@@ -5056,6 +5592,40 @@ fn handle_key(
                     };
                     state.set_skin(next);
                 }
+                5 => {
+                    let total = state.provider_store.providers.len() + 1;
+                    let cur = state
+                        .provider_store
+                        .active
+                        .as_deref()
+                        .and_then(|a| {
+                            state
+                                .provider_store
+                                .providers
+                                .iter()
+                                .position(|p| p.name.eq_ignore_ascii_case(a))
+                                .map(|i| i + 1)
+                        })
+                        .unwrap_or(0);
+                    let next_idx = if back { (cur + total - 1) % total } else { (cur + 1) % total };
+                    let target = if next_idx == 0 {
+                        "default".to_owned()
+                    } else {
+                        state.provider_store.providers[next_idx - 1].name.clone()
+                    };
+                    apply_provider_switch(state, &target, cmd_tx);
+                }
+                6 if !state.available_models.is_empty() => {
+                    let total = state.available_models.len();
+                    let cur = state
+                        .available_models
+                        .iter()
+                        .position(|m| m == &state.model)
+                        .unwrap_or(0);
+                    let next_idx = if back { (cur + total - 1) % total } else { (cur + 1) % total };
+                    let chosen = state.available_models[next_idx].clone();
+                    apply_model_switch(state, &chosen, cmd_tx);
+                }
                 _ => {}
             }
         }
@@ -5085,6 +5655,12 @@ fn handle_key(
                     let next = state.theme.skin.next();
                     state.set_skin(next);
                 }
+                5 => {
+                    open_provider_picker(state);
+                }
+                6 => {
+                    open_model_picker(state, cmd_tx);
+                }
                 _ => {}
             }
         }
@@ -5098,7 +5674,7 @@ fn handle_key(
             if let Some(sc) = parse_slash(trimmed) {
                 match sc {
                     SlashCmd::Help => state.entries.push(Entry::Notice(
-                        "Commands: /help (or F5), F1–F4 / Alt+1–4 / /tab <chat|cpp|agents|options>, /web [port], /retry, /interrupt, /turns [n], /mcp, /doctor, /status, /context, /tools, /model [name], /effort [level], /confirm, /compact, /plan [show|clear|<text>], /rebase [note], /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|sable|slate|amber|mint|graphite|paper] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /verbose [off|normal|on], /clear (/new), /quit"
+                        "Commands: /help (or F5), F1–F4 / Alt+1–4 / /tab <chat|cpp|agents|options>, /provider [list|add <name> <url> [model] [key|$ENV]|use <name|default>|remove <name>], /model [name], /web [port], /retry, /interrupt, /turns [n], /mcp, /doctor, /status, /context, /tools, /effort [level], /confirm, /compact, /plan [show|clear|<text>], /rebase [note], /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|sable|slate|amber|mint|graphite|paper] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /verbose [off|normal|on], /clear (/new), /quit"
                             .to_owned(),
                     )),
                     SlashCmd::Interrupt => {
@@ -5231,11 +5807,106 @@ fn handle_key(
                         }
                     },
                     SlashCmd::Model(name) => match name {
-                        None => state.entries.push(Entry::Notice(format!("model: {}", state.model))),
+                        None => open_model_picker(state, cmd_tx),
                         Some(m) => {
-                            state.model = m.clone();
-                            let _ = cmd_tx.send(UiCmd::SetModel(m.clone()));
+                            apply_model_switch(state, &m, cmd_tx);
                             state.entries.push(Entry::Notice(format!("switched model to {m}")));
+                        }
+                    },
+                    SlashCmd::Provider(raw) => match raw.as_deref().map(str::trim) {
+                        None | Some("") => open_provider_picker(state),
+                        Some("list") | Some("ls") => {
+                            let mut out = vec![format!(
+                                "{} default   {}  model={}  (config.yaml)",
+                                if state.provider_store.active.is_none() { "*" } else { " " },
+                                state.base_model_cfg.base_url,
+                                state.base_model_cfg.name
+                            )];
+                            for p in &state.provider_store.providers {
+                                let act = state
+                                    .provider_store
+                                    .active
+                                    .as_deref()
+                                    .is_some_and(|a| a.eq_ignore_ascii_case(&p.name));
+                                out.push(format!(
+                                    "{} {:<9} {}  model={}  key={}",
+                                    if act { "*" } else { " " },
+                                    p.name,
+                                    p.base_url,
+                                    if p.model.is_empty() { "-" } else { &p.model },
+                                    p.masked_api_key()
+                                ));
+                            }
+                            state.entries.push(Entry::Notice(out.join("\n")));
+                        }
+                        Some(rest) => {
+                            let parts: Vec<&str> = rest.split_whitespace().collect();
+                            match parts.first().copied() {
+                                Some("add") if parts.len() >= 3 => {
+                                    let profile = ProviderProfile {
+                                        name: parts[1].to_owned(),
+                                        base_url: parts[2].to_owned(),
+                                        model: parts.get(3).copied().unwrap_or("").to_owned(),
+                                        api_key: parts.get(4).copied().unwrap_or("").to_owned(),
+                                        vision: true,
+                                        reasoning_effort: String::new(),
+                                        referer: String::new(),
+                                        app_title: String::new(),
+                                    };
+                                    let norm = match state.provider_store.upsert(profile) {
+                                        Ok(()) => parts[1].trim().to_ascii_lowercase(),
+                                        Err(e) => {
+                                            state.entries.push(Entry::Error(e));
+                                            return;
+                                        }
+                                    };
+                                    if let Err(e) = state
+                                        .provider_store
+                                        .save(&state.home.providers_file())
+                                    {
+                                        state.entries.push(Entry::Error(e));
+                                        return;
+                                    }
+                                    apply_provider_switch(state, &norm, cmd_tx);
+                                    state.entries.push(Entry::Notice(format!(
+                                        "saved and switched to provider '{norm}' ({})",
+                                        state.base_url
+                                    )));
+                                }
+                                Some("use") if parts.len() >= 2 => {
+                                    apply_provider_switch(state, parts[1], cmd_tx);
+                                }
+                                Some("remove") | Some("rm") if parts.len() >= 2 => {
+                                    let target = parts[1];
+                                    let was_active = state
+                                        .provider_store
+                                        .active
+                                        .as_deref()
+                                        .is_some_and(|a| a.eq_ignore_ascii_case(target));
+                                    if state.provider_store.remove(target) {
+                                        let _ = state
+                                            .provider_store
+                                            .save(&state.home.providers_file());
+                                        if was_active {
+                                            apply_provider_switch(state, "default", cmd_tx);
+                                        }
+                                        state.entries.push(Entry::Notice(format!(
+                                            "removed provider '{target}'"
+                                        )));
+                                    } else {
+                                        state.entries.push(Entry::Error(format!(
+                                            "unknown provider '{target}'"
+                                        )));
+                                    }
+                                }
+                                Some(target) if parts.len() == 1 => {
+                                    apply_provider_switch(state, target, cmd_tx);
+                                }
+                                _ => state.entries.push(Entry::Error(
+                                    "usage: /provider [list|add <name> <url> [model] [key|$ENV]|use <name|default>|remove <name>]"
+                                        .to_owned(),
+                                )),
+                            }
                         }
                     },
                     SlashCmd::Cron(raw) => {
@@ -5821,6 +6492,343 @@ fn clear_prompt_queue(state: &TuiState) -> usize {
     n
 }
 
+fn open_provider_picker(state: &mut TuiState) {
+    let selected = state
+        .provider_store
+        .active
+        .as_deref()
+        .and_then(|a| {
+            state
+                .provider_store
+                .providers
+                .iter()
+                .position(|p| p.name.eq_ignore_ascii_case(a))
+                .map(|i| i + 1)
+        })
+        .unwrap_or(0);
+    state.active_modal = Some(ActiveModal::ProviderPicker {
+        selected,
+        note: String::new(),
+    });
+}
+
+fn open_model_picker(state: &mut TuiState, cmd_tx: &mpsc::Sender<UiCmd>) {
+    let selected = state
+        .available_models
+        .iter()
+        .position(|m| m == &state.model)
+        .unwrap_or(0);
+    state.active_modal = Some(ActiveModal::ModelPicker {
+        filter: String::new(),
+        selected,
+        loading: true,
+        err: String::new(),
+    });
+    let _ = cmd_tx.send(UiCmd::ProbeModels {
+        base_url: state.base_url.clone(),
+        api_key: state.api_key.clone(),
+        model: state.model.clone(),
+    });
+}
+
+fn apply_model_switch(state: &mut TuiState, model: &str, cmd_tx: &mpsc::Sender<UiCmd>) {
+    let m = model.trim().to_owned();
+    if m.is_empty() {
+        return;
+    }
+    state.model = m.clone();
+    state.cfg.model.name = m.clone();
+    if let Ok(mut am) = state.active_model.lock() {
+        am.name = m.clone();
+    }
+    if state.provider_store.set_active_model(&m) {
+        let _ = state.provider_store.save(&state.home.providers_file());
+    }
+    state.status_note = format!("model: {m}");
+    let _ = cmd_tx.send(UiCmd::SetModel(m.clone()));
+    let _ = cmd_tx.send(UiCmd::ProbeModels {
+        base_url: state.base_url.clone(),
+        api_key: state.api_key.clone(),
+        model: m,
+    });
+}
+
+fn apply_provider_switch(state: &mut TuiState, name: &str, cmd_tx: &mpsc::Sender<UiCmd>) {
+    if let Err(e) = state.provider_store.set_active(Some(name)) {
+        state.entries.push(Entry::Error(e));
+        return;
+    }
+    let _ = state.provider_store.save(&state.home.providers_file());
+
+    let mut next_cfg = state.base_model_cfg.clone();
+    let label = if let Some(p) = state.provider_store.active_profile() {
+        p.apply_to_model_config(&mut next_cfg);
+        p.name.clone()
+    } else {
+        "default".to_owned()
+    };
+    state.base_url = next_cfg.base_url.clone();
+    state.api_key = next_cfg.api_key.clone();
+    state.model = next_cfg.name.clone();
+    state.cfg.model = next_cfg.clone();
+    state.available_models.clear();
+    if let Ok(mut am) = state.active_model.lock() {
+        *am = next_cfg.clone();
+    }
+    state.status_note = format!("provider: {label} ({})", state.model);
+    let _ = cmd_tx.send(UiCmd::SetProvider(next_cfg));
+}
+
+fn handle_modal_key(
+    key: KeyEvent,
+    state: &mut TuiState,
+    cmd_tx: &mpsc::Sender<UiCmd>,
+) -> bool {
+    let Some(mut modal) = state.active_modal.take() else {
+        return false;
+    };
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    match &mut modal {
+        ActiveModal::ProviderPicker { selected, note } => {
+            let total = state.provider_store.providers.len() + 1;
+            match key.code {
+                KeyCode::Esc => return true,
+                KeyCode::Up => {
+                    *selected = (*selected + total - 1) % total;
+                    state.active_modal = Some(modal);
+                }
+                KeyCode::Down => {
+                    *selected = (*selected + 1) % total;
+                    state.active_modal = Some(modal);
+                }
+                KeyCode::Enter => {
+                    let target = if *selected == 0 {
+                        "default".to_owned()
+                    } else {
+                        state.provider_store.providers[*selected - 1].name.clone()
+                    };
+                    apply_provider_switch(state, &target, cmd_tx);
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') => {
+                    state.active_modal = Some(ActiveModal::ProviderAdd {
+                        fields: [String::new(), String::new(), String::new(), String::new()],
+                        focus: 0,
+                        preset_idx: 0,
+                        err: String::new(),
+                    });
+                }
+                KeyCode::Char('p') | KeyCode::Char('P') => {
+                    let presets = builtin_provider_presets();
+                    let p = &presets[0];
+                    state.active_modal = Some(ActiveModal::ProviderAdd {
+                        fields: [p.name.clone(), p.base_url.clone(), p.model.clone(), p.api_key.clone()],
+                        focus: 2,
+                        preset_idx: 1,
+                        err: String::new(),
+                    });
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+                    if *selected == 0 {
+                        *note = "cannot delete default (config.yaml)".to_owned();
+                        state.active_modal = Some(modal);
+                    } else {
+                        let name = state.provider_store.providers[*selected - 1].name.clone();
+                        let was_active = state
+                            .provider_store
+                            .active
+                            .as_deref()
+                            .is_some_and(|a| a.eq_ignore_ascii_case(&name));
+                        state.provider_store.remove(&name);
+                        let _ = state.provider_store.save(&state.home.providers_file());
+                        if was_active {
+                            apply_provider_switch(state, "default", cmd_tx);
+                        }
+                        let new_total = state.provider_store.providers.len() + 1;
+                        *selected = (*selected).min(new_total - 1);
+                        *note = format!("removed '{name}'");
+                        state.active_modal = Some(modal);
+                    }
+                }
+                KeyCode::Char('t') | KeyCode::Char('T') => {
+                    let (name, url, key) = if *selected == 0 {
+                        (
+                            "default".to_owned(),
+                            state.base_model_cfg.base_url.clone(),
+                            state.base_model_cfg.api_key.clone(),
+                        )
+                    } else {
+                        let p = &state.provider_store.providers[*selected - 1];
+                        (p.name.clone(), p.base_url.clone(), p.resolve_api_key())
+                    };
+                    *note = format!("testing {name}…");
+                    let _ = cmd_tx.send(UiCmd::TestProvider {
+                        name,
+                        base_url: url,
+                        api_key: key,
+                    });
+                    state.active_modal = Some(modal);
+                }
+                _ => state.active_modal = Some(modal),
+            }
+        }
+        ActiveModal::ProviderAdd {
+            fields,
+            focus,
+            preset_idx,
+            err,
+        } => {
+            let try_save = |state: &mut TuiState, fields: &[String; 4]| -> Result<String, String> {
+                let name = ProviderStore::validate_name(&fields[0])?;
+                let profile = ProviderProfile {
+                    name: name.clone(),
+                    base_url: fields[1].clone(),
+                    model: fields[2].clone(),
+                    api_key: fields[3].clone(),
+                    vision: true,
+                    reasoning_effort: String::new(),
+                    referer: if fields[1].contains("openrouter.ai") {
+                        "https://github.com/ITERFORM/Ariadne".to_owned()
+                    } else {
+                        String::new()
+                    },
+                    app_title: if fields[1].contains("openrouter.ai") {
+                        "Ariadne".to_owned()
+                    } else {
+                        String::new()
+                    },
+                };
+                state.provider_store.upsert(profile)?;
+                state.provider_store.save(&state.home.providers_file())?;
+                Ok(name)
+            };
+            match key.code {
+                KeyCode::Esc => open_provider_picker(state),
+                KeyCode::Tab | KeyCode::Down => {
+                    *focus = (*focus + 1) % 4;
+                    state.active_modal = Some(modal);
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    *focus = (*focus + 3) % 4;
+                    state.active_modal = Some(modal);
+                }
+                KeyCode::F(2) => {
+                    let presets = builtin_provider_presets();
+                    let p = &presets[*preset_idx % presets.len()];
+                    *fields = [p.name.clone(), p.base_url.clone(), p.model.clone(), p.api_key.clone()];
+                    *preset_idx = (*preset_idx + 1) % presets.len();
+                    err.clear();
+                    state.active_modal = Some(modal);
+                }
+                KeyCode::Char('s') | KeyCode::Char('S') if ctrl => match try_save(state, fields) {
+                    Ok(name) => {
+                        apply_provider_switch(state, &name, cmd_tx);
+                        state.entries.push(Entry::Notice(format!(
+                            "saved and switched to provider '{name}'"
+                        )));
+                    }
+                    Err(e) => {
+                        *err = e;
+                        state.active_modal = Some(modal);
+                    }
+                },
+                KeyCode::Enter => {
+                    if *focus < 3 {
+                        *focus += 1;
+                        state.active_modal = Some(modal);
+                    } else {
+                        match try_save(state, fields) {
+                            Ok(name) => {
+                                apply_provider_switch(state, &name, cmd_tx);
+                                state.entries.push(Entry::Notice(format!(
+                                    "saved and switched to provider '{name}'"
+                                )));
+                            }
+                            Err(e) => {
+                                *err = e;
+                                state.active_modal = Some(modal);
+                            }
+                        }
+                    }
+                }
+                KeyCode::Char('v') | KeyCode::Char('V') if ctrl => {
+                    if let Ok(clip) = read_from_clipboard() {
+                        let cleaned = clip.replace(['\r', '\n'], "");
+                        fields[*focus].push_str(&cleaned);
+                    }
+                    state.active_modal = Some(modal);
+                }
+                KeyCode::Backspace => {
+                    fields[*focus].pop();
+                    state.active_modal = Some(modal);
+                }
+                KeyCode::Char(c) if !ctrl && !(shift && c == '\t') => {
+                    fields[*focus].push(c);
+                    err.clear();
+                    state.active_modal = Some(modal);
+                }
+                _ => state.active_modal = Some(modal),
+            }
+        }
+        ActiveModal::ModelPicker {
+            filter,
+            selected,
+            loading,
+            err,
+        } => {
+            let filtered = state.filtered_models(filter);
+            match key.code {
+                KeyCode::Esc => return true,
+                KeyCode::Up if !filtered.is_empty() => {
+                    let n = filtered.len();
+                    *selected = (*selected + n - 1) % n;
+                    state.active_modal = Some(modal);
+                }
+                KeyCode::Down if !filtered.is_empty() => {
+                    let n = filtered.len();
+                    *selected = (*selected + 1) % n;
+                    state.active_modal = Some(modal);
+                }
+                KeyCode::Char('r') | KeyCode::Char('R') if ctrl => {
+                    *loading = true;
+                    err.clear();
+                    let _ = cmd_tx.send(UiCmd::ProbeModels {
+                        base_url: state.base_url.clone(),
+                        api_key: state.api_key.clone(),
+                        model: state.model.clone(),
+                    });
+                    state.active_modal = Some(modal);
+                }
+                KeyCode::Backspace => {
+                    filter.pop();
+                    *selected = 0;
+                    state.active_modal = Some(modal);
+                }
+                KeyCode::Enter => {
+                    let choice = filtered
+                        .get(*selected)
+                        .cloned()
+                        .or_else(|| {
+                            let t = filter.trim();
+                            (!t.is_empty()).then(|| t.to_owned())
+                        });
+                    if let Some(m) = choice {
+                        apply_model_switch(state, &m, cmd_tx);
+                        state.entries.push(Entry::Notice(format!("switched model to {m}")));
+                    }
+                }
+                KeyCode::Char(c) if !ctrl => {
+                    filter.push(c);
+                    *selected = 0;
+                    state.active_modal = Some(modal);
+                }
+                _ => state.active_modal = Some(modal),
+            }
+        }
+    }
+    true
+}
+
 fn start_user_turn(state: &mut TuiState, prompt: String, cmd_tx: &mpsc::Sender<UiCmd>) {
     state.last_prompt = Some(prompt.clone());
     state.entries.push(Entry::User {
@@ -5968,6 +6976,7 @@ mod tests {
             subagents: new_subagent_store(),
             todos: new_todo_store(),
             agents_md: Vec::new(),
+            active_model: Arc::new(Mutex::new(ModelConfig::default())),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -6066,6 +7075,7 @@ mod tests {
             subagents: new_subagent_store(),
             todos: new_todo_store(),
             agents_md: Vec::new(),
+            active_model: Arc::new(Mutex::new(ModelConfig::default())),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -6203,6 +7213,7 @@ mod tests {
             subagents: new_subagent_store(),
             todos: new_todo_store(),
             agents_md: Vec::new(),
+            active_model: Arc::new(Mutex::new(ModelConfig::default())),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -6298,6 +7309,7 @@ mod tests {
             subagents: new_subagent_store(),
             todos: new_todo_store(),
             agents_md: Vec::new(),
+            active_model: Arc::new(Mutex::new(ModelConfig::default())),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -6341,6 +7353,7 @@ mod tests {
             subagents: new_subagent_store(),
             todos: new_todo_store(),
             agents_md: Vec::new(),
+            active_model: Arc::new(Mutex::new(ModelConfig::default())),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -6402,6 +7415,7 @@ mod tests {
             subagents: new_subagent_store(),
             todos: new_todo_store(),
             agents_md: Vec::new(),
+            active_model: Arc::new(Mutex::new(ModelConfig::default())),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -6464,6 +7478,7 @@ mod tests {
             subagents: new_subagent_store(),
             todos: new_todo_store(),
             agents_md: Vec::new(),
+            active_model: Arc::new(Mutex::new(ModelConfig::default())),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -6605,6 +7620,7 @@ mod tests {
             subagents: new_subagent_store(),
             todos: new_todo_store(),
             agents_md: Vec::new(),
+            active_model: Arc::new(Mutex::new(ModelConfig::default())),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -6724,6 +7740,7 @@ mod tests {
             subagents: new_subagent_store(),
             todos: new_todo_store(),
             agents_md: Vec::new(),
+            active_model: Arc::new(Mutex::new(ModelConfig::default())),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -6834,6 +7851,7 @@ mod tests {
             subagents: new_subagent_store(),
             todos: new_todo_store(),
             agents_md: Vec::new(),
+            active_model: Arc::new(Mutex::new(ModelConfig::default())),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -6946,6 +7964,7 @@ mod tests {
             subagents: new_subagent_store(),
             todos: new_todo_store(),
             agents_md: Vec::new(),
+            active_model: Arc::new(Mutex::new(ModelConfig::default())),
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -7021,5 +8040,107 @@ mod tests {
         assert_eq!(st.scroll, 75_000);
         st.scroll_up(10_000);
         assert_eq!(st.scroll, 65_000);
+    }
+
+    #[test]
+    fn provider_and_model_modals_add_switch_and_persist() {
+        assert_eq!(parse_slash("/provider"), Some(SlashCmd::Provider(None)));
+        assert_eq!(
+            parse_slash("/provider add or https://openrouter.ai/api/v1"),
+            Some(SlashCmd::Provider(Some(
+                "add or https://openrouter.ai/api/v1".to_owned()
+            )))
+        );
+
+        let home_dir = std::env::temp_dir().join(format!(
+            "ariadne-tui-prov-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let info = RuntimeInfo {
+            desktop_ready: false,
+            maze_ready: false,
+            maze_client: None,
+            catalogue: Arc::new(Catalogue::empty()),
+            mcp_tools: 0,
+            cron_jobs: 0,
+            read_only: false,
+            subagents: new_subagent_store(),
+            todos: new_todo_store(),
+            agents_md: Vec::new(),
+            active_model: Arc::new(Mutex::new(ModelConfig::default())),
+        };
+        let mut st = TuiState::new(
+            "init-model".to_owned(),
+            "http://127.0.0.1:8080/v1".to_owned(),
+            String::new(),
+            info,
+            vec![],
+            None,
+            home_dir.join("sessions"),
+            home_dir.join("cron"),
+            home_dir.join("gateway"),
+            home_dir.join("history.txt"),
+            AriadneHome::new(home_dir.clone()),
+            Config::default(),
+            None,
+            false,
+            102_400,
+        );
+        let (tx, rx) = mpsc::channel();
+        let interrupt = AtomicBool::new(false);
+        let confirm = AtomicBool::new(false);
+        let mut quit = false;
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // Open /provider picker and jump into Add form.
+        open_provider_picker(&mut st);
+        assert!(matches!(st.active_modal, Some(ActiveModal::ProviderPicker { .. })));
+        handle_key(press(KeyCode::Char('a')), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert!(matches!(st.active_modal, Some(ActiveModal::ProviderAdd { .. })));
+
+        // Type name, URL, model, and env key, then save on Enter at field 3.
+        for c in "or".chars() {
+            handle_key(press(KeyCode::Char(c)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        }
+        handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        for c in "https://openrouter.ai/api/v1".chars() {
+            handle_key(press(KeyCode::Char(c)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        }
+        handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        for c in "qwen/qwen-3".chars() {
+            handle_key(press(KeyCode::Char(c)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        }
+        handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        for c in "$OPENROUTER_API_KEY".chars() {
+            handle_key(press(KeyCode::Char(c)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        }
+        handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+
+        assert!(st.active_modal.is_none());
+        assert_eq!(st.model, "qwen/qwen-3");
+        assert_eq!(st.base_url, "https://openrouter.ai/api/v1");
+        assert!(matches!(rx.try_recv(), Ok(UiCmd::SetProvider(m)) if m.name == "qwen/qwen-3"));
+
+        let saved = ProviderStore::load_or_default(&st.home.providers_file()).unwrap();
+        assert_eq!(saved.active.as_deref(), Some("or"));
+        assert_eq!(saved.providers.len(), 1);
+
+        // Open /model picker, filter, and switch model.
+        st.available_models = vec!["alpha-1".to_owned(), "beta-2".to_owned()];
+        open_model_picker(&mut st, &tx);
+        assert!(matches!(rx.try_recv(), Ok(UiCmd::ProbeModels { .. })));
+        for c in "beta".chars() {
+            handle_key(press(KeyCode::Char(c)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        }
+        handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert_eq!(st.model, "beta-2");
+        assert!(matches!(rx.try_recv(), Ok(UiCmd::SetModel(m)) if m == "beta-2"));
+        let saved2 = ProviderStore::load_or_default(&st.home.providers_file()).unwrap();
+        assert_eq!(saved2.active_profile().unwrap().model, "beta-2");
+
+        let _ = std::fs::remove_dir_all(&home_dir);
     }
 }

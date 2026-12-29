@@ -283,6 +283,12 @@ impl Agent {
         self.llm.set_model(model);
     }
 
+    /// Hot-swap the active LLM client (provider/endpoint/model/key) without clearing history.
+    pub fn set_llm(&mut self, llm: Box<dyn LlmClient>, vision: bool) {
+        self.llm = llm;
+        self.opts.vision = vision;
+    }
+
     /// Update the outgoing `reasoning_effort` ladder level.
     pub fn set_reasoning_effort(&mut self, effort: String) {
         self.llm.set_reasoning_effort(effort);
@@ -871,5 +877,20 @@ mod tests {
         let roles: Vec<&str> = agent.transcript().iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, ["system", "user", "assistant", "tool", "user", "assistant"]);
         assert_eq!(agent.transcript()[4].content, "focus on tests only");
+    }
+
+    #[test]
+    fn set_llm_hot_swaps_client_while_preserving_transcript() {
+        let llm1 = FakeLlm::boxed(vec![Ok(Message::assistant("from first provider"))]);
+        let mut agent = Agent::new(llm1, echo_registry(), "sys", AgentOptions::default());
+        assert_eq!(agent.run("hi", &mut |_| {}), RunOutcome::Finished);
+        assert_eq!(agent.transcript().len(), 3);
+
+        let llm2 = FakeLlm::boxed(vec![Ok(Message::assistant("from second provider"))]);
+        agent.set_llm(llm2, false);
+        assert_eq!(agent.run("follow up", &mut |_| {}), RunOutcome::Finished);
+        assert_eq!(agent.transcript().len(), 5);
+        assert_eq!(agent.transcript()[2].content, "from first provider");
+        assert_eq!(agent.transcript()[4].content, "from second provider");
     }
 }

@@ -7,8 +7,11 @@ mod tui;
 use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 
-use ariadne_agent::probe_models_endpoint;
-use ariadne_core::{AriadneHome, Config, Logbook, list_sessions, load_session};
+use ariadne_agent::{fetch_models_list, probe_models_endpoint};
+use ariadne_core::{
+    AriadneHome, Config, Logbook, ProviderProfile, ProviderStore, builtin_provider_presets,
+    list_sessions, load_session,
+};
 use ariadne_cron::JobStore;
 use ariadne_desktop::{MAX_BINARY_BYTES, MAX_METADATA_BYTES, PROTOCOL_VERSION, default_socket_path};
 use ariadne_gateway::DeviceStore;
@@ -54,6 +57,7 @@ enum Command {
     Skills(Vec<String>),
     Cron(Vec<String>),
     Gateway(Vec<String>),
+    Provider(Vec<String>),
     Sessions,
     DesktopHealth,
 }
@@ -79,6 +83,7 @@ fn print_help() {
          \tskills [...]    list | search <query> | route <prompt> | view <name> [file]\n\
          \tcron [...]      list | add <name> <schedule> <prompt> | pause <id> | resume <id> | remove <id> | run\n\
          \tgateway [...]   devices | pair <name> | revoke <id>\n\
+         \tprovider [...]  list | add <name> <url> [model] [key|$ENV] | use <name|default> | remove <name> | presets | test [name]\n\
          \tsessions        List saved sessions (newest first)\n\
          \tdesktop-health  Ping the configured desktopd pod (Unix socket or tcp_addr)\n\
          \thelp            Show this help message\n\
@@ -183,6 +188,9 @@ fn parse_args() -> (CliOverrides, Command) {
             "gateway" if cmd.is_none() => {
                 return (ov, Command::Gateway(args.collect()));
             }
+            "provider" if cmd.is_none() => {
+                return (ov, Command::Provider(args.collect()));
+            }
             "sessions" if cmd.is_none() => cmd = Some(Command::Sessions),
             "desktop-health" if cmd.is_none() => cmd = Some(Command::DesktopHealth),
             "ask" | "-p" if cmd.is_none() => {
@@ -211,6 +219,11 @@ fn load_config(home: &AriadneHome, ov: &CliOverrides) -> Config {
             std::process::exit(1);
         }
     };
+    if let Ok(pstore) = ProviderStore::load_or_default(&home.providers_file())
+        && let Some(active) = pstore.active_profile()
+    {
+        active.apply_to_model_config(&mut cfg.model);
+    }
     cfg.apply_env_overrides();
     if let Some(v) = &ov.base_url {
         cfg.model.base_url = v.clone();
@@ -828,6 +841,148 @@ fn desktop_health(cfg: &Config) -> i32 {
     }
 }
 
+fn print_provider(home: &AriadneHome, cfg: &Config, subargs: &[String]) -> i32 {
+    let path = home.providers_file();
+    let mut store = match ProviderStore::load_or_default(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("ariadne: {e}");
+            return 1;
+        }
+    };
+    let action = subargs.first().map(String::as_str).unwrap_or("list");
+    match action {
+        "list" | "ls" => {
+            let def_cfg = Config::load_or_default(&home.config_file()).unwrap_or_else(|_| cfg.clone());
+            let def_mark = if store.active.is_none() { "*" } else { " " };
+            println!(
+                "{def_mark} default   {}  model={}  (config.yaml)",
+                def_cfg.model.base_url, def_cfg.model.name
+            );
+            for p in &store.providers {
+                let mark = if store
+                    .active
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&p.name))
+                {
+                    "*"
+                } else {
+                    " "
+                };
+                println!(
+                    "{mark} {:<9} {}  model={}  key={}",
+                    p.name,
+                    p.base_url,
+                    if p.model.is_empty() { "-" } else { &p.model },
+                    p.masked_api_key()
+                );
+            }
+            println!("\nstore: {}", path.display());
+            0
+        }
+        "add" => {
+            if subargs.len() < 3 {
+                eprintln!("usage: ariadne provider add <name> <base_url> [model] [api_key_or_$ENV]");
+                return 2;
+            }
+            let profile = ProviderProfile {
+                name: subargs[1].clone(),
+                base_url: subargs[2].clone(),
+                model: subargs.get(3).cloned().unwrap_or_default(),
+                api_key: subargs.get(4).cloned().unwrap_or_default(),
+                vision: true,
+                reasoning_effort: String::new(),
+                referer: String::new(),
+                app_title: String::new(),
+            };
+            let name = profile.name.clone();
+            if let Err(e) = store.upsert(profile).and_then(|()| store.save(&path)) {
+                eprintln!("ariadne: {e}");
+                return 1;
+            }
+            println!("saved provider '{}'", name.trim().to_ascii_lowercase());
+            0
+        }
+        "use" => {
+            let Some(target) = subargs.get(1) else {
+                eprintln!("usage: ariadne provider use <name|default>");
+                return 2;
+            };
+            if let Err(e) = store.set_active(Some(target)).and_then(|()| store.save(&path)) {
+                eprintln!("ariadne: {e}");
+                return 1;
+            }
+            println!(
+                "active provider: {}",
+                store.active.as_deref().unwrap_or("default (config.yaml)")
+            );
+            0
+        }
+        "remove" | "rm" => {
+            let Some(target) = subargs.get(1) else {
+                eprintln!("usage: ariadne provider remove <name>");
+                return 2;
+            };
+            if !store.remove(target) {
+                eprintln!("ariadne: unknown provider '{target}'");
+                return 1;
+            }
+            if let Err(e) = store.save(&path) {
+                eprintln!("ariadne: {e}");
+                return 1;
+            }
+            println!("removed provider '{target}'");
+            0
+        }
+        "presets" => {
+            for p in builtin_provider_presets() {
+                println!(
+                    "ariadne provider add {} {} \"\" {}",
+                    p.name,
+                    p.base_url,
+                    if p.api_key.is_empty() { "\"\"" } else { &p.api_key }
+                );
+            }
+            0
+        }
+        "test" => {
+            let (label, url, key) = if let Some(target) = subargs.get(1) {
+                if target == "default" {
+                    ("default".to_owned(), cfg.model.base_url.clone(), cfg.model.api_key.clone())
+                } else if let Some(p) = store.get(target) {
+                    (p.name.clone(), p.base_url.clone(), p.resolve_api_key())
+                } else {
+                    eprintln!("ariadne: unknown provider '{target}'");
+                    return 1;
+                }
+            } else {
+                (
+                    store.active.clone().unwrap_or_else(|| "default".to_owned()),
+                    cfg.model.base_url.clone(),
+                    cfg.model.api_key.clone(),
+                )
+            };
+            match fetch_models_list(&url, &key, std::time::Duration::from_secs(5)) {
+                Ok(models) => {
+                    println!("ok: {label} ({url}) — {} model(s)", models.len());
+                    for m in models.iter().take(10) {
+                        println!("  - {m}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {label} ({url}): {e}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("ariadne: unknown provider action '{other}' (list|add|use|remove|presets|test)");
+            2
+        }
+    }
+}
+
 fn main() {
     let (ov, cmd) = parse_args();
     let home_root = ov.home.clone().unwrap_or_else(AriadneHome::default_home);
@@ -864,6 +1019,10 @@ fn main() {
             print_cron(&home, &cfg, subargs)
         }
         Command::Gateway(ref subargs) => print_gateway(&home, subargs),
+        Command::Provider(ref subargs) => {
+            let cfg = load_config(&home, &ov);
+            print_provider(&home, &cfg, subargs)
+        }
         Command::Sessions => print_sessions(&home),
         Command::DesktopHealth => {
             let cfg = load_config(&home, &ov);
