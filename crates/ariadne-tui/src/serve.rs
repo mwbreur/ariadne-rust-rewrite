@@ -13,8 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ariadne_agent::{AgentEvent, RunOutcome, fetch_models_list, probe_models_endpoint};
 use ariadne_core::{
-    AriadneHome, Config, ImageRef, Logbook, Message, Session, derive_title, list_sessions,
-    load_session, new_session_id, now_unix, save_session, validate_session_id,
+    AriadneHome, Config, ImageRef, Logbook, Message, ProviderProfile, ProviderStore, Session,
+    builtin_provider_presets, derive_title, list_sessions, load_session, new_session_id, now_unix,
+    save_session, validate_session_id,
 };
 use ariadne_cron::JobStore;
 use ariadne_gateway::{
@@ -302,6 +303,48 @@ fn verify_replay_headers(
     Ok(())
 }
 
+fn effective_cfg(home: &AriadneHome, base: &Config) -> Config {
+    let mut eff = base.clone();
+    if let Ok(store) = ProviderStore::load_or_default(&home.providers_file())
+        && let Some(p) = store.active_profile()
+    {
+        p.apply_to_model_config(&mut eff.model);
+    }
+    eff
+}
+
+fn providers_payload(base: &Config, store: &ProviderStore) -> Value {
+    let providers: Vec<Value> = store
+        .providers
+        .iter()
+        .map(|p| {
+            json!({
+                "name": p.name,
+                "base_url": p.base_url,
+                "model": p.model,
+                "api_key_masked": p.masked_api_key(),
+            })
+        })
+        .collect();
+    let presets: Vec<Value> = builtin_provider_presets()
+        .into_iter()
+        .map(|p| {
+            json!({
+                "name": p.name,
+                "base_url": p.base_url,
+                "default_model": p.model,
+            })
+        })
+        .collect();
+    json!({
+        "active": store.active,
+        "default_base_url": base.model.base_url,
+        "default_model": base.model.name,
+        "providers": providers,
+        "presets": presets,
+    })
+}
+
 fn handle_conn(
     mut stream: TcpStream,
     home: Arc<AriadneHome>,
@@ -332,15 +375,17 @@ fn handle_conn(
         return;
     }
 
+    let eff = effective_cfg(&home, &cfg);
+
     if req.path == "/health" && req.method == "GET" {
-        let (reg, info) = build_registry(&home, &cfg);
+        let (reg, info) = build_registry(&home, &eff);
         write_json(
             &mut stream,
             "200 OK",
             &json!({
                 "status": "ok",
                 "version": VERSION,
-                "model": cfg.model.name,
+                "model": eff.model.name,
                 "tools": reg.len(),
                 "skills": info.catalogue.len(),
                 "maze_ready": info.maze_ready,
@@ -373,7 +418,7 @@ fn handle_conn(
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/overview") => {
-            let (reg, info) = build_registry(&home, &cfg);
+            let (reg, info) = build_registry(&home, &eff);
             let devs: Vec<Value> = devices
                 .list()
                 .unwrap_or_default()
@@ -445,8 +490,8 @@ fn handle_conn(
                 "200 OK",
                 &json!({
                     "version": VERSION,
-                    "model": cfg.model.name,
-                    "base_url": cfg.model.base_url,
+                    "model": eff.model.name,
+                    "base_url": eff.model.base_url,
                     "read_only": info.read_only,
                     "maze_ready": info.maze_ready,
                     "desktop_ready": info.desktop_ready,
@@ -466,8 +511,8 @@ fn handle_conn(
         ("GET", "/api/doctor") => {
             let t0 = Instant::now();
             let llm = match probe_models_endpoint(
-                &cfg.model.base_url,
-                &cfg.model.api_key,
+                &eff.model.base_url,
+                &eff.model.api_key,
                 Duration::from_secs(3),
             ) {
                 Ok(status) => json!({
@@ -711,22 +756,167 @@ fn handle_conn(
             }
         }
         ("GET", "/api/models") => {
-            let mut models = fetch_models_list(
-                &cfg.model.base_url,
-                &cfg.model.api_key,
+            let mut models: Vec<String> = fetch_models_list(
+                &eff.model.base_url,
+                &eff.model.api_key,
                 Duration::from_secs(3),
             )
-            .unwrap_or_default();
-            if models.is_empty() {
-                models.push(cfg.model.name.clone());
-            } else if !models.iter().any(|m| m == &cfg.model.name) {
-                models.insert(0, cfg.model.name.clone());
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| !m.trim().is_empty())
+            .collect();
+            if models.is_empty() && !eff.model.name.trim().is_empty() {
+                models.push(eff.model.name.clone());
+            } else if !eff.model.name.trim().is_empty()
+                && !models.iter().any(|m| m == &eff.model.name)
+            {
+                models.insert(0, eff.model.name.clone());
             }
             write_json(
                 &mut stream,
                 "200 OK",
-                &json!({ "active": cfg.model.name, "models": models }),
+                &json!({
+                    "active": eff.model.name,
+                    "base_url": eff.model.base_url,
+                    "models": models,
+                }),
             );
+        }
+        ("GET", "/api/providers") => {
+            match ProviderStore::load_or_default(&home.providers_file()) {
+                Ok(store) => {
+                    write_json(&mut stream, "200 OK", &providers_payload(&cfg, &store));
+                }
+                Err(e) => write_json(&mut stream, "500 Internal Server Error", &json!({ "error": e })),
+            }
+        }
+        ("POST", "/api/providers") => {
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": "invalid JSON" }));
+                return;
+            };
+            let name = body.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+            let base_url = body.get("base_url").and_then(Value::as_str).unwrap_or("").to_owned();
+            let model = body.get("model").and_then(Value::as_str).unwrap_or("").to_owned();
+            let api_key = body.get("api_key").and_then(Value::as_str).unwrap_or("").to_owned();
+            let activate = body.get("activate").and_then(Value::as_bool).unwrap_or(true);
+            let mut store = match ProviderStore::load_or_default(&home.providers_file()) {
+                Ok(s) => s,
+                Err(e) => {
+                    write_json(&mut stream, "500 Internal Server Error", &json!({ "error": e }));
+                    return;
+                }
+            };
+            let profile = ProviderProfile {
+                name: name.clone(),
+                base_url,
+                model,
+                api_key,
+                vision: true,
+                reasoning_effort: String::new(),
+                referer: String::new(),
+                app_title: String::new(),
+            };
+            if let Err(e) = store.upsert(profile) {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": e }));
+                return;
+            }
+            if activate {
+                let _ = store.set_active(Some(&name));
+            }
+            if let Err(e) = store.save(&home.providers_file()) {
+                write_json(&mut stream, "500 Internal Server Error", &json!({ "error": e }));
+                return;
+            }
+            let mut payload = providers_payload(&cfg, &store);
+            payload["ok"] = json!(true);
+            write_json(&mut stream, "200 OK", &payload);
+        }
+        ("POST", "/api/providers/use") => {
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": "invalid JSON" }));
+                return;
+            };
+            let target = body.get("name").and_then(Value::as_str).map(str::trim);
+            let mut store = match ProviderStore::load_or_default(&home.providers_file()) {
+                Ok(s) => s,
+                Err(e) => {
+                    write_json(&mut stream, "500 Internal Server Error", &json!({ "error": e }));
+                    return;
+                }
+            };
+            let sel = match target {
+                None | Some("") | Some("default") => None,
+                Some(n) => Some(n),
+            };
+            if let Err(e) = store.set_active(sel) {
+                write_json(&mut stream, "404 Not Found", &json!({ "error": e }));
+                return;
+            }
+            if let Err(e) = store.save(&home.providers_file()) {
+                write_json(&mut stream, "500 Internal Server Error", &json!({ "error": e }));
+                return;
+            }
+            write_json(&mut stream, "200 OK", &json!({ "ok": true, "active": store.active }));
+        }
+        ("POST", "/api/providers/remove") => {
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": "invalid JSON" }));
+                return;
+            };
+            let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+            let mut store = match ProviderStore::load_or_default(&home.providers_file()) {
+                Ok(s) => s,
+                Err(e) => {
+                    write_json(&mut stream, "500 Internal Server Error", &json!({ "error": e }));
+                    return;
+                }
+            };
+            if !store.remove(name) {
+                write_json(
+                    &mut stream,
+                    "404 Not Found",
+                    &json!({ "error": format!("unknown provider '{name}'") }),
+                );
+                return;
+            }
+            if let Err(e) = store.save(&home.providers_file()) {
+                write_json(&mut stream, "500 Internal Server Error", &json!({ "error": e }));
+                return;
+            }
+            write_json(&mut stream, "200 OK", &json!({ "ok": true }));
+        }
+        ("POST", "/api/providers/test") => {
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": "invalid JSON" }));
+                return;
+            };
+            let base_url = body
+                .get("base_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let api_key = body
+                .get("api_key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if base_url.is_empty() {
+                write_json(&mut stream, "400 Bad Request", &json!({ "ok": false, "error": "base_url is required" }));
+                return;
+            }
+            match fetch_models_list(base_url, api_key, Duration::from_secs(4)) {
+                Ok(models) => write_json(
+                    &mut stream,
+                    "200 OK",
+                    &json!({ "ok": true, "count": models.len(), "models": models }),
+                ),
+                Err(e) => write_json(
+                    &mut stream,
+                    "200 OK",
+                    &json!({ "ok": false, "error": e }),
+                ),
+            }
         }
         ("GET", "/api/desktop/snapshot") => {
             if !cfg.desktop.enabled {
@@ -839,7 +1029,7 @@ fn handle_conn(
                 &json!({
                     "object": "list",
                     "data": [{
-                        "id": cfg.model.name,
+                        "id": eff.model.name,
                         "object": "model",
                         "owned_by": "ariadne",
                     }]
@@ -863,7 +1053,7 @@ fn handle_conn(
                 );
                 return;
             };
-            let (mut agent, _) = match build_agent(&home, &cfg) {
+            let (mut agent, _) = match build_agent(&home, &eff) {
                 Ok(v) => v,
                 Err(e) => {
                     write_json(
@@ -883,7 +1073,7 @@ fn handle_conn(
                 agent.set_model(m.to_owned());
                 m.to_owned()
             } else {
-                cfg.model.name.clone()
+                eff.model.name.clone()
             };
             if !history.is_empty() {
                 agent.restore_transcript(history);
@@ -1747,6 +1937,96 @@ mod tests {
         let resp = send_raw(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(resp.starts_with("HTTP/1.1 200 OK"));
         assert!(resp.contains("\"status\":\"ok\""));
+        let _ = std::fs::remove_dir_all(&home_dir);
+    }
+
+    #[test]
+    fn api_providers_crud_masks_keys_and_switches_active() {
+        let mut cfg = Config::default();
+        cfg.memory.mazemaker_url.clear();
+        cfg.desktop.enabled = false;
+        let home_dir = std::env::temp_dir().join(format!(
+            "ariadne-serve-providers-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home_dir);
+        let home = Arc::new(AriadneHome::new(&home_dir));
+        let cfg = Arc::new(cfg);
+        let key = Arc::new("tok".to_owned());
+        let devices = Arc::new(DeviceStore::new(home.gateway()));
+        let nonces = Arc::new(NonceCache::new());
+        let logbook = Arc::new(Logbook::default_at(&home.logs()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..5 {
+                let (s, _) = listener.accept().unwrap();
+                handle_conn(
+                    s,
+                    Arc::clone(&home),
+                    Arc::clone(&cfg),
+                    Arc::clone(&key),
+                    Arc::clone(&devices),
+                    Arc::clone(&nonces),
+                    Arc::clone(&logbook),
+                );
+            }
+        });
+
+        let add_body = r#"{"name":"openrouter","base_url":"https://openrouter.ai/api/v1","api_key":"sk-or-secret1234","model":"qwen/qwen3-coder:free"}"#;
+        let added = send_raw(
+            addr,
+            &format!(
+                "POST /api/providers HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{add_body}",
+                add_body.len()
+            ),
+        );
+        assert!(added.starts_with("HTTP/1.1 200 OK"), "{added}");
+        assert!(!added.contains("sk-or-secret1234"), "key leaked: {added}");
+        assert!(added.contains("\"active\":\"openrouter\""), "{added}");
+
+        let list = send_raw(
+            addr,
+            "GET /api/providers HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\n\r\n",
+        );
+        assert!(list.starts_with("HTTP/1.1 200 OK"), "{list}");
+        assert!(list.contains("sk…1234"), "{list}");
+        assert!(!list.contains("sk-or-secret1234"), "key leaked: {list}");
+
+        let use_def = r#"{"name":"default"}"#;
+        let switched = send_raw(
+            addr,
+            &format!(
+                "POST /api/providers/use HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{use_def}",
+                use_def.len()
+            ),
+        );
+        assert!(switched.starts_with("HTTP/1.1 200 OK"), "{switched}");
+        assert!(switched.contains("\"active\":null"), "{switched}");
+
+        let use_or = r#"{"name":"openrouter"}"#;
+        let switched2 = send_raw(
+            addr,
+            &format!(
+                "POST /api/providers/use HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{use_or}",
+                use_or.len()
+            ),
+        );
+        assert!(switched2.starts_with("HTTP/1.1 200 OK"), "{switched2}");
+        assert!(switched2.contains("\"active\":\"openrouter\""), "{switched2}");
+
+        let rm = r#"{"name":"openrouter"}"#;
+        let removed = send_raw(
+            addr,
+            &format!(
+                "POST /api/providers/remove HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{rm}",
+                rm.len()
+            ),
+        );
+        assert!(removed.starts_with("HTTP/1.1 200 OK"), "{removed}");
+
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(&home_dir);
     }
 }

@@ -3925,6 +3925,7 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
             ("wl-copy", &[]),
             ("xclip", &["-selection", "clipboard"]),
             ("xsel", &["--clipboard", "--input"]),
+            ("termux-clipboard-set", &[]),
         ];
         for (bin, args) in candidates {
             if let Ok(mut child) = Command::new(bin)
@@ -4027,6 +4028,7 @@ fn read_from_clipboard() -> Result<String, String> {
             ("xclip", &["-o", "-selection", "clipboard"]),
             ("xsel", &["--clipboard", "--output"]),
             ("pbpaste", &[]),
+            ("termux-clipboard-get", &[]),
         ];
         for (bin, args) in candidates {
             if let Ok(output) = Command::new(bin).args(*args).output()
