@@ -12,8 +12,8 @@ pub use agent::{
 pub use llm::{
     LlmClient, LlmError, LlmEvent, OpenAiClient, ServerProps, build_request_body,
     clean_model_display_name, fetch_model_context_length, fetch_models_list, is_retryable_status,
-    parse_completion, parse_retry_after, parse_server_props, probe_models_endpoint,
-    probe_server_props,
+    parse_completion, parse_model_context_length, parse_retry_after, parse_server_props,
+    probe_models_endpoint, probe_server_props,
 };
 pub use sse::{CallMetrics, StreamAccumulator, StreamDelta};
 pub use tape::{TapeWindow, parse_window_refusal};

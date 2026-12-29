@@ -95,21 +95,26 @@ pub struct ServerProps {
 
 pub fn parse_server_props(text: &str) -> Option<ServerProps> {
     let v: Value = serde_json::from_str(text.trim()).ok()?;
+    let is_router = v.get("role").and_then(Value::as_str) == Some("router");
     let n_ctx = v
         .pointer("/default_generation_settings/n_ctx")
         .or_else(|| v.get("n_ctx"))
-        .and_then(Value::as_u64);
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0);
     let vision = v
         .pointer("/modalities/vision")
         .or_else(|| v.get("vision"))
         .and_then(Value::as_bool);
     let total_slots = v.get("total_slots").and_then(Value::as_u64);
-    let model_name = v
-        .get("model_alias")
-        .or_else(|| v.get("model_path"))
-        .and_then(Value::as_str)
-        .map(clean_model_display_name)
-        .filter(|s| !s.is_empty());
+    let model_name = if is_router {
+        None
+    } else {
+        v.get("model_alias")
+            .or_else(|| v.get("model_path"))
+            .and_then(Value::as_str)
+            .map(clean_model_display_name)
+            .filter(|s| !s.is_empty())
+    };
     if n_ctx.is_none() && vision.is_none() && total_slots.is_none() && model_name.is_none() {
         return None;
     }
@@ -237,8 +242,58 @@ pub fn fetch_models_list(
     Ok(ids)
 }
 
-/// Read the active model's context length (`max_model_len`, `context_length`, or `meta.n_ctx`)
-/// from `<base_url>/models`.
+/// Parse a model's context length from a `<base_url>/models` JSON response.
+///
+/// Checks standard OpenAI/vLLM/OpenRouter/llama.cpp metadata fields, and falls
+/// back to `status.args` (`--ctx-size N` / `-c N`) for `llama-server` router
+/// mode entries.
+pub fn parse_model_context_length(text: &str, model: &str) -> Option<u64> {
+    let v: Value = serde_json::from_str(text.trim()).ok()?;
+    let arr = v.get("data")?.as_array()?;
+    let entry = arr
+        .iter()
+        .find(|m| !model.is_empty() && m.get("id").and_then(Value::as_str) == Some(model))
+        .or_else(|| arr.first())?;
+    if let Some(n) = entry
+        .get("max_model_len")
+        .or_else(|| entry.get("context_length"))
+        .or_else(|| entry.get("max_context_length"))
+        .or_else(|| entry.pointer("/meta/n_ctx"))
+        .or_else(|| entry.pointer("/limit/context"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+    {
+        return Some(n);
+    }
+    let args = entry.pointer("/status/args")?.as_array()?;
+    let mut i = 0usize;
+    while i < args.len() {
+        let Some(a) = args[i].as_str() else {
+            i += 1;
+            continue;
+        };
+        if (a == "--ctx-size" || a == "-c")
+            && let Some(val) = args.get(i + 1).and_then(Value::as_str)
+            && let Ok(n) = val.parse::<u64>()
+            && n > 0
+        {
+            return Some(n);
+        }
+        if let Some(rest) = a
+            .strip_prefix("--ctx-size=")
+            .or_else(|| a.strip_prefix("-c="))
+            && let Ok(n) = rest.parse::<u64>()
+            && n > 0
+        {
+            return Some(n);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Read the active model's context length (`max_model_len`, `context_length`,
+/// `meta.n_ctx`, or router `status.args --ctx-size`) from `<base_url>/models`.
 pub fn fetch_model_context_length(
     base_url: &str,
     api_key: &str,
@@ -259,19 +314,7 @@ pub fn fetch_model_context_length(
     if !resp.status().is_success() {
         return None;
     }
-    let v: Value = serde_json::from_str(&resp.text().ok()?).ok()?;
-    let arr = v.get("data")?.as_array()?;
-    let entry = arr
-        .iter()
-        .find(|m| m.get("id").and_then(Value::as_str) == Some(model))
-        .or_else(|| arr.first())?;
-    entry
-        .get("max_model_len")
-        .or_else(|| entry.get("context_length"))
-        .or_else(|| entry.get("max_context_length"))
-        .or_else(|| entry.pointer("/meta/n_ctx"))
-        .or_else(|| entry.pointer("/limit/context"))
-        .and_then(Value::as_u64)
+    parse_model_context_length(&resp.text().ok()?, model)
 }
 
 /// 408, 429 and 5xx (except 501 Not Implemented) are worth one more send.
@@ -900,6 +943,30 @@ mod tests {
             "cybertiel-coder-35b-a3b"
         );
         assert_eq!(clean_model_display_name("   "), "");
+
+        // Router mode `/props` reports role=router, n_ctx=0, model_alias="llama-server".
+        assert!(
+            parse_server_props(
+                r#"{"role":"router","model_alias":"llama-server","model_path":"none","default_generation_settings":{"n_ctx":0}}"#,
+            )
+            .is_none()
+        );
+
+        let router_models = r#"{"data":[
+            {"id":"lfm2-350m","status":{"args":["llama-server","--ctx-size","16384"]}},
+            {"id":"qwen2.5-0.5b-instruct","status":{"args":["llama-server","--ctx-size","32768"]}}
+        ]}"#;
+        assert_eq!(
+            parse_model_context_length(router_models, "qwen2.5-0.5b-instruct"),
+            Some(32768)
+        );
+        assert_eq!(
+            parse_model_context_length(router_models, "lfm2-350m"),
+            Some(16384)
+        );
+
+        let eq_models = r#"{"data":[{"id":"m","status":{"args":["llama-server","--ctx-size=8192"]}}]}"#;
+        assert_eq!(parse_model_context_length(eq_models, "m"), Some(8192));
 
         let mut body = build_request_body("m", &[Message::user("hi")], &[]);
         let mut extra = serde_json::Map::new();
