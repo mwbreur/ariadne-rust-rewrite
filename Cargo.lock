@@ -131,6 +131,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ariadne-limbo"
+version = "1.6.1"
+dependencies = [
+ "libc",
+ "reqwest",
+]
+
+[[package]]
 name = "ariadne-tools"
 version = "1.6.1"
 dependencies = [

@@ -1,0 +1,18 @@
+# crates/ariadne-limbo — the local inference stack manager, a Rust port of C++ src/limbo/.
+[package]
+name = "ariadne-limbo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "`ariadne limbo`: the machine's own llama.cpp stack (main/aux/vis/afe servers, bench and tune), ported from C++ src/limbo/"
+
+[dependencies]
+reqwest.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# spawn.rs / proc.rs: own process group via process_group(0), signals, waitpid, /proc reads.
+libc.workspace = true
+
+[dev-dependencies]
+# Tests use std::net only (the fake llama-server thread); no extra crates.
