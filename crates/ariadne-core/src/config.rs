@@ -1400,4 +1400,44 @@ desktop:
         .unwrap_err();
         assert!(err_host.to_string().contains("loopback"));
     }
+
+    #[test]
+    fn fabric_example_configs_load_and_validate() {
+        // Issue #51: examples/ configs are documentation — prove they load and
+        // validate through the real config path so docs cannot silently drift.
+        let starter = include_str!("../../../examples/config-fabric-starter.yaml");
+        let cfg = Config::from_yaml_str(starter).expect("starter example must load");
+        let fab = &cfg.execution.fabric;
+        assert!(fab.enabled);
+        assert_eq!(fab.process_profile, "restricted");
+        assert_eq!(fab.grants.len(), 2);
+        assert_eq!(fab.commit_gate_adapters.len(), 1);
+        assert_eq!(fab.commit_gate_adapters[0].kind, "test");
+
+        let restrictive = include_str!("../../../examples/config-fabric-restrictive.yaml");
+        let cfg2 = Config::from_yaml_str(restrictive).expect("restrictive example must load");
+        let fab2 = &cfg2.execution.fabric;
+        assert!(fab2.enabled);
+        assert_eq!(fab2.process_profile, "sandboxed");
+        assert_eq!(fab2.grants.len(), 2);
+        assert_eq!(fab2.commit_gate_adapters.len(), 3);
+        assert_eq!(fab2.commit_gate_adapters[2].kind, "invariant");
+        assert!(!fab2.commit_gate_adapters[2].must_exist.is_empty());
+    }
+
+    #[test]
+    fn fabric_defaults_match_documented_setup() {
+        // SETUP.md §6 documents these exact defaults; keep them honest.
+        let d = ExecutionFabricConfig::default();
+        assert!(!d.enabled, "docs: fabric is off by default");
+        assert_eq!(d.process_profile, "full", "docs: full is the default profile");
+        assert!(d.grants.is_empty(), "docs: no grants by default");
+        assert!(
+            d.commit_gate_adapters.is_empty(),
+            "docs: no verification adapters by default"
+        );
+        assert_eq!(d.journal_dir, "");
+        assert_eq!(d.artifact_dir, "");
+        assert_eq!(d.max_parallel, 1);
+    }
 }

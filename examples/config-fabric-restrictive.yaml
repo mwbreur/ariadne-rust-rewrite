@@ -1,0 +1,43 @@
+# Ariadne execution fabric — restrictive profile (issue #51), x86_64-linux only.
+#
+# The hardest profile the runtime can enforce today: `sandboxed` REQUIRES
+# Landlock + seccomp-bpf, and seccomp needs a verified syscall table, which
+# exists for x86_64-linux only. On any other architecture (e.g. aarch64) or
+# OS, every sandboxed command is refused fail-closed with an explicit reason —
+# it never silently runs unsandboxed. Use `restricted` (see
+# examples/config-fabric-starter.yaml) elsewhere. Copy the `execution:` block
+# into your Ariadne config file to activate it. This file is loaded and
+# validated by the test suite on every `cargo test`.
+
+execution:
+  fabric:
+    enabled: true
+    process_profile: sandboxed
+    journal_dir: "~/.ariadne/exec-journal"
+    artifact_dir: "~/.ariadne/exec-artifacts"
+    max_parallel: 1
+    grants:
+      - capability: fs.read
+        scope: "*"            # workspace directory only
+        budget: 0
+        expires_unix: 0
+      - capability: fs.write
+        scope: "./scratch"    # literal path — narrow the write surface further
+        budget: 0
+        expires_unix: 0
+      # No net.read grant -> children run in a private network namespace and
+      # seccomp kills socket syscalls. To allow time-boxed network access, add:
+      #   - capability: net.read
+      #     scope: "*"
+      #     budget: 25               # must be > 0 to count as live
+      #     expires_unix: 1767225600 # unix seconds; the grant expires hard
+    commit_gate_adapters:
+      - kind: build
+        command: "cargo check --workspace"   # adapt commands to your repo
+        timeout_secs: 300                    # hard cap 3600 s
+      - kind: test
+        command: "cargo test --workspace"
+        timeout_secs: 600
+      - kind: invariant
+        must_exist: ["Cargo.toml"]           # at least one path rule required;
+                                             # must_not_exist rules assert absence

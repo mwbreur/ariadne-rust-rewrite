@@ -5,6 +5,12 @@ All notable changes to `ariadne-rust-rewrite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Docs (issue #51)
+- **Execution fabric setup guide**: new `docs/SETUP.md` §6 documents the fabric end-to-end — verified defaults (`enabled: false`, `full` profile, no grants, no verification adapters), the full/restricted/sandboxed ladder with per-platform and per-architecture fail-closed behaviour (the seccomp syscall table is x86_64-linux only; aarch64/Windows/macOS refuse hardened profiles with explicit reasons, never silently downgrading), grant semantics (`fs.read`/`fs.write`/`net.read`, workspace-vs-literal scopes, budget/expiry, private network namespace + socket-kill without a live `net.read` grant), commit-gate adapters (load-time validation, timeout/output caps) and the honest gate-vs-rollback limit. Troubleshooting renumbered to §7 with a sandbox-refusal entry.
+- **Checked-in example configs**: `examples/config-fabric-starter.yaml` (`restricted`, any Linux arch) and `examples/config-fabric-restrictive.yaml` (`sandboxed`, x86_64-linux), loaded and validated through the real config loader by new `ariadne-core` tests on every run, so the docs cannot drift from the schema.
+
 ## [1.7.1] - 2026-12-30
 
 ### Fixed (Wave 8.1 — issues #39, #40; post-v1.7.0 exec hardening follow-ups)
