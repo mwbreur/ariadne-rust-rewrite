@@ -1,4 +1,5 @@
-//! Independent post-execution commit gate (Wave 7, issue #31).
+//! Independent post-execution commit gate (Wave 7, issue #31; hardened Wave 8.1,
+//! issues #41 and #43).
 //!
 //! A node that mutates state is *not* trusted merely because its tool handler
 //! returned `ok`. [`commit_gate`] drives every successful mutating node through
@@ -6,15 +7,69 @@
 //! it at `NodeFailed` when an independent check reports `CheckFailed`), using
 //! pluggable build / test / invariant adapters that re-examine the workspace
 //! instead of believing the node's own output.
+//!
+//! ## Journal durability semantics (issue #41)
+//!
+//! Every journal transition is append-only WAL, but not every transition carries
+//! the same weight:
+//!
+//! - **Advisory** — `node_verifying`, `node_check_failed` (`Durability::Buffered`).
+//!   These narrate the gate's progress; losing one does not change the verdict.
+//!   An append failure is recorded in [`CommitGateResult::journal_errors`] and
+//!   never silently dropped, but it does not alter the gate outcome.
+//! - **Required** — `node_verified`, `node_committed` (`Durability::Sync`).
+//!   These are the durability boundary: a node may only be reported as verified
+//!   or committed if those records *survive*. If a required append fails, the
+//!   gate returns [`GateState::JournalFailed`] and never claims success; the
+//!   scheduler downgrades the outcome like any other failure. A crash between
+//!   `node_verified` and `node_committed` recovers as an intact prefix with no
+//!   committed record — the node is uncommitted by construction.
+//!
+//! ## Shell-check bounds (issue #43)
+//!
+//! Build/test adapters run through a bounded runner, never unbounded
+//! [`std::process::Command::output`]:
+//!
+//! - **Real-time timeout** with a conservative default
+//!   ([`CHECK_TIMEOUT_DEFAULT_SECS`]) and a hard cap
+//!   ([`CHECK_TIMEOUT_HARD_CAP_SECS`]); exceeding either is clamped. On deadline
+//!   the whole child *process group* is SIGKILLed (children spawned with
+//!   `process_group(0)` / `CREATE_NEW_PROCESS_GROUP`), so no grandchild survives.
+//! - **Bounded output** per stream: default [`CHECK_OUTPUT_DEFAULT_BYTES`], hard
+//!   cap [`CHECK_OUTPUT_HARD_CAP_BYTES`]. Past the cap bytes are drained and
+//!   discarded (so the child can never block on a full pipe) but flagged as
+//!   truncated in the failure reason.
+//! - **Cancellation**: any `Arc<AtomicBool>` in [`GateContext::cancels`] is polled
+//!   during the wait; a set flag kills the process group and reports
+//!   `cancelled:` — distinct from `timed out:` and real check failures.
+//! - **Secret filtering**: the child environment is rebuilt through
+//!   `ariadne_tools::hygiene::filtered_child_env`, the same secret-name filter
+//!   the ordinary shell tool uses, so gate commands never see `*KEY*`/`*TOKEN*`/
+//!   `*SECRET*` variables.
+//!
+//! Failure reasons carry canonical prefixes — `timed out:`, `cancelled:`,
+//! `exit <code>:`, `empty check command`, `check command failed to run:` — so
+//! callers and tests can distinguish timeouts, cancellations and real failures.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Instant;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::graph::{ExecutionNode, OperationOutcome};
 use crate::journal::{Durability, Journal, JournalEntryKind};
+
+/// Default real-time budget for one build/test adapter command.
+pub const CHECK_TIMEOUT_DEFAULT_SECS: u64 = 120;
+/// Hard cap on the per-command timeout, whatever the configuration asks for.
+pub const CHECK_TIMEOUT_HARD_CAP_SECS: u64 = 3600;
+/// Default per-stream output budget before bytes are drained-and-discarded.
+pub const CHECK_OUTPUT_DEFAULT_BYTES: u64 = 1 << 20;
+/// Hard cap on the per-stream output budget.
+pub const CHECK_OUTPUT_HARD_CAP_BYTES: u64 = 64 << 20;
 
 /// One independent verification adapter run by the commit gate.
 ///
@@ -25,9 +80,25 @@ use crate::journal::{Durability, Journal, JournalEntryKind};
 #[serde(rename_all = "lowercase", tag = "kind")]
 pub enum VerifyAdapter {
     /// Run a build command in the workspace; non-zero exit fails the gate.
-    Build { command: String },
+    Build {
+        command: String,
+        /// Real-time budget in seconds; `None` uses [`CHECK_TIMEOUT_DEFAULT_SECS`].
+        /// Values are clamped to [`CHECK_TIMEOUT_HARD_CAP_SECS`].
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        /// Per-stream output cap in bytes; `None` uses
+        /// [`CHECK_OUTPUT_DEFAULT_BYTES`], clamped to [`CHECK_OUTPUT_HARD_CAP_BYTES`].
+        #[serde(default)]
+        max_output_bytes: Option<u64>,
+    },
     /// Run a test command in the workspace; non-zero exit fails the gate.
-    Test { command: String },
+    Test {
+        command: String,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        #[serde(default)]
+        max_output_bytes: Option<u64>,
+    },
     /// Pure filesystem invariants resolved against the workspace.
     Invariant {
         #[serde(default)]
@@ -45,6 +116,30 @@ impl VerifyAdapter {
             Self::Invariant { .. } => "invariant".to_owned(),
         }
     }
+
+    /// Effective (clamped) timeout and output cap for shell adapters.
+    fn shell_limits(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Build {
+                timeout_secs,
+                max_output_bytes,
+                ..
+            }
+            | Self::Test {
+                timeout_secs,
+                max_output_bytes,
+                ..
+            } => Some((
+                timeout_secs
+                    .unwrap_or(CHECK_TIMEOUT_DEFAULT_SECS)
+                    .clamp(1, CHECK_TIMEOUT_HARD_CAP_SECS),
+                max_output_bytes
+                    .unwrap_or(CHECK_OUTPUT_DEFAULT_BYTES)
+                    .clamp(1024, CHECK_OUTPUT_HARD_CAP_BYTES),
+            )),
+            Self::Invariant { .. } => None,
+        }
+    }
 }
 
 /// Everything an adapter may inspect about the node being committed.
@@ -52,9 +147,14 @@ pub struct GateContext<'a> {
     pub workspace: &'a Path,
     pub node: &'a ExecutionNode,
     pub outcome: &'a OperationOutcome,
+    /// External cancellation flags (the scheduler's `external_cancels`). A set
+    /// flag kills the running check command's process group and is reported as
+    /// `cancelled:` rather than a timeout or a real failure.
+    pub cancels: Vec<Arc<AtomicBool>>,
 }
 
-/// Result of running one adapter.
+/// Result of running one adapter. `reason` carries a canonical prefix
+/// (`timed out:`, `cancelled:`, `exit <code>:` …) distinguishing the verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateCheckReport {
     pub adapter: String,
@@ -67,14 +167,19 @@ pub struct GateCheckReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GateState {
-    /// Adapters are running; journaled as `node_verifying`.
+    /// Adapters are running; journaled as `node_verifying` (advisory).
     Verifying,
-    /// All adapters passed; journaled as `node_verified`.
+    /// All adapters passed; journaled as `node_verified` (required).
     Verified,
-    /// The verified result was committed to the graph; journaled as `node_committed`.
+    /// The verified result was committed to the graph; journaled as
+    /// `node_committed` (required).
     Committed,
     /// An adapter reported `CheckFailed`; journaled as `node_check_failed`.
     NodeFailed,
+    /// All adapters passed but a *required* journal transition could not be
+    /// written. The gate refuses to claim success: the node is neither verified
+    /// nor committed (issue #41). Details live in [`CommitGateResult::journal_errors`].
+    JournalFailed,
 }
 
 /// Outcome of [`commit_gate`] for one node.
@@ -83,6 +188,11 @@ pub struct CommitGateResult {
     pub state: GateState,
     pub checks: Vec<GateCheckReport>,
     pub duration_ms: u64,
+    /// Every journal append that failed during this gate — advisory *and*
+    /// required transitions. Never empty when a transition could not be
+    /// journaled; [`GateState::JournalFailed`] means at least one entry here is
+    /// a required transition.
+    pub journal_errors: Vec<String>,
 }
 
 impl CommitGateResult {
@@ -93,14 +203,27 @@ impl CommitGateResult {
             .find(|c| !c.passed)
             .and_then(|c| c.reason.as_deref())
     }
+
+    /// Why the gate did not succeed: first failing check, else first journal
+    /// error. What the scheduler surfaces when demoting the outcome.
+    pub fn report_reason(&self) -> Option<&str> {
+        self.failure_reason()
+            .or_else(|| self.journal_errors.first().map(String::as_str))
+    }
 }
 
 /// Run every adapter against the context, independently of the node's own claim.
 fn run_adapter(adapter: &VerifyAdapter, ctx: &GateContext<'_>) -> GateCheckReport {
     let start = Instant::now();
     let verdict = match adapter {
-        VerifyAdapter::Build { command } => run_shell_check(command, ctx),
-        VerifyAdapter::Test { command } => run_shell_check(command, ctx),
+        VerifyAdapter::Build { command, .. } => {
+            let (timeout, cap) = adapter.shell_limits().expect("build has limits");
+            run_shell_check(command, ctx, timeout, cap)
+        }
+        VerifyAdapter::Test { command, .. } => {
+            let (timeout, cap) = adapter.shell_limits().expect("test has limits");
+            run_shell_check(command, ctx, timeout, cap)
+        }
         VerifyAdapter::Invariant {
             must_exist,
             must_not_exist,
@@ -140,8 +263,95 @@ fn check_invariants(
     Ok(())
 }
 
-/// Run a build/test command through the platform shell and capture the outcome.
-fn run_shell_check(command: &str, ctx: &GateContext<'_>) -> Result<(), String> {
+/// SIGKILL the child's whole process group. Unix children are spawned with
+/// `process_group(0)` (group leader = child), so the negative pid addresses
+/// every member; on Windows `CREATE_NEW_PROCESS_GROUP` + `taskkill /T /F` does
+/// the same for the tree.
+#[cfg(all(unix, target_os = "linux"))]
+fn kill_tree(pid: u32) {
+    // libc is a linux-gated dependency of this crate; pid_t is c_int.
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    }
+}
+
+/// Best-effort group kill for non-Linux unix (macOS/BSD): no libc dep there, so
+/// go through `/bin/kill` with a negative pgid. Rare path; documented honestly.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn kill_tree(pid: u32) {
+    let _ = Command::new("/bin/kill")
+        .args(["-9", &format!("-{pid}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(unix))]
+fn kill_tree(pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Accumulates child output up to a byte cap. Past the cap, bytes are still
+/// consumed (so the child never blocks on a full pipe) but dropped and flagged.
+struct CappedOutput {
+    bytes: Vec<u8>,
+    cap: usize,
+    truncated: bool,
+}
+
+impl CappedOutput {
+    fn new(cap: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            cap,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        let room = self.cap.saturating_sub(self.bytes.len());
+        if room == 0 {
+            self.truncated = true;
+            return;
+        }
+        let take = room.min(chunk.len());
+        self.bytes.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            self.truncated = true;
+        }
+    }
+}
+
+fn spawn_reader<R>(mut reader: R, sink: Arc<Mutex<CappedOutput>>) -> std::thread::JoinHandle<()>
+where
+    R: std::io::Read + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        // Each reader owns a distinct sink, so the lock is only ever held by one
+        // thread; locking per chunk keeps hold times bounded.
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => sink.lock().expect("capped output mutex poisoned").push(&buf[..n]),
+            }
+        }
+    })
+}
+
+/// Run a build/test command through the platform shell with timeout, output cap,
+/// process-group kill, cancellation and secret-filtered environment. Returns
+/// `Err` with a canonically prefixed reason; `Ok(())` only on a real clean exit.
+fn run_shell_check(
+    command: &str,
+    ctx: &GateContext<'_>,
+    timeout_secs: u64,
+    max_output_bytes: u64,
+) -> Result<(), String> {
     if command.trim().is_empty() {
         return Err("empty check command".to_owned());
     }
@@ -155,33 +365,129 @@ fn run_shell_check(command: &str, ctx: &GateContext<'_>) -> Result<(), String> {
         c
     };
     cmd.current_dir(ctx.workspace);
-    let out = cmd
-        .output()
+    // Same secret filter the ordinary shell tool applies: secrets never reach
+    // the check command's environment (issue #43).
+    cmd.env_clear();
+    for (k, v) in ariadne_tools::hygiene::filtered_child_env(&[]) {
+        cmd.env(k, v);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Group leader = child, so kill_tree can address the whole tree.
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200; // wincon.h
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("check command failed to run: {e}"))?;
-    if out.status.success() {
+    let pid = child.id();
+
+    let cap = max_output_bytes as usize;
+    let out_sink = Arc::new(Mutex::new(CappedOutput::new(cap)));
+    let err_sink = Arc::new(Mutex::new(CappedOutput::new(cap)));
+    let out_reader = child.stdout.take().expect("stdout was piped");
+    let err_reader = child.stderr.take().expect("stderr was piped");
+    let out_handle = spawn_reader(out_reader, out_sink.clone());
+    let err_handle = spawn_reader(err_reader, err_sink.clone());
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut timed_out = false;
+    let mut cancelled = false;
+    let mut exit_status = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                exit_status = Some(st);
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                kill_tree(pid);
+                let _ = child.wait();
+                return Err(format!("check command wait failed: {e}"));
+            }
+        }
+        if ctx.cancels.iter().any(|c| c.load(Ordering::Relaxed)) {
+            kill_tree(pid);
+            let _ = child.wait();
+            cancelled = true;
+            break;
+        }
+        if Instant::now() >= deadline {
+            kill_tree(pid);
+            let _ = child.wait();
+            timed_out = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Readers end at pipe EOF once the (group-)killed children are gone.
+    let _ = out_handle.join();
+    let _ = err_handle.join();
+
+    if cancelled {
+        return Err(format!(
+            "cancelled: check command process group {pid} killed by operator"
+        ));
+    }
+    if timed_out {
+        return Err(format!(
+            "timed out: no exit within {}s; process group {pid} killed",
+            timeout_secs
+        ));
+    }
+
+    let out = out_sink.lock().expect("capped output mutex poisoned");
+    let err = err_sink.lock().expect("capped output mutex poisoned");
+    // Reaching here means try_wait reported exit; cancelled/timed-out paths
+    // returned above after killing the group.
+    let status = exit_status.expect("loop exited via cancellation, timeout or real exit");
+    if status.success() {
         return Ok(());
     }
-    let code = out
-        .status
+    let code = status
         .code()
         .map_or_else(|| "signal".to_owned(), |c| c.to_string());
-    let mut tail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    let mut tail = String::from_utf8_lossy(&err.bytes).trim().to_owned();
     if tail.is_empty() {
-        tail = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        tail = String::from_utf8_lossy(&out.bytes).trim().to_owned();
     }
     if tail.chars().count() > 400 {
         let cut: String = tail.chars().take(400).collect();
         tail = format!("{cut}…");
     }
-    Err(format!("exit {code}: {tail}"))
+    let mut reason = format!("exit {code}: {tail}");
+    if out.truncated || err.truncated {
+        reason.push_str(&format!(
+            " (output truncated at {} B/stream)",
+            max_output_bytes
+        ));
+    }
+    Err(reason)
 }
 
-/// Drive one node through `Verifying -> Verified -> Committed` (or `NodeFailed`).
+/// Drive one node through `Verifying -> Verified -> Committed` (or `NodeFailed` /
+/// `JournalFailed`).
 ///
-/// Journaled entry sequence on success: `node_verifying`, `node_verified`,
-/// `node_committed`. On the first failing adapter: `node_verifying`,
-/// `node_check_failed`. Callers decide what a `NodeFailed` state means for the
-/// batch (the scheduler downgrades the outcome to `Failed`).
+/// Journaled entry sequence on success: `node_verifying` (advisory, Buffered),
+/// `node_verified` + `node_committed` (required, Sync). On the first failing
+/// adapter: `node_verifying`, `node_check_failed` (advisory). If a required
+/// transition cannot be written, the state is [`GateState::JournalFailed`] and
+/// the error is reported in [`CommitGateResult::journal_errors`] — the gate never
+/// claims Verified/Committed on a journal it could not make durable (issue #41).
+/// Callers decide what a non-`Committed` state means for the batch (the
+/// scheduler downgrades the outcome to `Failed`).
 pub fn commit_gate(
     adapters: &[VerifyAdapter],
     ctx: &GateContext<'_>,
@@ -189,14 +495,19 @@ pub fn commit_gate(
     task_id: &str,
 ) -> CommitGateResult {
     let start = Instant::now();
-    if let Some(j) = journal.as_deref_mut() {
-        let _ = j.append(
+    let mut journal_errors: Vec<String> = Vec::new();
+
+    // Advisory transition: narrates progress; failure is recorded, not fatal.
+    if let Some(j) = &mut journal
+        && let Err(e) = j.append(
             task_id,
             JournalEntryKind::NodeVerifying {
                 node_id: ctx.node.id.clone(),
             },
             Durability::Buffered,
-        );
+        )
+    {
+        journal_errors.push(format!("node_verifying not journaled: {e}"));
     }
 
     let mut checks = Vec::with_capacity(adapters.len());
@@ -207,8 +518,10 @@ pub fn commit_gate(
     let duration_ms = start.elapsed().as_millis() as u64;
     let failed = checks.iter().find(|c| !c.passed);
     if let Some(fail) = failed {
-        if let Some(j) = journal.as_deref_mut() {
-            let _ = j.append(
+        // Advisory: the check verdict stands on its own; journal failure is
+        // recorded but does not mask the CheckFailed outcome.
+        if let Some(j) = &mut journal
+            && let Err(e) = j.append(
                 task_id,
                 JournalEntryKind::NodeCheckFailed {
                     node_id: ctx.node.id.clone(),
@@ -219,33 +532,60 @@ pub fn commit_gate(
                         .unwrap_or_else(|| "check failed".to_owned()),
                 },
                 Durability::Buffered,
-            );
+            )
+        {
+            journal_errors.push(format!("node_check_failed not journaled: {e}"));
         }
         return CommitGateResult {
             state: GateState::NodeFailed,
             checks,
             duration_ms,
+            journal_errors,
         };
     }
 
-    if let Some(j) = journal {
-        let _ = j.append(
+    // Required transitions: Sync durability. If either cannot be written the
+    // gate must not claim success — no Committed, and no Verified without the
+    // committed record following it.
+    let mut required_failed = false;
+    if let Some(j) = &mut journal {
+        match j.append(
             task_id,
             JournalEntryKind::NodeVerified {
                 node_id: ctx.node.id.clone(),
                 adapters_passed: checks.len(),
                 duration_ms,
             },
-            Durability::Buffered,
-        );
-        let _ = j.append(
-            task_id,
-            JournalEntryKind::NodeCommitted {
-                node_id: ctx.node.id.clone(),
-            },
-            Durability::Buffered,
-        );
+            Durability::Sync,
+        ) {
+            Ok(_) => {
+                if let Err(e) = j.append(
+                    task_id,
+                    JournalEntryKind::NodeCommitted {
+                        node_id: ctx.node.id.clone(),
+                    },
+                    Durability::Sync,
+                ) {
+                    required_failed = true;
+                    journal_errors.push(format!("node_committed not journaled: {e}"));
+                }
+            }
+            Err(e) => {
+                required_failed = true;
+                journal_errors.push(format!("node_verified not journaled: {e}"));
+            }
+        }
     }
+
+    if required_failed {
+        return CommitGateResult {
+            state: GateState::JournalFailed,
+            checks,
+            duration_ms,
+            journal_errors,
+        };
+    }
+
     CommitGateResult {
         state: if checks.is_empty() {
             GateState::Verified
@@ -254,6 +594,7 @@ pub fn commit_gate(
         },
         checks,
         duration_ms,
+        journal_errors,
     }
 }
 
@@ -315,6 +656,15 @@ mod tests {
             workspace: ws,
             node: &f.node,
             outcome: &f.outcome,
+            cancels: Vec::new(),
+        }
+    }
+
+    fn shell(command: &str, timeout_secs: Option<u64>, max_output_bytes: Option<u64>) -> VerifyAdapter {
+        VerifyAdapter::Build {
+            command: command.to_owned(),
+            timeout_secs,
+            max_output_bytes,
         }
     }
 
@@ -366,6 +716,7 @@ mod tests {
             "task-gate",
         );
         assert_eq!(res.state, GateState::Committed);
+        assert!(res.journal_errors.is_empty());
         drop(journal);
 
         let rep = Journal::verify_and_recover(&jdir).unwrap();
@@ -406,27 +757,236 @@ mod tests {
         let _ = std::fs::remove_dir_all(&jdir);
     }
 
+    /// Issue #41: when the required transitions cannot be journaled the gate must
+    /// not claim Verified/Committed. Injection: make the journal directory
+    /// read-only after open, so every segment append fails (EACCES for non-root).
+    #[cfg(all(unix, target_os = "linux"))]
+    #[test]
+    fn commit_gate_reports_journal_failed_when_required_transitions_cannot_be_written() {
+        if unsafe { libc::geteuid() } == 0 {
+            return; // permission-based injection is meaningless for root; skip.
+        }
+        use std::os::unix::fs::PermissionsExt as _;
+        let ws = temp_dir("gate-jf");
+        let jdir = temp_dir("gate-jf-jnl");
+        std::fs::write(ws.join("artifact.txt"), "done").unwrap();
+        let fixtures = test_fixtures();
+        let ctx = test_context(&ws, &fixtures);
+        let mut journal = Journal::open(&jdir).unwrap();
+
+        std::fs::set_permissions(&jdir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let res = commit_gate(
+            &[VerifyAdapter::Invariant {
+                must_exist: vec![PathBuf::from("artifact.txt")],
+                must_not_exist: Vec::new(),
+            }],
+            &ctx,
+            Some(&mut journal),
+            "task-jf",
+        );
+
+        // Restore so cleanup (and recovery reads) can proceed.
+        std::fs::set_permissions(&jdir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        drop(journal);
+
+        assert_eq!(res.state, GateState::JournalFailed);
+        assert!(!res.journal_errors.is_empty());
+        // The advisory error is recorded too, but the verdict driver is the
+        // required-transition failure surfaced via report_reason().
+        assert!(res.report_reason().unwrap().contains("not journaled"));
+
+        // Nothing was claimed committed: the WAL holds no records at all.
+        let rep = Journal::verify_and_recover(&jdir).unwrap();
+        assert_eq!(rep.records, 0);
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&jdir);
+    }
+
+    /// Issue #41: a crash between `node_verified` and `node_committed` (simulated
+    /// by cutting the segment exactly after the second frame boundary) recovers
+    /// as an intact prefix with no committed record — the node is uncommitted.
+    #[test]
+    fn wal_crash_between_verified_and_committed_recovers_as_uncommitted() {
+        let ws = temp_dir("gate-crash");
+        let jdir = temp_dir("gate-crash-jnl");
+        std::fs::write(ws.join("artifact.txt"), "done").unwrap();
+        let fixtures = test_fixtures();
+        let ctx = test_context(&ws, &fixtures);
+        let mut journal = Journal::open(&jdir).unwrap();
+
+        let res = commit_gate(
+            &[VerifyAdapter::Invariant {
+                must_exist: vec![PathBuf::from("artifact.txt")],
+                must_not_exist: Vec::new(),
+            }],
+            &ctx,
+            Some(&mut journal),
+            "task-crash",
+        );
+        assert_eq!(res.state, GateState::Committed);
+        drop(journal);
+
+        // Frame layout: u32 len LE + u32 crc LE + payload. Walk to the end of
+        // frame 2 (node_verified) and truncate — simulating power loss before
+        // the committed frame hit disk.
+        let seg = jdir.join("seg-00000001.jnl");
+        let bytes = std::fs::read(&seg).unwrap();
+        let mut off = 0usize;
+        let mut frames = 0usize;
+        while off + 8 <= bytes.len() {
+            let n = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+            off += 8 + n;
+            frames += 1;
+            if frames == 2 {
+                break;
+            }
+        }
+        assert_eq!(frames, 2);
+        std::fs::write(&seg, &bytes[..off]).unwrap();
+
+        let rep = Journal::verify_and_recover(&jdir).unwrap();
+        // Intact prefix: verifying + verified survive, committed is gone; the
+        // recovery sees a clean chain of 2 records — no committed transition.
+        assert!(matches!(rep.status, RecoveryStatus::Clean));
+        assert_eq!(rep.records, 2);
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&jdir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn build_and_test_adapters_run_real_commands() {
         let ws = temp_dir("gate-cmd");
         let fixtures = test_fixtures();
         let ctx = test_context(&ws, &fixtures);
-        let ok = run_adapter(
-            &VerifyAdapter::Build {
-                command: "true".to_owned(),
-            },
-            &ctx,
-        );
+        let ok = run_adapter(&shell("true", None, None), &ctx);
         assert!(ok.passed, "{:?}", ok.reason);
         let bad = run_adapter(
             &VerifyAdapter::Test {
                 command: "exit 3".to_owned(),
+                timeout_secs: None,
+                max_output_bytes: None,
             },
             &ctx,
         );
         assert!(!bad.passed);
-        assert!(bad.reason.unwrap().contains("exit 3"));
+        let reason = bad.reason.unwrap();
+        assert!(reason.starts_with("exit 3"), "{reason}");
+        assert_eq!(bad.adapter, "test");
+        let empty = run_adapter(&shell("   ", None, None), &ctx);
+        assert!(!empty.passed);
+        assert_eq!(empty.reason.as_deref(), Some("empty check command"));
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// Issue #43: a hung command is killed at its deadline — and the *whole*
+    /// process group dies, so a same-group grandchild cannot survive.
+    #[cfg(all(unix, target_os = "linux"))]
+    #[test]
+    fn shell_check_timeout_kills_the_whole_process_tree() {
+        let ws = temp_dir("gate-timeout");
+        let pidfile = ws.join("sleeper.pid");
+        let fixtures = test_fixtures();
+        let ctx = test_context(&ws, &fixtures);
+
+        // The sleeper stays in the shell's process group (non-interactive sh has
+        // no job control), writes its pid, then sleeps far past the deadline.
+        let cmd = format!(
+            "sleep 300 & echo $! > {}; sleep 300",
+            pidfile.display()
+        );
+        let start = Instant::now();
+        let report = run_adapter(&shell(&cmd, Some(1), None), &ctx);
+        let elapsed = start.elapsed();
+
+        assert!(!report.passed);
+        let reason = report.reason.unwrap();
+        assert!(reason.starts_with("timed out:"), "{reason}");
+        assert!(elapsed < Duration::from_secs(10), "deadline not enforced: {elapsed:?}");
+
+        // Give the kernel a moment to reap, then prove the grandchild is dead.
+        std::thread::sleep(Duration::from_millis(300));
+        let pid_raw = std::fs::read_to_string(&pidfile).unwrap_or_default();
+        let pid: i32 = pid_raw.trim().parse().expect("sleeper pid written");
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(!alive, "grandchild pid {pid} survived the group kill");
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// Issue #43: cancellation is distinct from timeout and from real failures —
+    /// the flag kills the group immediately (no waiting for the deadline).
+    #[cfg(all(unix, target_os = "linux"))]
+    #[test]
+    fn shell_check_cancel_is_distinguishable_from_timeout_and_failure() {
+        let ws = temp_dir("gate-cancel");
+        let fixtures = test_fixtures();
+        let flag = Arc::new(AtomicBool::new(false));
+        let ctx = GateContext {
+            workspace: &ws,
+            node: &fixtures.node,
+            outcome: &fixtures.outcome,
+            cancels: vec![flag.clone()],
+        };
+        let trigger = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            trigger.store(true, Ordering::Relaxed);
+        });
+
+        let start = Instant::now();
+        let report = run_adapter(&shell("sleep 300", Some(60), None), &ctx);
+        let elapsed = start.elapsed();
+
+        assert!(!report.passed);
+        let reason = report.reason.unwrap();
+        assert!(reason.starts_with("cancelled:"), "{reason}");
+        assert!(elapsed < Duration::from_secs(5), "cancel waited for deadline: {elapsed:?}");
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// Issue #43: output past the cap is drained (the child cannot block) and
+    /// flagged as truncated in the failure reason.
+    #[cfg(unix)]
+    #[test]
+    fn shell_check_output_cap_bounds_and_marks_truncation() {
+        let ws = temp_dir("gate-cap");
+        let fixtures = test_fixtures();
+        let ctx = test_context(&ws, &fixtures);
+        // 5 MB on stdout against a 64 KiB cap (drained, never buffered whole);
+        // nonzero exit with a stderr tail so the truncation marker is reported.
+        let cmd = "yes a | head -c 5000000; echo boom >&2; exit 7";
+        let start = Instant::now();
+        let report = run_adapter(&shell(cmd, Some(30), Some(64 * 1024)), &ctx);
+        assert!(start.elapsed() < Duration::from_secs(20));
+
+        assert!(!report.passed);
+        let reason = report.reason.unwrap();
+        assert!(reason.starts_with("exit 7:"), "{reason}");
+        assert!(reason.contains("boom"), "{reason}");
+        assert!(reason.contains("truncated"), "{reason}");
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// Issue #43: adapter limits are clamped to the hard caps whatever config asks.
+    #[test]
+    fn shell_limits_are_clamped_to_defaults_and_hard_caps() {
+        let wild = VerifyAdapter::Build {
+            command: "true".to_owned(),
+            timeout_secs: Some(u64::MAX),
+            max_output_bytes: Some(0),
+        };
+        let (t, cap) = wild.shell_limits().unwrap();
+        assert_eq!(t, CHECK_TIMEOUT_HARD_CAP_SECS);
+        assert_eq!(cap, 1024);
+
+        let plain = shell("true", None, None);
+        let (t, cap) = plain.shell_limits().unwrap();
+        assert_eq!(t, CHECK_TIMEOUT_DEFAULT_SECS);
+        assert_eq!(cap, CHECK_OUTPUT_DEFAULT_BYTES);
     }
 }

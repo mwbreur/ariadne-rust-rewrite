@@ -204,7 +204,9 @@ impl Scheduler {
                 let node = &graph.nodes[idx];
                 // Wave 7 commit gate: the tool's own success is never trusted.
                 // Independent adapters must verify the effects before commit;
-                // a rejected node becomes Failed with the reason surfaced.
+                // a rejected node becomes Failed with the reason surfaced. A
+                // JournalFailed gate (issue #41: required transitions could not
+                // be made durable) is demoted too — never claimed committed.
                 if !opts.verify_adapters.is_empty()
                     && node.contract.mutates()
                     && outcome.status == OperationStatus::Succeeded
@@ -214,6 +216,7 @@ impl Scheduler {
                             workspace: Path::new(&graph.workspace),
                             node,
                             outcome: &outcome,
+                            cancels: opts.external_cancels.clone(),
                         };
                         crate::verifier::commit_gate(
                             &opts.verify_adapters,
@@ -222,8 +225,10 @@ impl Scheduler {
                             &graph.task_id,
                         )
                     };
-                    if gate.state == crate::verifier::GateState::NodeFailed {
-                        let reason = gate.failure_reason().unwrap_or("check failed").to_owned();
+                    if gate.state == crate::verifier::GateState::NodeFailed
+                        || gate.state == crate::verifier::GateState::JournalFailed
+                    {
+                        let reason = gate.report_reason().unwrap_or("check failed").to_owned();
                         outcome.output = format!(
                             "[commit-gate] {reason}\n--- tool output ---\n{}",
                             outcome.output

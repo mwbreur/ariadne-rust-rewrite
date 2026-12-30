@@ -215,6 +215,76 @@ fn sandboxed_child_cannot_write_outside_granted_dirs() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
+/// Issue #44 enforcement proof: a policy denying network gives the child its own
+/// *empty* net namespace (inode differs from the host's), while allowing network
+/// shares the host netns — and the enforcement report says exactly which. The
+/// test degrades to a skip only where unprivileged namespaces are unavailable.
+#[cfg(target_os = "linux")]
+#[test]
+fn denied_network_child_gets_empty_netns_while_allowed_shares_host() {
+    use ariadne_exec::sandbox::{SandboxPolicy, spawn_sandboxed};
+    use std::os::unix::fs::MetadataExt;
+
+    let host_ino = std::fs::metadata("/proc/self/ns/net")
+        .expect("host net namespace stat")
+        .ino();
+
+    let ws = temp_dir("netns");
+    std::fs::create_dir_all(&ws).unwrap();
+    let mut policy = SandboxPolicy {
+        profile: ExecutionProfile::Sandboxed,
+        read_dirs: vec![ws.clone(), std::path::PathBuf::from("/proc")],
+        write_dirs: vec![ws.clone()],
+        allow_network: false,
+        fail_closed: true,
+        ..Default::default()
+    };
+
+    // Spawn a child that prints its own net-namespace inode; returns None when
+    // the sandbox is unavailable in this environment (skip, not pass-fake).
+    let mut child_ino = |allow_network: bool| -> Option<u64> {
+        policy.allow_network = allow_network;
+        match spawn_sandboxed(
+            "/bin/sh",
+            &["-c", "readlink /proc/self/ns/net > ns.txt"],
+            &ws,
+            &policy,
+        ) {
+            Err(e) => {
+                eprintln!("skip: sandbox unavailable in this environment: {e}");
+                None
+            }
+            Ok(mut sp) => {
+                assert!(sp.wait().unwrap().success(), "child must run");
+                let text = std::fs::read_to_string(ws.join("ns.txt"))
+                    .expect("child wrote ns.txt")
+                    .trim()
+                    .to_owned();
+                Some(
+                    text.strip_prefix("net:[")
+                        .and_then(|s| s.strip_suffix(']'))
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .expect("parse net:[inode]"),
+                )
+            }
+        }
+    };
+
+    if let Some(denied) = child_ino(false) {
+        assert_ne!(
+            denied, host_ino,
+            "ESCAPE: network-denied child shared the HOST net namespace"
+        );
+    }
+    if let Some(allowed) = child_ino(true) {
+        assert_eq!(
+            allowed, host_ino,
+            "network-allowed child should share the host netns (and say so)"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
 /// Child body for the seccomp probe: attempts a real socket syscall. Inside
 /// the normal suite this harmlessly gets ECONNREFUSED and passes.
 #[test]

@@ -5,7 +5,11 @@
 //!
 //! - **namespaces** — user + mount (`unshare`, uid/gid mapped to the caller so
 //!   file access keeps working, `MS_PRIVATE|MS_REC` on `/` so nothing
-//!   propagates back to the host mount tree);
+//!   propagates back to the host mount tree) **plus a dedicated empty network
+//!   namespace when the policy denies network** (issue #44). When the network is
+//!   allowed the child *shares the host net namespace* and the enforcement
+//!   report says so (`network_isolated: false`) — isolation is never claimed
+//!   for that case;
 //! - **rlimits** — `RLIMIT_NPROC` / `RLIMIT_FSIZE` / `RLIMIT_CPU` (opt-in via
 //!   policy), capped at the inherited hard limit and re-read to verify;
 //! - **no-new-privs** — `prctl(PR_SET_NO_NEW_PRIVS)` before seccomp so setuid
@@ -35,6 +39,16 @@
 //!
 //! Off Linux: `Full` spawns normally; Restricted/Sandboxed are refused with
 //! [`SandboxError::Unsupported`] (fail-closed refusal, no silent passthrough).
+//!
+//! **Architecture support** (issue #42): seccomp syscall numbers are
+//! architecture-specific and exist only as compiled data for architectures
+//! whose tables are verified against uapi headers — `x86_64` today. On other
+//! Linux ABIs a profile that *requires* seccomp (`Sandboxed`) is refused early,
+//! before any spawn, with a user-visible reason; `Restricted` proceeds without
+//! seccomp and reports `seccomp_table: "none"` honestly.
+//! [`sandbox_capability_summary`] prints what this build can actually enforce.
+//! prctl and mount go through libc bindings (ABI-correct on every Linux arch)
+//! instead of hand-written syscall numbers.
 
 use std::path::{Path, PathBuf};
 use std::process::Child;
@@ -50,12 +64,21 @@ pub struct SandboxEnforcement {
     pub namespaces: bool,
     pub uid_gid_mapped: bool,
     pub mount_private: bool,
+    /// `true` when the child got its own empty network namespace (policy denied
+    /// network). `false` = the child shares the host net namespace — documented,
+    /// never claimed as isolation (issue #44).
+    #[serde(default)]
+    pub network_isolated: bool,
     pub no_new_privs: bool,
     /// `"full"` = every requested Landlock access right is enforced.
     /// `"off"` = Landlock not applied (kernel lacks it, or profile does not
     /// require it and establishment failed best-effort).
     pub landlock: String,
     pub seccomp: bool,
+    /// Name of the verified syscall table used (`"x86_64"`), or `"none"` when
+    /// no seccomp filter is installed (issue #42).
+    #[serde(default)]
+    pub seccomp_table: String,
     /// `"<name>=<value>"` for each rlimit that was applied and re-read to verify.
     pub rlimits_applied: Vec<String>,
     pub env_stripped: bool,
@@ -188,16 +211,45 @@ mod linux {
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
 
-    // Kernel ABI constants. Syscall numbers verified against the running
-    // kernel's uapi headers (x86_64); option/flag values are stable UAPI.
-    const SYS_PRCTL: libc::c_long = 157; // __NR_prctl (x86_64)
-    const SYS_MOUNT: libc::c_long = 165; // __NR_mount (x86_64)
-    const SYS_SECCOMP: libc::c_long = 317; // __NR_seccomp (x86_64)
-    const PR_SET_NO_NEW_PRIVS: libc::c_ulong = 38; // uapi/linux/prctl.h
+    // Kernel ABI constants, centralised (issue #42). Syscall *numbers* are
+    // architecture-specific and exist only as compiled data for architectures
+    // with a verified table; prctl options and mount/seccomp flags are
+    // arch-independent UAPI and stay shared. prctl/mount go through libc
+    // bindings (ABI-correct on every Linux arch) instead of raw numbers.
+    #[cfg(target_arch = "x86_64")]
+    const SYS_SECCOMP: libc::c_long = 317; // __NR_seccomp, verified asm/unistd_64.h
+    #[cfg(target_arch = "x86_64")]
+    const AUDIT_ARCH_X86_64: u32 = 0xc000_003e; // EM_X86_64 | __AUDIT_ARCH_LE | __AUDIT_ARCH_64BIT
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) const SECCOMP_TABLE_ARCH: &str = "x86_64";
+    #[cfg(not(target_arch = "x86_64"))]
+    pub(crate) const SECCOMP_TABLE_ARCH: &str = "none";
+
+    /// Pure-data architecture selection (unit-testable on any host): the reason
+    /// no seccomp filter can be installed for `arch`, or `None` when verified.
+    pub(crate) fn seccomp_capability_gap(arch: &str) -> Option<&'static str> {
+        match arch {
+            "x86_64" => None, // table below verified against asm/unistd_64.h
+            _ => Some("no verified seccomp syscall table for this architecture"),
+        }
+    }
+
+    /// Early user-visible capability check (issue #42): `Sandboxed` *requires*
+    /// seccomp, so on an unverified architecture it is refused before any spawn.
+    /// `Restricted` treats seccomp as best-effort and reports the gap honestly.
+    pub(crate) fn capability_refusal(arch: &str, profile: ExecutionProfile) -> Option<String> {
+        if matches!(profile, ExecutionProfile::Sandboxed) {
+            seccomp_capability_gap(arch)
+                .map(|gap| format!("seccomp: {gap} ({arch}-linux)"))
+        } else {
+            None
+        }
+    }
+
+    const PR_SET_NO_NEW_PRIVS: libc::c_int = 38; // uapi/linux/prctl.h (arch-independent)
     const SECCOMP_MODE_FILTER: libc::c_int = 1; // uapi/linux/seccomp.h
     const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
     pub(crate) const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
-    const AUDIT_ARCH_X86_64: u32 = 0xc000_003e; // EM_X86_64 | __AUDIT_ARCH_LE | __AUDIT_ARCH_64BIT
     // 0o2000000 = Linux gnu O_CLOEXEC (single group: the lint demands equal digit groups).
     const O_CLOEXEC_LINUX: libc::c_int = 0o2000000;
     // rlimit resources on Linux (asm-generic/resource.h, stable per ABI).
@@ -242,8 +294,10 @@ mod linux {
     ];
 
     /// Syscalls that can never be legitimate inside a sandboxed child. Each
-    /// number verified against asm/unistd_64.h; denials *kill the process*
+    /// number verified against asm/unistd_64.h **for x86_64 only** (compiled
+    /// data gated by `target_arch`, issue #42); denials *kill the process*
     /// rather than returning errno, so userspace cannot turn probes into data.
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn escape_syscalls(allow_network: bool) -> Vec<u32> {
         let mut v = vec![
             101, // ptrace
@@ -298,6 +352,7 @@ mod linux {
     }
 
     /// Assemble the deny filter: wrong-arch -> kill, denied nr -> kill, else allow.
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn build_seccomp_filter(denied: &[u32]) -> Vec<SockFilter> {
         let mut prog: Vec<SockFilter> = Vec::with_capacity(denied.len() * 3 + 4);
         // Architecture guard: syscall-number reinterpretation across ABIs is an
@@ -350,32 +405,41 @@ mod linux {
     }
 
     fn install_seccomp(allow_network: bool) -> Result<(), String> {
-        // Only the x86_64 table is verified against headers; other architectures
-        // refuse rather than guess (fail-closed by construction).
-        if !cfg!(target_arch = "x86_64") {
-            return Err("seccomp filter table only covers x86_64".to_owned());
+        // Fail-closed by construction: only architectures with a verified table
+        // (centralised above) get a filter; everything else refuses here rather
+        // than compiling foreign syscall numbers into the program.
+        if let Some(gap) = seccomp_capability_gap(std::env::consts::ARCH) {
+            return Err(gap.to_owned());
         }
-        let prog = build_seccomp_filter(&escape_syscalls(allow_network));
-        let fprog = SockFprog {
-            len: prog.len() as u16,
-            filter: prog.as_ptr(),
-        };
-        // seccomp(SECCOMP_SET_MODE_FILTER, 0, &prog)
-        let rc = unsafe {
-            libc::syscall(
-                SYS_SECCOMP,
-                SECCOMP_MODE_FILTER,
-                0 as libc::c_uint,
-                &fprog as *const SockFprog,
-            )
-        };
-        if rc != 0 {
-            return Err(format!(
-                "seccomp(SET_MODE_FILTER) failed: {}",
-                std::io::Error::last_os_error()
-            ));
+        #[cfg(target_arch = "x86_64")]
+        {
+            let prog = build_seccomp_filter(&escape_syscalls(allow_network));
+            let fprog = SockFprog {
+                len: prog.len() as u16,
+                filter: prog.as_ptr(),
+            };
+            // seccomp(SECCOMP_SET_MODE_FILTER, 0, &prog)
+            let rc = unsafe {
+                libc::syscall(
+                    SYS_SECCOMP,
+                    SECCOMP_MODE_FILTER,
+                    0 as libc::c_uint,
+                    &fprog as *const SockFprog,
+                )
+            };
+            if rc != 0 {
+                return Err(format!(
+                    "seccomp(SET_MODE_FILTER) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(())
         }
-        Ok(())
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            // Unreachable: seccomp_capability_gap refuses every non-x86_64 arch.
+            Err("seccomp table missing but capability gap check passed".to_owned())
+        }
     }
 
     fn apply_rlimits(
@@ -418,10 +482,24 @@ mod linux {
         Ok(())
     }
 
-    fn establish_namespaces(report: &mut SandboxEnforcement) -> Result<(), String> {
-        if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
+    fn establish_namespaces(
+        policy: &SandboxPolicy,
+        report: &mut SandboxEnforcement,
+    ) -> Result<(), String> {
+        // Issue #44: when the policy denies network the child additionally gets
+        // its own *empty* network namespace — even if a syscall filter ever
+        // slipped, there is no interface to reach through. When the network is
+        // allowed the child shares the host net namespace and the report says
+        // so; isolation is never claimed for that case.
+        let deny_net = !policy.allow_network;
+        let mut flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNS;
+        if deny_net {
+            flags |= libc::CLONE_NEWNET;
+        }
+        if unsafe { libc::unshare(flags) } != 0 {
             return Err(format!(
-                "unshare(user+mount) failed: {} (unprivileged user namespaces may be disabled)",
+                "unshare(user+mount{}) failed: {} (unprivileged user namespaces may be disabled)",
+                if deny_net { "+net" } else { "" },
                 std::io::Error::last_os_error()
             ));
         }
@@ -435,19 +513,18 @@ mod linux {
         std::fs::write("/proc/self/gid_map", format!("0 {gid} 1"))
             .map_err(|e| format!("gid_map write failed: {e}"))?;
         report.uid_gid_mapped = true;
-        // Private mounts: nothing propagates back to the host mount tree.
+        // Private mounts via the libc binding (ABI-correct on every arch):
+        // nothing propagates back to the host mount tree.
         let root = CString::new("/").unwrap();
-        let rc = unsafe {
-            libc::syscall(
-                SYS_MOUNT,
+        if unsafe {
+            libc::mount(
                 root.as_ptr(),
                 root.as_ptr(),
                 std::ptr::null::<libc::c_char>(),
                 libc::MS_PRIVATE | libc::MS_REC,
-                std::ptr::null::<libc::c_char>(),
+                std::ptr::null(),
             )
-        };
-        if rc != 0 {
+        } != 0 {
             return Err(format!(
                 "mount(MS_PRIVATE|MS_REC) failed: {}",
                 std::io::Error::last_os_error()
@@ -455,13 +532,14 @@ mod linux {
         }
         report.mount_private = true;
         report.namespaces = true;
+        report.network_isolated = deny_net;
         Ok(())
     }
 
     fn establish_no_new_privs(report: &mut SandboxEnforcement) -> Result<(), String> {
-        let rc =
-            unsafe { libc::syscall(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, 0, 0, 0) };
-        if rc != 0 {
+        // libc binding (ABI-correct on every Linux arch); the option value is
+        // arch-independent UAPI.
+        if unsafe { libc::prctl(PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong) } != 0 {
             return Err(format!(
                 "prctl(PR_SET_NO_NEW_PRIVS) failed: {}",
                 std::io::Error::last_os_error()
@@ -568,6 +646,13 @@ mod linux {
     ) -> Result<SandboxedProcess, SandboxError> {
         let full = matches!(policy.profile, ExecutionProfile::Full);
 
+        // Issue #42: user-visible capability check BEFORE any pipe or spawn — a
+        // profile requiring seccomp on an architecture without a verified table
+        // is refused here with the reason, never silently downgraded.
+        if let Some(reason) = capability_refusal(std::env::consts::ARCH, policy.profile) {
+            return Err(SandboxError::Refused { reason });
+        }
+
         // Enforcement pipe (CLOEXEC: vanishes in the child at execve, giving
         // the parent EOF as the readiness signal). Full profile skips it.
         let mut fds = [-1i32; 2];
@@ -607,7 +692,7 @@ mod linux {
                 {
                     fatal.get_or_insert(format!("rlimits: {e}"));
                 }
-                match establish_namespaces(&mut report) {
+                match establish_namespaces(&child_policy, &mut report) {
                     Ok(()) => {}
                     Err(e) if fail_closed => {
                         fatal.get_or_insert(format!("namespaces: {e}"));
@@ -629,12 +714,17 @@ mod linux {
                     Err(_) => report.landlock = "off".to_owned(),
                 }
                 match install_seccomp(child_policy.allow_network) {
-                    Ok(()) => report.seccomp = true,
+                    Ok(_) => report.seccomp = true,
                     Err(e) if require_seccomp && fail_closed => {
                         fatal.get_or_insert(format!("seccomp: {e}"));
                     }
                     Err(_) => {}
                 }
+                report.seccomp_table = if report.seccomp {
+                    SECCOMP_TABLE_ARCH.to_owned()
+                } else {
+                    "none".to_owned()
+                };
                 report.env_stripped = true;
 
                 let refused = fatal.is_some();
@@ -766,6 +856,38 @@ pub use linux::spawn_sandboxed;
 #[cfg(not(target_os = "linux"))]
 pub use platform_refusal::spawn_sandboxed;
 
+/// What this build can actually enforce on this machine (issue #42/#44
+/// diagnostics). Plain data for doctor/launcher surfacing.
+pub fn sandbox_capability_summary() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut v = vec![format!("arch: {}", std::env::consts::ARCH)];
+        match linux::seccomp_capability_gap(std::env::consts::ARCH) {
+            None => v.push(format!(
+                "seccomp: verified syscall table ({})",
+                linux::SECCOMP_TABLE_ARCH
+            )),
+            Some(gap) => v.push(format!(
+                "seccomp: {gap} — Sandboxed refuses, Restricted runs without it"
+            )),
+        }
+        v.push(
+            "namespaces: user+mount required; network denied => dedicated empty netns, \
+             allowed => host-shared (reported, not claimed as isolation)"
+                .to_owned(),
+        );
+        v.push("landlock: kernel ABI V1 (Linux 5.13+) required for Sandboxed".to_owned());
+        v
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        vec![format!(
+            "platform {} cannot enforce isolation profiles (Restricted/Sandboxed refused closed)",
+            std::env::consts::OS
+        )]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,7 +938,7 @@ mod tests {
         assert!(!p3.allow_network);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn seccomp_filter_shape_is_arch_guard_plus_triplets_plus_allow() {
         let denied = super::linux::escape_syscalls(false);
@@ -829,6 +951,34 @@ mod tests {
         assert!(denied.contains(&41u32));
         let online = super::linux::escape_syscalls(true);
         assert!(!online.contains(&41u32));
+    }
+
+    /// Issue #42: architecture selection is pure data — the verified table only
+    /// exists for x86_64 and every other ABI is refused, testable on any host.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn seccomp_arch_selection_refuses_unverified_abis() {
+        assert!(super::linux::seccomp_capability_gap("x86_64").is_none());
+        assert!(super::linux::seccomp_capability_gap("aarch64").is_some());
+        assert!(super::linux::seccomp_capability_gap("riscv64").is_some());
+        assert!(super::linux::seccomp_capability_gap("i386").is_some());
+
+        // Sandboxed requires seccomp -> early user-visible refusal off-table.
+        let refusal = super::linux::capability_refusal("aarch64", ExecutionProfile::Sandboxed);
+        let reason = refusal.expect("aarch64 Sandboxed must refuse");
+        assert!(reason.contains("seccomp"), "{reason}");
+        assert!(reason.contains("aarch64"), "{reason}");
+
+        // Full never refuses; on-arch Sandboxed proceeds; Restricted is
+        // best-effort (the gap is surfaced via seccomp_table, not refused here).
+        assert!(super::linux::capability_refusal("aarch64", ExecutionProfile::Full).is_none());
+        assert!(super::linux::capability_refusal("x86_64", ExecutionProfile::Sandboxed).is_none());
+        assert!(super::linux::capability_refusal("aarch64", ExecutionProfile::Restricted).is_none());
+
+        // The diagnostic summary names the arch and the seccomp status.
+        let summary = sandbox_capability_summary().join("\n");
+        assert!(summary.contains("seccomp:"), "{summary}");
+        assert!(summary.contains(&format!("arch: {}", std::env::consts::ARCH)), "{summary}");
     }
 
     // Issue #31 verification: fail-closed refusal must hold on every non-linux
