@@ -153,8 +153,12 @@ fn refusal_reason_matrix_is_pure_and_total() {
             );
         }
         // Construction refuses closed before any command runs (#42 pattern).
-        let err = ShellSandboxLauncher::new(policy_for(ExecutionProfile::Restricted))
-            .expect_err("restricted profile must refuse at construction off-linux");
+        // (match, not expect_err: that would demand ShellSandboxLauncher: Debug —
+        // exactly the kind of error that only surfaces on the Windows CI job.)
+        let err = match ShellSandboxLauncher::new(policy_for(ExecutionProfile::Restricted)) {
+            Ok(_) => panic!("restricted profile must refuse at construction off-linux"),
+            Err(e) => e,
+        };
         assert!(err.contains("sandbox unavailable"), "unexpected: {err}");
     }
 }
