@@ -274,9 +274,12 @@ impl PatchFs for RealPatchFs {
     }
 
     fn stage_write(&self, dest: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
-        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("mkdir '{}': {e}", parent.display()))?;
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !parent.is_dir() {
+            return Err(format!("parent directory missing: {}", parent.display()));
         }
         let tmp = unique_tmp_path(dest, "ariadne-stage");
         let write_res = (|| -> std::io::Result<()> {
@@ -882,4 +885,22 @@ mod tests {
         assert!(no_tmp_leftovers(&dir));
         let _ = fs::remove_dir_all(&dir);
     }
-}
+} 
+    #[test]
+    fn fault_8_missing_add_parent_does_not_create_directories() {
+        let dir = temp_dir("f8");
+        let nested = dir.join("not-created").join("new.txt");
+        let patch = format!(
+            "*** Begin Patch\\n\\
+             *** Add File: {}\\n\\
+             +new content\\n\\
+             *** End Patch\\n",
+            nested.display()
+        );
+        let err = apply_patch_text(&patch).unwrap_err();
+        assert!(err.contains("parent directory missing"), "got: {err}");
+        assert!(!nested.parent().unwrap().exists());
+        assert!(!nested.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
