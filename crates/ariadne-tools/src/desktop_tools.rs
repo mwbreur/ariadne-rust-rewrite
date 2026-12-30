@@ -1,6 +1,7 @@
 //! `desktop_*` toolset backed by the existing `desktopd` pod (PROTOCOL.md v1 §5).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ariadne_desktop::DesktopClient;
 use base64::Engine;
@@ -120,19 +121,122 @@ pub fn desktop_tool_entries() -> Vec<ToolEntry> {
         .collect()
 }
 
+/// Shared per-task action budget guarding mutating `desktop_*` calls.
+#[derive(Clone)]
+pub struct DesktopActionBudget {
+    used: Arc<AtomicUsize>,
+    limit: usize,
+}
+
+impl DesktopActionBudget {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            used: Arc::new(AtomicUsize::new(0)),
+            limit: limit.max(1),
+        }
+    }
+
+    pub fn try_consume(&self) -> Result<(usize, usize), String> {
+        loop {
+            let cur = self.used.load(Ordering::Relaxed);
+            if cur >= self.limit {
+                return Err(format!(
+                    "desktop action budget exhausted ({}/{})",
+                    self.limit, self.limit
+                ));
+            }
+            if self
+                .used
+                .compare_exchange_weak(cur, cur + 1, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Ok((cur + 1, self.limit));
+            }
+        }
+    }
+
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub fn reset(&self) {
+        self.used.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Returns true for mutating desktop actions that count against `limits.max_actions_per_task`.
+pub fn is_desktop_action_method(method: &str) -> bool {
+    matches!(
+        method,
+        "desktop_launch"
+            | "desktop_focus"
+            | "desktop_click"
+            | "desktop_type"
+            | "desktop_key"
+            | "desktop_scroll"
+            | "desktop_close"
+            | "desktop_clipboard_set"
+    )
+}
+
+/// Redacts `text` in `desktop_type` JSON payloads when `secret: true`.
+pub fn redact_desktop_args(method: &str, raw_args: &str) -> String {
+    if method != "desktop_type" {
+        return raw_args.to_owned();
+    }
+    let Ok(mut v) = serde_json::from_str::<Value>(raw_args) else {
+        return raw_args.to_owned();
+    };
+    let is_secret = v
+        .get("secret")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if is_secret
+        && let Some(obj) = v.as_object_mut()
+        && obj.contains_key("text")
+    {
+        obj.insert("text".to_owned(), json!("[REDACTED]"));
+        return v.to_string();
+    }
+    raw_args.to_owned()
+}
+
 /// Executable entries that forward each call to `desktopd` through `client`.
 pub fn desktop_tool_entries_with_client(client: Arc<dyn DesktopClient>) -> Vec<ToolEntry> {
+    desktop_tool_entries_with_budget(
+        client,
+        DesktopActionBudget::new(120),
+        ariadne_desktop::MAX_BINARY_BYTES,
+    )
+}
+
+/// Executable entries enforcing a per-task mutating action budget and PNG capture cap.
+pub fn desktop_tool_entries_with_budget(
+    client: Arc<dyn DesktopClient>,
+    budget: DesktopActionBudget,
+    max_capture_bytes: usize,
+) -> Vec<ToolEntry> {
     desktop_specs()
         .into_iter()
         .map(|(name, desc, params)| {
             let c = Arc::clone(&client);
+            let b = budget.clone();
             let method = name.to_owned();
             ToolEntry {
                 name: name.to_owned(),
                 toolset: "desktop".to_owned(),
                 description: desc.to_owned(),
                 parameters: params,
-                handler: Some(Arc::new(move |args: &Value| call_desktop(c.as_ref(), &method, args))),
+                handler: Some(Arc::new(move |args: &Value| {
+                    if is_desktop_action_method(&method) {
+                        b.try_consume()?;
+                    }
+                    call_desktop_with_cap(c.as_ref(), &method, args, max_capture_bytes)
+                })),
             }
         })
         .collect()
@@ -161,6 +265,16 @@ fn wire_code<T: serde::Serialize>(code: T) -> String {
 /// Call one `desktopd` method. A PNG on the binary channel becomes an
 /// `[[IMAGE <sha256> image/png <base64>]]` marker the agent lifts onto the wire.
 pub fn call_desktop(client: &dyn DesktopClient, method: &str, args: &Value) -> Result<String, String> {
+    call_desktop_with_cap(client, method, args, ariadne_desktop::MAX_BINARY_BYTES)
+}
+
+/// Call one `desktopd` method, enforcing an explicit maximum binary capture size.
+pub fn call_desktop_with_cap(
+    client: &dyn DesktopClient,
+    method: &str,
+    args: &Value,
+    max_capture_bytes: usize,
+) -> Result<String, String> {
     let (resp, binary) = client
         .call(method, strip_nulls(args))
         .map_err(|e| format!("desktopd {}: {}", wire_code(e.code), e.message))?;
@@ -169,6 +283,12 @@ pub fn call_desktop(client: &dyn DesktopClient, method: &str, args: &Value) -> R
             Some(e) => format!("desktopd {}: {}", wire_code(e.code), e.message),
             None => "desktopd returned ok=false without an error".to_owned(),
         });
+    }
+    if binary.len() > max_capture_bytes {
+        return Err(format!(
+            "{method} PNG ({} bytes) exceeds configured capture.max_bytes ({max_capture_bytes})",
+            binary.len()
+        ));
     }
     let mut out = serde_json::to_string(&resp.data).unwrap_or_else(|_| "{}".to_owned());
     if !binary.is_empty() {
@@ -257,5 +377,47 @@ mod tests {
         let req = click["required"].as_array().unwrap();
         assert!(req.contains(&json!("capture_id")));
         assert!(req.contains(&json!("revision")));
+    }
+
+    #[test]
+    fn action_budget_counts_only_mutating_methods_and_enforces_limit() {
+        let fake = Arc::new(FakeDesktop {
+            seen: Mutex::new(Vec::new()),
+            binary: Vec::new(),
+            fail: false,
+        });
+        let budget = DesktopActionBudget::new(2);
+        let entries = desktop_tool_entries_with_budget(fake.clone(), budget.clone(), 1024);
+        let find = |n: &str| entries.iter().find(|e| e.name == n).unwrap().handler.as_ref().unwrap();
+
+        find("desktop_status")(&json!({})).unwrap();
+        find("desktop_snapshot")(&json!({})).unwrap();
+        assert_eq!(budget.used(), 0);
+
+        find("desktop_focus")(&json!({"title": "term"})).unwrap();
+        find("desktop_type")(&json!({"text": "hi"})).unwrap();
+        assert_eq!(budget.used(), 2);
+
+        let err = find("desktop_launch")(&json!({"app_id": "term"})).unwrap_err();
+        assert!(err.contains("budget exhausted (2/2)"), "got: {err}");
+    }
+
+    #[test]
+    fn capture_cap_rejects_oversized_png_and_redacts_secret_type() {
+        let fake = FakeDesktop {
+            seen: Mutex::new(Vec::new()),
+            binary: vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4],
+            fail: false,
+        };
+        let err = call_desktop_with_cap(&fake, "desktop_snapshot", &json!({}), 4).unwrap_err();
+        assert!(err.contains("capture.max_bytes"), "got: {err}");
+
+        let redacted = redact_desktop_args("desktop_type", r#"{"text":"hunter2","secret":true}"#);
+        let v: Value = serde_json::from_str(&redacted).unwrap();
+        assert_eq!(v["text"], "[REDACTED]");
+        assert_eq!(v["secret"], true);
+
+        let plain = redact_desktop_args("desktop_type", r#"{"text":"hello","secret":false}"#);
+        assert!(plain.contains("hello"));
     }
 }

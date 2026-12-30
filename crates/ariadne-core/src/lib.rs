@@ -8,11 +8,16 @@ pub mod providers;
 pub mod session;
 
 pub use config::{
-    AgentConfig, Config, ConfigError, DesktopConfig, LearnConfig, McpConfig, McpServerConfig,
-    MemoryConfig, ModelConfig, RetryConfig, ToolsConfig, WebPolicyConfig, expand_tilde,
+    AgentConfig, ApprovalsConfig, Config, ConfigError, DesktopCaptureConfig, DesktopConfig,
+    DesktopLimitsConfig, DesktopSecurityConfig, DesktopTransportConfig, DesktopViewerConfig,
+    ExecutionConfig, ExecutionFabricConfig, HighlightConfig, KnowledgeBudgetConfig,
+    KnowledgeConfidenceConfig, KnowledgeConfig, KnowledgeMidTurnConfig, KnowledgeRankConfig,
+    KnowledgeRefusalConfig, LearnConfig, McpConfig, McpServerConfig, McpToolOverride,
+    MemoryConfig, MemorySoakConfig, ModelConfig, RetryConfig, SkillsConfig, ToolSearchConfig,
+    ToolsConfig, WebPolicyConfig, expand_tilde, is_loopback_host,
 };
 pub use home::AriadneHome;
-pub use logbook::Logbook;
+pub use logbook::{LogLevel, Logbook};
 pub use message::{
     ImageRef, Message, ToolCall, collapse_system_messages, drop_image_parts, extract_tool_images,
 };

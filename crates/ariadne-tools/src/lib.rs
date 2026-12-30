@@ -18,7 +18,11 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-pub use desktop_tools::{call_desktop, desktop_tool_entries, desktop_tool_entries_with_client};
+pub use desktop_tools::{
+    DesktopActionBudget, call_desktop, call_desktop_with_cap, desktop_tool_entries,
+    desktop_tool_entries_with_budget, desktop_tool_entries_with_client, is_desktop_action_method,
+    redact_desktop_args,
+};
 pub use fs_tools::{
     DEFAULT_READ_CAP_BYTES, edit_file_exact, fs_tool_entries, grep_files_bounded, list_dir_entries,
     read_file_bounded, validate_path_text, write_file_atomic,

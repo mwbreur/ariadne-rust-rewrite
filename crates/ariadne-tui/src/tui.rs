@@ -17,15 +17,17 @@ use ariadne_agent::{
     fetch_model_context_length, fetch_models_list, probe_models_endpoint, probe_server_props,
 };
 use ariadne_core::{
-    AriadneHome, Config, Message, ModelConfig, ProviderProfile, ProviderStore, Session,
-    builtin_provider_presets, derive_title, list_sessions, load_session, new_session_id, now_unix,
-    save_session,
+    AriadneHome, Config, LogLevel, Logbook, Message, ModelConfig, ProviderProfile, ProviderStore,
+    Session, builtin_provider_presets, derive_title, list_sessions, load_session, new_session_id,
+    now_unix, save_session,
 };
 use ariadne_cron::JobStore;
 use ariadne_gateway::DeviceStore;
 use ariadne_know::Catalogue;
 use ariadne_learn::{Ledger, RecordKind};
-use ariadne_tools::{MazeClient, ToolGate, write_file_atomic};
+use ariadne_tools::{
+    DesktopActionBudget, MazeClient, ToolGate, redact_desktop_args, write_file_atomic,
+};
 use ratatui::DefaultTerminal;
 #[cfg(not(windows))]
 use ratatui::crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
@@ -81,6 +83,7 @@ const SLASH_COMMANDS: &[&str] = &[
     "/context",
     "/copy",
     "/cron",
+    "/desktop",
     "/doctor",
     "/effort",
     "/exit",
@@ -88,6 +91,7 @@ const SLASH_COMMANDS: &[&str] = &[
     "/help",
     "/interrupt",
     "/learn",
+    "/log",
     "/maze",
     "/mcp",
     "/model",
@@ -597,10 +601,12 @@ enum SlashCmd {
     Compact,
     Context,
     Confirm,
-    Tools,
+    Tools(Option<String>),
     Status,
     Sidebar,
     Learn,
+    Log(Option<String>),
+    Desktop(Option<String>),
     Mcp,
     Pin(String),
     Plan(Option<String>),
@@ -642,10 +648,12 @@ fn parse_slash(raw: &str) -> Option<SlashCmd> {
         "/compact" => Some(SlashCmd::Compact),
         "/context" => Some(SlashCmd::Context),
         "/confirm" => Some(SlashCmd::Confirm),
-        "/tools" => Some(SlashCmd::Tools),
+        "/tools" => Some(SlashCmd::Tools(arg.map(str::to_owned))),
         "/status" => Some(SlashCmd::Status),
         "/sidebar" => Some(SlashCmd::Sidebar),
         "/learn" => Some(SlashCmd::Learn),
+        "/log" => Some(SlashCmd::Log(arg.map(str::to_owned))),
+        "/desktop" => Some(SlashCmd::Desktop(arg.map(str::to_owned))),
         "/mcp" => Some(SlashCmd::Mcp),
         "/pin" => arg.map(|n| SlashCmd::Pin(n.to_owned())),
         "/plan" => Some(SlashCmd::Plan(arg.map(str::to_owned))),
@@ -935,6 +943,9 @@ struct TuiState {
     max_scroll: usize,
     status_note: String,
     tool_list: Vec<String>,
+    tool_specs: Vec<(String, String, String, Value)>,
+    logbook: Logbook,
+    desktop_budget: Option<DesktopActionBudget>,
     turns_completed: usize,
     tool_ok: usize,
     tool_err: usize,
@@ -1074,6 +1085,8 @@ impl TuiState {
         let provider_store =
             ProviderStore::load_or_default(&home.providers_file()).unwrap_or_default();
         let active_model = Arc::clone(&info.active_model);
+        let logbook = Logbook::for_config(&home.logs(), &cfg.logging);
+        let desktop_budget = info.desktop_budget.clone();
         let init_status = if info.agents_md.is_empty() {
             "idle".to_owned()
         } else {
@@ -1105,6 +1118,9 @@ impl TuiState {
             max_scroll: 0,
             status_note: init_status,
             tool_list,
+            tool_specs: Vec::new(),
+            logbook,
+            desktop_budget,
             turns_completed: 0,
             tool_ok: 0,
             tool_err: 0,
@@ -1279,7 +1295,10 @@ impl TuiState {
             AgentEvent::ToolCall { name, arguments, .. } => {
                 self.turn_tool_calls += 1;
                 self.tool_started_at = Some(Instant::now());
-                let summary = summarize_tool_args(&name, &arguments);
+                let safe_args = redact_desktop_args(&name, &arguments);
+                self.logbook
+                    .debug("tool", &format!("call {name} args={}", clip_chars(&safe_args, 240)));
+                let summary = summarize_tool_args(&name, &safe_args);
                 self.entries.push(Entry::Tool {
                     name,
                     args: summary,
@@ -4128,8 +4147,107 @@ fn summarize_tool_args(name: &str, raw: &str) -> String {
             let g = v.get("goal").and_then(Value::as_str).unwrap_or("");
             clip_chars(g, 100)
         }
+        "desktop_type" => {
+            if v.get("secret").and_then(Value::as_bool) == Some(true) {
+                "[REDACTED] (secret)".to_owned()
+            } else {
+                let t = v.get("text").and_then(Value::as_str).unwrap_or("");
+                clip_chars(t, 100)
+            }
+        }
+        "desktop_click" => {
+            let dx = v.get("dx").and_then(Value::as_i64).unwrap_or(0);
+            let dy = v.get("dy").and_then(Value::as_i64).unwrap_or(0);
+            let target = v
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| v.get("window_id").and_then(Value::as_i64).map(|id| format!("#{id}")))
+                .unwrap_or_default();
+            if target.is_empty() {
+                format!("({dx}, {dy})")
+            } else {
+                format!("{target} ({dx}, {dy})")
+            }
+        }
+        "desktop_launch" => v.get("app_id").and_then(Value::as_str).unwrap_or("").to_owned(),
+        "desktop_key" => v
+            .get("keys")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default(),
+        "desktop_focus" | "desktop_close" => v
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| v.get("window_id").and_then(Value::as_i64).map(|id| format!("#{id}")))
+            .unwrap_or_default(),
+        "desktop_scroll" => format!("clicks={}", v.get("clicks").and_then(Value::as_i64).unwrap_or(0)),
+        "desktop_wait" => v.get("title").and_then(Value::as_str).unwrap_or("").to_owned(),
+        "desktop_clipboard_set" => {
+            let t = v.get("text").and_then(Value::as_str).unwrap_or("");
+            clip_chars(t, 80)
+        }
         _ => clip_chars(raw, 120),
     }
+}
+
+fn format_tool_detail(name: &str, toolset: &str, description: &str, params: &Value) -> String {
+    let mut lines = vec![format!("tool: {name}  [{toolset}]")];
+    if !description.trim().is_empty() {
+        lines.push(format!("  {description}"));
+    }
+    if let Some(props) = params.get("properties").and_then(Value::as_object)
+        && !props.is_empty()
+    {
+        let required: Vec<&str> = params
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        lines.push("parameters:".to_owned());
+        for (k, spec) in props {
+            let ty = spec
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("any");
+            let req = if required.contains(&k.as_str()) {
+                " (required)"
+            } else {
+                ""
+            };
+            let desc = spec
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if desc.is_empty() {
+                lines.push(format!("  {k}: {ty}{req}"));
+            } else {
+                lines.push(format!("  {k}: {ty}{req} — {desc}"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+/// Resolve a dynamic `/<mcp-server> [tool] [--help]` command.
+/// Returns `None` for Unix paths (containing a second `/` in the command word)
+/// or unknown server names.
+fn parse_mcp_slash(raw: &str, cfg: &Config) -> Option<(String, Option<String>)> {
+    let trimmed = raw.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let head = parts.next().unwrap_or("");
+    if head.is_empty() || head.contains('/') || !cfg.mcp.servers.contains_key(head) {
+        return None;
+    }
+    let arg = parts.next().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    Some((head.to_owned(), arg))
 }
 
 fn collapse_ws(s: &str) -> String {
@@ -4885,6 +5003,18 @@ pub fn run_tui(
         .into_iter()
         .map(str::to_owned)
         .collect();
+    let tool_specs: Vec<(String, String, String, Value)> = agent
+        .tools()
+        .all()
+        .map(|e| {
+            (
+                e.name.clone(),
+                e.toolset.clone(),
+                e.description.clone(),
+                e.parameters.clone(),
+            )
+        })
+        .collect();
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<UiCmd>();
     let (ev_tx, ev_rx) = mpsc::channel::<WorkerMsg>();
@@ -5123,6 +5253,7 @@ pub fn run_tui(
         n_ctx,
     );
     state.effort = cfg.model.reasoning_effort.clone();
+    state.tool_specs = tool_specs;
     state.prompt_queue = Arc::clone(&prompt_queue);
     apply_window_chrome(&state.theme);
     let mut should_quit = false;
@@ -5709,7 +5840,7 @@ fn handle_key(
             if let Some(sc) = parse_slash(trimmed) {
                 match sc {
                     SlashCmd::Help => state.entries.push(Entry::Notice(
-                        "Commands: /help (or F5), F1–F4 / Alt+1–4 / /tab <chat|cpp|agents|options>, /provider [list|add <name> <url> [model] [key|$ENV]|use <name|default>|remove <name>], /model [name], /web [port], /retry, /interrupt, /turns [n], /mcp, /doctor, /status, /context, /tools, /effort [level], /confirm, /compact, /plan [show|clear|<text>], /rebase [note], /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|sable|slate|amber|mint|graphite|paper] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /verbose [off|normal|on], /clear (/new), /quit"
+                        "Commands: /help (or F5), F1–F4 / Alt+1–4 / /tab <chat|cpp|agents|options>, /provider [list|add <name> <url> [model] [key|$ENV]|use <name|default>|remove <name>], /model [name], /web [port], /retry, /interrupt, /turns [n], /mcp, /<server> [tool] [--help], /desktop [status|watch|snapshot], /doctor, /status, /context, /tools [name], /effort [level], /confirm, /compact, /plan [show|clear|<text>], /rebase [note], /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|sable|slate|amber|mint|graphite|paper] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /verbose [off|normal|on], /log [off|error|warn|info|debug|full], /clear (/new), /quit"
                             .to_owned(),
                     )),
                     SlashCmd::Interrupt => {
@@ -6373,11 +6504,154 @@ fn handle_key(
                         state.status_note = "cleared".to_owned();
                         let _ = cmd_tx.send(UiCmd::Reset);
                     }
-                    SlashCmd::Tools => state.entries.push(Entry::Notice(format!(
-                        "Active tools ({}): {}",
+                    SlashCmd::Tools(None) => state.entries.push(Entry::Notice(format!(
+                        "Active tools ({}): {}\n(use /tools <name> for schema details)",
                         state.tool_list.len(),
                         state.tool_list.join(", ")
                     ))),
+                    SlashCmd::Tools(Some(want)) => {
+                        let found = state
+                            .tool_specs
+                            .iter()
+                            .find(|(n, _, _, _)| n == &want)
+                            .or_else(|| {
+                                state
+                                    .tool_specs
+                                    .iter()
+                                    .find(|(n, _, _, _)| n.eq_ignore_ascii_case(&want))
+                            });
+                        match found {
+                            Some((n, ts, desc, params)) => state
+                                .entries
+                                .push(Entry::Notice(format_tool_detail(n, ts, desc, params))),
+                            None => state.entries.push(Entry::Error(format!(
+                                "unknown tool '{want}' (use /tools to list active tools)"
+                            ))),
+                        }
+                    }
+                    SlashCmd::Log(None) => state.entries.push(Entry::Notice(format!(
+                        "logbook: level={} path={} written={}",
+                        state.logbook.level().as_str(),
+                        state.logbook.path().display(),
+                        state.logbook.entries_written()
+                    ))),
+                    SlashCmd::Log(Some(raw)) => match LogLevel::parse(&raw) {
+                        Some(lvl) => {
+                            state.logbook.set_level(lvl);
+                            state
+                                .entries
+                                .push(Entry::Notice(format!("log level: {}", lvl.as_str())));
+                        }
+                        None => state.entries.push(Entry::Error(
+                            "unknown log level (use: off, error, warn, info, debug, full)"
+                                .to_owned(),
+                        )),
+                    },
+                    SlashCmd::Desktop(arg) => match arg.as_deref() {
+                        None | Some("status") => {
+                            let d = &state.cfg.desktop;
+                            let transport = if !d.tcp_addr.is_empty() {
+                                format!("tcp={}", d.tcp_addr)
+                            } else {
+                                format!("sock={}", d.effective_socket_path())
+                            };
+                            let val_line = match d.validate() {
+                                Ok(()) => "ok".to_owned(),
+                                Err(e) => format!("INVALID ({e})"),
+                            };
+                            let budget_line = match &state.desktop_budget {
+                                Some(b) => format!("{}/{}", b.used(), b.limit()),
+                                None => format!("0/{}", d.limits.max_actions_per_task),
+                            };
+                            let health = if !d.enabled {
+                                "disabled".to_owned()
+                            } else if let Some(client) = crate::app::make_desktop_client(&state.cfg)
+                            {
+                                match client.call("health", serde_json::json!({})) {
+                                    Ok((resp, _)) if resp.ok => resp
+                                        .data
+                                        .get("health")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("ok")
+                                        .to_owned(),
+                                    Ok((resp, _)) => format!("error {:?}", resp.error),
+                                    Err(e) => format!("error {:?}: {}", e.code, e.message),
+                                }
+                            } else {
+                                "no transport configured".to_owned()
+                            };
+                            state.entries.push(Entry::Notice(format!(
+                                "desktop: enabled={} ready={} health={health}\n  {transport} timeout={}ms capture_cap={} B\n  config={val_line} actions={budget_line}\n  viewer={} {}:{} readonly={}",
+                                d.enabled,
+                                state.desktop_ready,
+                                d.effective_timeout_ms(),
+                                d.capture.max_bytes,
+                                d.viewer.cmd,
+                                d.viewer.host,
+                                d.viewer.port,
+                                d.viewer.readonly
+                            )));
+                        }
+                        Some("watch") => {
+                            let v = &state.cfg.desktop.viewer;
+                            match ariadne_desktop::launch_readonly_viewer(
+                                &v.cmd,
+                                &v.host,
+                                v.port,
+                                v.readonly,
+                            ) {
+                                Ok(pid) => state.entries.push(Entry::Notice(format!(
+                                    "desktop viewer launched (pid={pid}): {} {}:{} readonly={}",
+                                    v.cmd, v.host, v.port, v.readonly
+                                ))),
+                                Err(e) => state.entries.push(Entry::Error(e)),
+                            }
+                        }
+                        Some("snapshot") => {
+                            if !state.cfg.desktop.enabled {
+                                state.entries.push(Entry::Error(
+                                    "desktop is disabled (set desktop.enabled: true or pass --desktop)"
+                                        .to_owned(),
+                                ));
+                            } else if let Some(client) = crate::app::make_desktop_client(&state.cfg)
+                            {
+                                match client.call("desktop_snapshot", serde_json::json!({})) {
+                                    Ok((resp, bin)) if resp.ok => {
+                                        let cap_id = resp
+                                            .data
+                                            .get("capture_id")
+                                            .and_then(Value::as_u64)
+                                            .unwrap_or(0);
+                                        let win_n = resp
+                                            .data
+                                            .get("windows")
+                                            .and_then(Value::as_array)
+                                            .map_or(0, Vec::len);
+                                        state.entries.push(Entry::Notice(format!(
+                                            "desktop snapshot: rev={} capture_id={cap_id} windows={win_n} png={} B",
+                                            resp.revision,
+                                            bin.len()
+                                        )));
+                                    }
+                                    Ok((resp, _)) => state.entries.push(Entry::Error(format!(
+                                        "desktop snapshot error: {:?}",
+                                        resp.error
+                                    ))),
+                                    Err(e) => state.entries.push(Entry::Error(format!(
+                                        "desktop snapshot {:?}: {}",
+                                        e.code, e.message
+                                    ))),
+                                }
+                            } else {
+                                state.entries.push(Entry::Error(
+                                    "no desktop transport configured for this OS".to_owned(),
+                                ));
+                            }
+                        }
+                        Some(other) => state.entries.push(Entry::Error(format!(
+                            "unknown /desktop action '{other}' (use: status, watch, snapshot)"
+                        ))),
+                    },
                     SlashCmd::Reasoning(arg) => {
                         let next = match arg.as_deref() {
                             None => Some(state.reason_view.next()),
@@ -6498,6 +6772,55 @@ fn handle_key(
                         }
                     }
                     SlashCmd::Quit => *should_quit = true,
+                }
+                return;
+            }
+            if let Some((server, arg)) = parse_mcp_slash(trimmed, &state.cfg) {
+                let ts_prefixed = format!("mcp:{server}");
+                let server_tools: Vec<&(String, String, String, Value)> = state
+                    .tool_specs
+                    .iter()
+                    .filter(|(_, ts, _, _)| ts == &ts_prefixed || ts == &server)
+                    .collect();
+                let want_tool = arg.as_deref().and_then(|a| {
+                    let toks: Vec<&str> = a.split_whitespace().collect();
+                    match toks.as_slice() {
+                        [] | ["--help"] | ["-h"] | ["help"] => None,
+                        ["help", t] | [t, "--help"] | [t, "-h"] | [t] => Some(*t),
+                        [t, ..] => Some(*t),
+                    }
+                });
+                if let Some(t) = want_tool {
+                    let suffix = format!("{server}_{t}");
+                    let found = server_tools
+                        .iter()
+                        .find(|(n, _, _, _)| n == t || n == &suffix)
+                        .or_else(|| {
+                            server_tools.iter().find(|(n, _, _, _)| {
+                                n.eq_ignore_ascii_case(t) || n.ends_with(&format!("_{t}"))
+                            })
+                        });
+                    match found {
+                        Some((n, ts, desc, params)) => state
+                            .entries
+                            .push(Entry::Notice(format_tool_detail(n, ts, desc, params))),
+                        None => state.entries.push(Entry::Error(format!(
+                            "mcp/{server}: unknown tool '{t}' ({} active)",
+                            server_tools.len()
+                        ))),
+                    }
+                } else {
+                    let sc = &state.cfg.mcp.servers[&server];
+                    let mut lines = vec![format!(
+                        "mcp/{server} [{}] {} ({} tools)",
+                        if sc.enabled { "enabled" } else { "disabled" },
+                        sc.url,
+                        server_tools.len()
+                    )];
+                    for (n, _, desc, _) in server_tools {
+                        lines.push(format!("  {n} — {}", clip_chars(desc, 90)));
+                    }
+                    state.entries.push(Entry::Notice(lines.join("\n")));
                 }
                 return;
             }
@@ -6983,7 +7306,25 @@ mod tests {
         assert_eq!(parse_slash("/compact"), Some(SlashCmd::Compact));
         assert_eq!(parse_slash("/confirm"), Some(SlashCmd::Confirm));
         assert_eq!(parse_slash("/new"), Some(SlashCmd::Clear));
-        assert_eq!(parse_slash("/tools"), Some(SlashCmd::Tools));
+        assert_eq!(parse_slash("/tools"), Some(SlashCmd::Tools(None)));
+        assert_eq!(
+            parse_slash("/tools read_file"),
+            Some(SlashCmd::Tools(Some("read_file".to_owned())))
+        );
+        assert_eq!(parse_slash("/log"), Some(SlashCmd::Log(None)));
+        assert_eq!(
+            parse_slash("/log debug"),
+            Some(SlashCmd::Log(Some("debug".to_owned())))
+        );
+        assert_eq!(parse_slash("/desktop"), Some(SlashCmd::Desktop(None)));
+        assert_eq!(
+            parse_slash("/desktop watch"),
+            Some(SlashCmd::Desktop(Some("watch".to_owned())))
+        );
+        assert_eq!(
+            parse_slash("/desktop snapshot"),
+            Some(SlashCmd::Desktop(Some("snapshot".to_owned())))
+        );
         assert_eq!(parse_slash("/reasoning"), Some(SlashCmd::Reasoning(None)));
         assert_eq!(parse_slash("/reasoning full"), Some(SlashCmd::Reasoning(Some("full".to_owned()))));
         assert_eq!(parse_slash("/verbose on"), Some(SlashCmd::Verbose(Some("on".to_owned()))));
@@ -7033,6 +7374,7 @@ mod tests {
             todos: new_todo_store(),
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
+            desktop_budget: None,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -7132,6 +7474,7 @@ mod tests {
             todos: new_todo_store(),
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
+            desktop_budget: None,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -7270,6 +7613,7 @@ mod tests {
             todos: new_todo_store(),
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
+            desktop_budget: None,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -7366,6 +7710,7 @@ mod tests {
             todos: new_todo_store(),
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
+            desktop_budget: None,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -7410,6 +7755,7 @@ mod tests {
             todos: new_todo_store(),
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
+            desktop_budget: None,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -7472,6 +7818,7 @@ mod tests {
             todos: new_todo_store(),
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
+            desktop_budget: None,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -7535,6 +7882,7 @@ mod tests {
             todos: new_todo_store(),
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
+            desktop_budget: None,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -7677,6 +8025,7 @@ mod tests {
             todos: new_todo_store(),
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
+            desktop_budget: None,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -7797,6 +8146,7 @@ mod tests {
             todos: new_todo_store(),
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
+            desktop_budget: None,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -7908,6 +8258,7 @@ mod tests {
             todos: new_todo_store(),
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
+            desktop_budget: None,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -8021,6 +8372,7 @@ mod tests {
             todos: new_todo_store(),
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
+            desktop_budget: None,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -8127,6 +8479,7 @@ mod tests {
             todos: new_todo_store(),
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
+            desktop_budget: None,
         };
         let mut st = TuiState::new(
             "init-model".to_owned(),
@@ -8199,5 +8552,52 @@ mod tests {
         assert_eq!(saved2.active_profile().unwrap().model, "beta-2");
 
         let _ = std::fs::remove_dir_all(&home_dir);
+    }
+
+    #[test]
+    fn desktop_redaction_tool_detail_and_mcp_slash_routing() {
+        assert_eq!(
+            summarize_tool_args("desktop_type", r#"{"text":"top-secret","secret":true}"#),
+            "[REDACTED] (secret)"
+        );
+        assert_eq!(
+            summarize_tool_args("desktop_type", r#"{"text":"hello","secret":false}"#),
+            "hello"
+        );
+        assert_eq!(
+            summarize_tool_args("desktop_click", r#"{"title":"term","dx":10,"dy":20}"#),
+            "term (10, 20)"
+        );
+
+        let detail = format_tool_detail(
+            "read_file",
+            "fs",
+            "Read a file",
+            &serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "file path"}
+                },
+                "required": ["path"]
+            }),
+        );
+        assert!(detail.contains("tool: read_file  [fs]"));
+        assert!(detail.contains("path: string (required) — file path"));
+
+        let mut cfg = Config::default();
+        cfg.mcp.servers.insert(
+            "pulse".to_owned(),
+            ariadne_core::McpServerConfig {
+                url: "http://127.0.0.1:9999/mcp".to_owned(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            parse_mcp_slash("/pulse status --help", &cfg),
+            Some(("pulse".to_owned(), Some("status --help".to_owned())))
+        );
+        // Unix paths must never be intercepted as MCP commands.
+        assert_eq!(parse_mcp_slash("/home/user/notes.md", &cfg), None);
+        assert_eq!(parse_mcp_slash("/unknown foo", &cfg), None);
     }
 }

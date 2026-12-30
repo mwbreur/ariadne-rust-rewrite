@@ -15,8 +15,8 @@ use ariadne_cron::JobStore;
 use ariadne_desktop::{DesktopClient, TcpProxyClient};
 use ariadne_know::Catalogue;
 use ariadne_tools::{
-    MazeClient, McpClient, ToolEntry, ToolGate, ToolRegistry, WebsitePolicy,
-    desktop_tool_entries_with_client, fs_tool_entries, maze_tool_entries, mcp_tool_entries,
+    DesktopActionBudget, MazeClient, McpClient, ToolEntry, ToolGate, ToolRegistry, WebsitePolicy,
+    desktop_tool_entries_with_budget, fs_tool_entries, maze_tool_entries, mcp_tool_entries,
     patch_tool_entries, shell_tool_entries_with_interrupt, vision_tool_entries,
     web_tool_entries_with_policy,
 };
@@ -252,6 +252,7 @@ pub type SharedModelConfig = Arc<Mutex<ariadne_core::ModelConfig>>;
 #[derive(Clone)]
 pub struct RuntimeInfo {
     pub desktop_ready: bool,
+    pub desktop_budget: Option<DesktopActionBudget>,
     pub maze_ready: bool,
     pub maze_client: Option<Arc<MazeClient>>,
     pub catalogue: Arc<Catalogue>,
@@ -267,7 +268,7 @@ pub struct RuntimeInfo {
 /// Construct a `DesktopClient` from config, returning `None` if no transport is configured
 /// for this OS.
 pub fn make_desktop_client(cfg: &Config) -> Option<Arc<dyn DesktopClient>> {
-    let timeout = Duration::from_millis(cfg.desktop.timeout_ms.max(500));
+    let timeout = Duration::from_millis(cfg.desktop.effective_timeout_ms().max(500));
     if !cfg.desktop.tcp_addr.is_empty() {
         return Some(Arc::new(TcpProxyClient::new(
             cfg.desktop.tcp_addr.clone(),
@@ -276,10 +277,11 @@ pub fn make_desktop_client(cfg: &Config) -> Option<Arc<dyn DesktopClient>> {
     }
     #[cfg(unix)]
     {
-        let path = if cfg.desktop.socket_path.is_empty() {
+        let raw_sock = cfg.desktop.effective_socket_path();
+        let path = if raw_sock.is_empty() {
             ariadne_desktop::default_socket_path()
         } else {
-            ariadne_core::expand_tilde(&cfg.desktop.socket_path)
+            ariadne_core::expand_tilde(raw_sock)
         };
         Some(Arc::new(ariadne_desktop::UnixSocketClient::new(path, timeout)))
     }
@@ -1051,15 +1053,23 @@ pub fn build_registry_with_interrupt(
     }
 
     let mut desktop_ready = false;
+    let mut desktop_budget = None;
     if cfg.desktop.enabled
+        && cfg.desktop.validate().is_ok()
         && let Some(client) = make_desktop_client(cfg)
         && let Ok((resp, _)) = client.call("health", json!({}))
         && resp.ok
         && resp.data.get("health").and_then(|v| v.as_str()) == Some("READY")
     {
-        for entry in desktop_tool_entries_with_client(client) {
+        let budget = DesktopActionBudget::new(cfg.desktop.limits.max_actions_per_task);
+        for entry in desktop_tool_entries_with_budget(
+            client,
+            budget.clone(),
+            cfg.desktop.capture.max_bytes,
+        ) {
             reg.register(entry);
         }
+        desktop_budget = Some(budget);
         desktop_ready = true;
     }
 
@@ -1087,8 +1097,11 @@ pub fn build_registry_with_interrupt(
         if let Ok(client) = McpClient::new(&sc.url, &sc.headers, timeout)
             && let Ok(entries) = mcp_tool_entries(name, Arc::new(client))
         {
-            mcp_tools += entries.len();
             for entry in entries {
+                if sc.tools.get(&entry.name).is_some_and(|o| !o.enabled) {
+                    continue;
+                }
+                mcp_tools += 1;
                 reg.register(entry);
             }
         }
@@ -1105,6 +1118,7 @@ pub fn build_registry_with_interrupt(
 
     let info = RuntimeInfo {
         desktop_ready,
+        desktop_budget,
         maze_ready,
         maze_client,
         catalogue,

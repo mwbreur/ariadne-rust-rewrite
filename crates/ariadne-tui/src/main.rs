@@ -38,6 +38,7 @@ struct CliOverrides {
     read_only: bool,
     confirm: bool,
     open: bool,
+    strict_config: bool,
 }
 
 enum Command {
@@ -101,6 +102,7 @@ fn print_help() {
          \t--read-only       Disable mutating tools (fs/shell/cron/maze/desktop)\n\
          \t--confirm         Prompt [y/N] in the TUI before running mutating tools\n\
          \t--no-vision       Disable image parts on the wire\n\
+         \t--strict-config   Fail on unknown top-level config keys or invalid desktop settings\n\
          \t-h, --help        Show help\n\
          \t-V, --version     Show version"
     );
@@ -134,6 +136,7 @@ fn parse_args() -> (CliOverrides, Command) {
             "--read-only" => ov.read_only = true,
             "--confirm" => ov.confirm = true,
             "--no-vision" => ov.no_vision = true,
+            "--strict-config" => ov.strict_config = true,
             "-h" | "--help" | "help" => return (ov, Command::Help),
             "-V" | "--version" | "version" => return (ov, Command::Version),
             "tui" if cmd.is_none() => cmd = Some(Command::Tui),
@@ -212,11 +215,28 @@ fn parse_args() -> (CliOverrides, Command) {
 }
 
 fn load_config(home: &AriadneHome, ov: &CliOverrides) -> Config {
-    let mut cfg = match Config::load_or_default(&home.config_file()) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("ariadne: {e}");
-            std::process::exit(1);
+    let mut cfg = if ov.strict_config {
+        match std::fs::read_to_string(home.config_file()) {
+            Ok(text) => match Config::from_yaml_str_strict(&text) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("ariadne: {e}");
+                    std::process::exit(1);
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+            Err(e) => {
+                eprintln!("ariadne: failed to read config: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        match Config::load_or_default(&home.config_file()) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("ariadne: {e}");
+                std::process::exit(1);
+            }
         }
     };
     if let Ok(pstore) = ProviderStore::load_or_default(&home.providers_file())
@@ -731,6 +751,8 @@ fn run_doctor(home: &AriadneHome, cfg: &Config) -> i32 {
     // 3. desktopd probe
     if !cfg.desktop.enabled {
         println!("  desktopd  disabled");
+    } else if let Err(e) = cfg.desktop.validate() {
+        println!("  desktopd  invalid config: {e}");
     } else if let Some(client) = app::make_desktop_client(cfg) {
         let td = Instant::now();
         match client.call("health", json!({})) {
@@ -756,13 +778,21 @@ fn run_doctor(home: &AriadneHome, cfg: &Config) -> i32 {
         Ok(st) => format!("{} records (torn {} B)", st.records, st.torn_bytes),
         Err(e) => format!("error: {e}"),
     };
-    let log_path = Logbook::default_at(&home.logs()).path().to_path_buf();
+    let log_path = Logbook::for_config(&home.logs(), &cfg.logging)
+        .path()
+        .to_path_buf();
     let log_bytes = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
     println!("  skills    {skills}");
     println!("  cron      {cron_n} job(s)");
     println!("  gateway   {active_devs} active / {revoked_devs} revoked device(s)");
     println!("  learn     {learn_line}");
     println!("  logbook   {log_bytes} B ({})", log_path.display());
+    if let Ok(text) = std::fs::read_to_string(home.config_file())
+        && let Ok(unknown) = Config::unknown_top_level_keys(&text)
+        && !unknown.is_empty()
+    {
+        println!("  config    WARNING unknown top-level key(s): {}", unknown.join(", "));
+    }
     0
 }
 
