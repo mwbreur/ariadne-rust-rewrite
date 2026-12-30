@@ -12,7 +12,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use ariadne_exec::graph::{ExecutionGraph, ExecutionNode, ExecutionProfile};
+use ariadne_exec::graph::{ExecutionGraph, ExecutionNode};
+// Only the linux-gated sandbox tests reference the profile enum; importing it
+// unconditionally trips unused_imports under -D warnings on the windows job,
+// which compiles test targets (the android job builds only the binary).
+#[cfg(target_os = "linux")]
+use ariadne_exec::graph::ExecutionProfile;
 use ariadne_exec::journal::{Durability, Journal, JournalEntryKind, RecoveryStatus};
 use ariadne_exec::scheduler::{Scheduler, SchedulerOptions};
 use ariadne_exec::verifier::VerifyAdapter;
