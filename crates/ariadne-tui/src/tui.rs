@@ -2,6 +2,8 @@
 //! sidebar, switchable skins, clipboard copy, transcript export, and MazeMaker.
 
 use std::collections::VecDeque;
+#[cfg(not(windows))]
+use std::io::IsTerminal;
 use std::io::Write;
 use std::path::Path;
 #[cfg(not(windows))]
@@ -11,6 +13,8 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use base64::Engine;
 
 use ariadne_agent::{
     AgentEvent, CallMetrics, OpenAiClient, RunOutcome, clean_model_display_name,
@@ -1035,6 +1039,15 @@ struct CachedEntry {
     hits: Vec<(usize, usize, CopyTarget)>,
 }
 
+fn visual_row_count(line: &Line<'static>, width: usize) -> usize {
+    let w_cap = width.max(1);
+    if line.width() <= w_cap {
+        1
+    } else {
+        wrap_spans_to_width(line.spans.clone(), w_cap).len().max(1)
+    }
+}
+
 fn build_cached_entry(
     fp: u64,
     lines: Vec<Line<'static>>,
@@ -1046,8 +1059,7 @@ fn build_cached_entry(
     let mut total_vrows = 0usize;
     for l in &lines {
         line_voffsets.push(total_vrows);
-        let w = l.width();
-        total_vrows += if w == 0 { 1 } else { w.div_ceil(w_cap) };
+        total_vrows += visual_row_count(l, w_cap);
     }
     let hits = raw_hits
         .into_iter()
@@ -1083,6 +1095,7 @@ struct TuiState {
     copy_hits: Vec<(u16, u16, CopyTarget)>,
     history_hits: Vec<(u16, usize, bool)>,
     copy_flash: Option<(CopyKey, Instant)>,
+    transient_note: Option<(String, bool, Instant)>,
     entry_cache_key: Option<RenderConfigKey>,
     entry_cache: Vec<Option<CachedEntry>>,
     skin_path: std::path::PathBuf,
@@ -1261,6 +1274,7 @@ impl TuiState {
             copy_hits: Vec::new(),
             history_hits: Vec::new(),
             copy_flash: None,
+            transient_note: None,
             entry_cache_key: None,
             entry_cache: Vec::new(),
             skin_path,
@@ -1687,6 +1701,12 @@ impl TuiState {
             Span::styled(hint, Style::default().fg(th.muted)),
         ]));
         lines
+    }
+
+    fn set_transient_note(&mut self, msg: impl Into<String>, is_err: bool) {
+        let msg = msg.into();
+        self.status_note = msg.clone();
+        self.transient_note = Some((msg, is_err, Instant::now()));
     }
 
     fn copy_badge(&self, key: CopyKey) -> (&'static str, Style) {
@@ -3017,8 +3037,7 @@ impl TuiState {
                     let mut busy_vrows = 0usize;
                     for l in &busy_tail {
                         busy_voffsets.push(busy_vrows);
-                        let w = l.width();
-                        busy_vrows += if w == 0 { 1 } else { w.div_ceil(inner_width) };
+                        busy_vrows += visual_row_count(l, inner_width);
                     }
 
                     let entries_vrows: usize = self
@@ -4108,6 +4127,16 @@ impl TuiState {
                     Style::default().fg(th.title).bg(bg).add_modifier(Modifier::ITALIC),
                 )
             }
+        } else if let Some((ref msg, is_err, at)) = self.transient_note
+            && at.elapsed() < Duration::from_millis(2500)
+        {
+            (
+                format!("{} {msg}", if is_err { "✗" } else { "✓" }),
+                Style::default()
+                    .fg(if is_err { th.err } else { th.ok })
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            )
         } else {
             (
                 "● ready".to_owned(),
@@ -4637,6 +4666,50 @@ fn normalize_for_clipboard(text: &str) -> &str {
     text.trim_end_matches(['\r', '\n'])
 }
 
+const MAX_OSC52_BYTES: usize = 74_994;
+
+#[cfg_attr(windows, allow(dead_code))]
+fn format_osc52_sequence(payload: &str, tmux: bool, sel: char) -> String {
+    let mut end = payload.len().min(MAX_OSC52_BYTES);
+    while end > 0 && !payload.is_char_boundary(end) {
+        end -= 1;
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&payload.as_bytes()[..end]);
+    let seq = format!("\x1b]52;{sel};{b64}\x07");
+    if !tmux {
+        return seq;
+    }
+    let mut esc = String::with_capacity(seq.len() + 8);
+    for ch in seq.chars() {
+        if ch == '\x1b' {
+            esc.push('\x1b');
+        }
+        esc.push(ch);
+    }
+    format!("\x1bPtmux;{esc}\x1b\\")
+}
+
+#[cfg(not(windows))]
+fn run_local_clipboard(candidates: &[(&str, &[&str])], payload: &str) -> bool {
+    for (bin, args) in candidates {
+        if let Ok(mut child) = Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(payload.as_bytes());
+            }
+            if child.wait().is_ok_and(|s| s.success()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn copy_to_clipboard(text: &str) -> Result<(), String> {
     let text = normalize_for_clipboard(text);
     #[cfg(windows)]
@@ -4645,29 +4718,45 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        let candidates: &[(&str, &[&str])] = &[
-            ("wl-copy", &[]),
-            ("xclip", &["-selection", "clipboard"]),
-            ("xsel", &["--clipboard", "--input"]),
-            ("termux-clipboard-set", &[]),
-        ];
-        for (bin, args) in candidates {
-            if let Ok(mut child) = Command::new(bin)
-                .args(*args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(text.as_bytes());
-                }
-                if child.wait().is_ok_and(|s| s.success()) {
-                    return Ok(());
-                }
+        let mode = std::env::var("DD_CLIP").unwrap_or_default();
+        if mode == "off" {
+            return Err("clipboard disabled (DD_CLIP=off)".to_owned());
+        }
+        let mut candidates: Vec<(&'static str, &'static [&'static str])> = Vec::new();
+        if mode != "osc52" {
+            #[cfg(target_os = "macos")]
+            candidates.push(("pbcopy", &[]));
+            if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+                candidates.push(("wl-copy", &[]));
+            }
+            if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
+                candidates.push(("xclip", &["-selection", "clipboard"]));
+                candidates.push(("xsel", &["--clipboard", "--input"]));
+            }
+            if std::env::var_os("TERMUX_VERSION").is_some_and(|v| !v.is_empty()) {
+                candidates.push(("termux-clipboard-set", &[]));
             }
         }
-        Err("no clipboard tool available (wl-copy / xclip / xsel)".to_owned())
+        if std::io::stdout().is_terminal() {
+            if !candidates.is_empty() {
+                let owned = text.to_owned();
+                thread::spawn(move || {
+                    let _ = run_local_clipboard(&candidates, &owned);
+                });
+            }
+            let tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
+            let mut seq = format_osc52_sequence(text, tmux, 'c');
+            seq.push_str(&format_osc52_sequence(text, tmux, 'p'));
+            let mut out = std::io::stdout().lock();
+            out.write_all(seq.as_bytes())
+                .and_then(|()| out.flush())
+                .map_err(|e| format!("osc52 write failed: {e}"))?;
+            Ok(())
+        } else if run_local_clipboard(&candidates, text) {
+            Ok(())
+        } else {
+            Err("no clipboard tool available (wl-copy / xclip / xsel / pbcopy)".to_owned())
+        }
     }
 }
 
@@ -4771,13 +4860,13 @@ fn paste_from_clipboard(state: &mut TuiState) {
         Ok(text) if !text.is_empty() => {
             let len = text.len();
             state.input.insert_str(&text);
-            state.status_note = format!("pasted {len} bytes");
+            state.set_transient_note(format!("pasted {len} bytes"), false);
         }
         Ok(_) => {
-            state.status_note = "clipboard is empty".to_owned();
+            state.set_transient_note("clipboard is empty", true);
         }
         Err(_) => {
-            state.status_note = "paste failed".to_owned();
+            state.set_transient_note("paste failed", true);
         }
     }
 }
@@ -5975,7 +6064,6 @@ pub fn run_tui(
     let mut last_key_at: Option<Instant> = None;
     let mut needs_redraw = true;
     let mut last_draw = Instant::now();
-    let mut had_copy_flash = false;
 
     while !should_quit {
         while let Ok(msg) = ev_rx.try_recv() {
@@ -6144,12 +6232,19 @@ pub fn run_tui(
             state.spinner_tick = state.spinner_tick.wrapping_add(1);
             needs_redraw = true;
         }
-        if had_copy_flash
-            && state
-                .copy_flash
-                .is_none_or(|(_, at)| at.elapsed() >= Duration::from_millis(1500))
+        if state
+            .copy_flash
+            .is_some_and(|(_, at)| at.elapsed() >= Duration::from_millis(1500))
         {
-            had_copy_flash = false;
+            state.copy_flash = None;
+            needs_redraw = true;
+        }
+        if state
+            .transient_note
+            .as_ref()
+            .is_some_and(|(_, _, at)| at.elapsed() >= Duration::from_millis(2500))
+        {
+            state.transient_note = None;
             needs_redraw = true;
         }
 
@@ -6159,7 +6254,6 @@ pub fn run_tui(
             }
             needs_redraw = false;
             last_draw = Instant::now();
-            had_copy_flash = state.copy_flash.is_some();
         }
 
         if !event::poll(Duration::from_millis(33)).unwrap_or(false) {
@@ -6307,10 +6401,13 @@ pub fn run_tui(
                                 match copy_to_clipboard(&text) {
                                     Ok(()) => {
                                         state.copy_flash = Some((key, Instant::now()));
-                                        state.status_note = format!("copied {} bytes", text.len());
+                                        state.set_transient_note(
+                                            format!("copied {} bytes", text.len()),
+                                            false,
+                                        );
                                     }
                                     Err(_) => {
-                                        state.status_note = "copy failed".to_owned();
+                                        state.set_transient_note("copy failed", true);
                                     }
                                 }
                             }
@@ -6422,13 +6519,16 @@ fn handle_key(
                 match copy_to_clipboard(&text) {
                     Ok(()) => {
                         state.copy_flash = Some(((usize::MAX, None), Instant::now()));
-                        state.status_note = format!(
-                            "copied input ({} bytes) — ctrl+c again on empty input to quit",
-                            text.len()
+                        state.set_transient_note(
+                            format!(
+                                "copied input ({} bytes) — ctrl+c again on empty input to quit",
+                                text.len()
+                            ),
+                            false,
                         );
                     }
                     Err(_) => {
-                        state.status_note = "copy failed".to_owned();
+                        state.set_transient_note("copy failed", true);
                     }
                 }
             } else {
@@ -6441,10 +6541,13 @@ fn handle_key(
                 match copy_to_clipboard(&text) {
                     Ok(()) => {
                         state.copy_flash = Some(((usize::MAX, None), Instant::now()));
-                        state.status_note = format!("copied input ({} bytes)", text.len());
+                        state.set_transient_note(
+                            format!("copied input ({} bytes)", text.len()),
+                            false,
+                        );
                     }
                     Err(_) => {
-                        state.status_note = "copy failed".to_owned();
+                        state.set_transient_note("copy failed", true);
                     }
                 }
             }
@@ -6456,10 +6559,13 @@ fn handle_key(
                     Ok(()) => {
                         state.input.clear();
                         state.copy_flash = Some(((usize::MAX, None), Instant::now()));
-                        state.status_note = format!("cut input ({} bytes)", text.len());
+                        state.set_transient_note(
+                            format!("cut input ({} bytes)", text.len()),
+                            false,
+                        );
                     }
                     Err(_) => {
-                        state.status_note = "copy failed".to_owned();
+                        state.set_transient_note("copy failed", true);
                     }
                 }
             }
@@ -7360,13 +7466,22 @@ fn handle_key(
                         let cur = state.sidebar_visible(term_width);
                         state.sidebar_override = Some(!cur);
                     }
-                    SlashCmd::Copy => match state.last_assistant_text() {
-                        Some(text) => match copy_to_clipboard(text) {
-                            Ok(()) => state.entries.push(Entry::Notice(format!(
-                                "copied last reply ({} bytes) to clipboard",
-                                text.len()
-                            ))),
-                            Err(e) => state.entries.push(Entry::Error(e)),
+                    SlashCmd::Copy => match state.last_assistant_text().map(str::to_owned) {
+                        Some(text) => match copy_to_clipboard(&text) {
+                            Ok(()) => {
+                                state.set_transient_note(
+                                    format!("copied {} bytes", text.len()),
+                                    false,
+                                );
+                                state.entries.push(Entry::Notice(format!(
+                                    "copied last reply ({} bytes) to clipboard",
+                                    text.len()
+                                )));
+                            }
+                            Err(e) => {
+                                state.set_transient_note("copy failed", true);
+                                state.entries.push(Entry::Error(e));
+                            }
                         },
                         None => state.entries.push(Entry::Notice("nothing to copy yet".to_owned())),
                     },
@@ -8283,8 +8398,11 @@ fn handle_history_key(key: KeyEvent, state: &mut TuiState, cmd_tx: &mpsc::Sender
                 {
                     let raw = sess.steps[si].raw_json.clone();
                     match copy_to_clipboard(&raw) {
-                        Ok(()) => state.status_note = format!("copied step JSON ({} B)", raw.len()),
-                        Err(_) => state.status_note = "copy failed".to_owned(),
+                        Ok(()) => state.set_transient_note(
+                            format!("copied step JSON ({} B)", raw.len()),
+                            false,
+                        ),
+                        Err(_) => state.set_transient_note("copy failed", true),
                     }
                 }
                 true
@@ -9898,5 +10016,50 @@ mod tests {
         assert_eq!(st.tab, Tab::Options);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn osc52_formats_plain_tmux_and_utf8_safe_truncation() {
+        let plain = format_osc52_sequence("hi", false, 'c');
+        assert_eq!(plain, "\x1b]52;c;aGk=\x07");
+
+        let tmux = format_osc52_sequence("hi", true, 'p');
+        assert_eq!(tmux, "\x1bPtmux;\x1b\x1b]52;p;aGk=\x07\x1b\\");
+
+        // Place a 4-byte UTF-8 emoji straddling MAX_OSC52_BYTES so truncation must step back cleanly.
+        let mut big = "a".repeat(MAX_OSC52_BYTES - 1);
+        big.push('😀');
+        let seq = format_osc52_sequence(&big, false, 'c');
+        let b64 = seq
+            .strip_prefix("\x1b]52;c;")
+            .and_then(|s| s.strip_suffix('\x07'))
+            .expect("valid osc52 envelope");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("valid base64");
+        let s = std::str::from_utf8(&decoded).expect("must stay valid utf-8");
+        assert_eq!(s.len(), MAX_OSC52_BYTES - 1);
+    }
+
+    #[test]
+    fn cached_entry_vrows_match_word_wrap() {
+        // Width 12: "aaaa bbbbbbb ccccc" (18 chars) has div_ceil(18, 12) == 2,
+        // but word-wrapping puts "aaaa", "bbbbbbb", and "ccccc" onto 3 visual rows.
+        let lines = vec![
+            Line::from("aaaa bbbbbbb ccccc"),
+            Line::from("second header"),
+        ];
+        let w = 12usize;
+        assert_eq!(visual_row_count(&lines[0], w), 3);
+        let cached = build_cached_entry(
+            1,
+            lines,
+            vec![(1, 10, CopyTarget::Entry(0))],
+            w,
+        );
+        assert_eq!(cached.line_voffsets, vec![0, 3]);
+        assert_eq!(cached.hits.len(), 1);
+        assert_eq!(cached.hits[0].0, 3);
+        assert_eq!(cached.total_vrows, 5);
     }
 }
