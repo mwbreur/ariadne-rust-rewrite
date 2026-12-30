@@ -23,7 +23,7 @@ pub use graph::{
 };
 pub use journal::{
     Durability, GENESIS_HASH, Journal, JournalEntryKind, JournalRecord, JournalReport,
-    RecoveryStatus, new_task_id,
+    RecoveryStatus, scan_records, new_task_id,
 };
 pub use sandbox::{
     SandboxEnforcement, SandboxError, SandboxPolicy, SandboxedProcess, sandbox_policy_from_grants,

@@ -5,9 +5,13 @@ All notable changes to `ariadne-rust-rewrite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.7.0] - 2026-12-31
 
-### Added (Wave 7 — issue #31)
+### Added (Wave 8 — issue #32)
+- **Native limbo stack manager** (`crates/ariadne-limbo`, Wave 8a): faithful Rust port of C++ `src/limbo` — `ariadne limbo start|stop|status|restart|setup|command|logs|conf|report|bench|tune|afe|watch` supervises the main/aux/vis models and mazemaker's AFE extraction model as pid-file + process-group daemons that outlive the CLI, in both single-model and `llama-server` router mode (`--models-preset`, `--models-max`, `--models-autoload`); verified by fake-`llama-server` lifecycle/router suites. Unix-only implementation; other platforms report an honest refusal (exit 2) instead of pretending.
+- **Evolution Laboratory** (`crates/ariadne-lab`, W11): `ariadne lab setup|run|score|promote|rollback` — a `WorktreeRunner` evaluates candidates in detached git worktrees *outside* the repository, a strict corpus JSON loader rejects malformed shapes before any model call, a scoped command runner executes candidate commands with `cwd` inside the worktree and every `ARIADNE_*`/`LIMBO_*` environment variable stripped, the scorecard is a pure fold computed solely over journal bytes (`run.started`/`run.completed`, never wall-clock), and promotion is gated on beating the incumbent quality with journaled rollback.
+
+### Added (Wave 7 — issue #31; landed in-tree as v1.6.1, first tagged release since v1.6.0)
 - **Independent commit-gate verifier** (`crates/ariadne-exec/src/verifier.rs`): mutating nodes transit `Verifying → Verified → Committed` (or `NodeFailed`) through registered verify adapters (build/test/invariant), with journal records for every transition; read-only and plan nodes bypass the gate.
 - **Native Linux OS sandbox** (`crates/ariadne-exec/src/sandbox.rs`): post-fork child launcher with rlimits, user/net/mount namespace isolation, `no_new_privs`, Landlock filesystem allow-list, seccomp-bpf syscall filter, environment strip, fail-closed flag pipe; Windows/Android refuse unenforceable policies instead of deceptively downgrading.
 - **Adversarial test suite** (`crates/ariadne-exec/tests/adversarial.rs`): real-child crash probes leave the WAL in `NeedsRecovery` with task-prefixed pending nodes, torn-tail detection, sandbox-escape denials (Landlock write denial, seccomp SIGKILL on socket syscalls), fail-closed policy refusal, and 200-way concurrent WAL append stress.

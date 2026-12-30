@@ -16,6 +16,7 @@ ariadne-cron.workspace = true
 ariadne-desktop.workspace = true
 ariadne-exec.workspace = true
 ariadne-gateway.workspace = true
+ariadne-lab.workspace = true
 ariadne-know.workspace = true
 ariadne-learn.workspace = true
 ariadne-limbo.workspace = true
