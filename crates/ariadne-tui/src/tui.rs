@@ -1081,6 +1081,7 @@ struct TuiState {
     opt_sel: usize,
     tab_hits: Vec<(u16, u16, Tab)>,
     copy_hits: Vec<(u16, u16, CopyTarget)>,
+    history_hits: Vec<(u16, usize, bool)>,
     copy_flash: Option<(CopyKey, Instant)>,
     entry_cache_key: Option<RenderConfigKey>,
     entry_cache: Vec<Option<CachedEntry>>,
@@ -1258,6 +1259,7 @@ impl TuiState {
             opt_sel: 0,
             tab_hits: Vec::new(),
             copy_hits: Vec::new(),
+            history_hits: Vec::new(),
             copy_flash: None,
             entry_cache_key: None,
             entry_cache: Vec::new(),
@@ -2998,6 +3000,7 @@ impl TuiState {
         frame.render_widget(main_block, transcript_area);
 
         self.copy_hits.clear();
+        self.history_hits.clear();
         match self.tab {
             Tab::Chat => {
                 if is_splash {
@@ -3308,211 +3311,503 @@ impl TuiState {
                 }
             }
             Tab::History => {
-                let h = &self.history;
-                if !h.in_replay {
-                    let status = if h.loading {
-                        " · loading…"
-                    } else if !h.loaded {
-                        " · press R to load"
+                let x = main_inner.x;
+                let y = main_inner.y;
+                let w = main_inner.width;
+                let h_rows = main_inner.height;
+                let hist = &self.history;
+                if hist.index.sessions.is_empty() {
+                    let msg = if hist.loading {
+                        "HISTORY · loading harness.jsonl …"
                     } else {
-                        ""
+                        "HISTORY · 0 sessions"
                     };
-                    let header = format!(
-                        "{} session(s) · {} lines ({} malformed){status} · ↑↓ select · Enter replay · r resume · R reload · F1–F5 or Alt+1–5 switch tabs",
-                        h.index.sessions.len(),
-                        h.index.total_lines,
-                        h.index.malformed_lines
-                    );
-                    let mut lines = vec![
-                        Line::from(Span::styled(header, Style::default().fg(th.muted))),
-                        Line::raw(""),
-                    ];
-                    if h.index.sessions.is_empty() {
+                    let mut lines = vec![Line::from(Span::styled(
+                        msg,
+                        Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
+                    ))];
+                    if h_rows > 2 {
+                        lines.push(Line::raw(""));
                         lines.push(Line::from(Span::styled(
-                            if h.loading {
-                                "  loading harness.jsonl…"
-                            } else {
-                                "  no recorded sessions in harness.jsonl or state/sessions yet."
-                            },
-                            Style::default().fg(th.dim),
+                            "no logged sessions yet — run a turn or raise /log debug|full, then press R to reload",
+                            Style::default().fg(th.muted),
                         )));
-                    } else {
-                        let visible = main_inner.height.saturating_sub(4).max(1) as usize;
-                        let start = h
-                            .session_sel
-                            .saturating_sub(visible / 2)
-                            .min(h.index.sessions.len().saturating_sub(visible));
-                        for (i, sess) in h.index.sessions.iter().enumerate().skip(start).take(visible) {
-                            let sel = i == h.session_sel;
-                            let cache = sess
-                                .cache_pct()
-                                .map(|p| format!("{p}%"))
-                                .unwrap_or_else(|| "-".to_owned());
-                            let row = format!(
-                                "{} {}  {}  t={} tool={} err={} kv={cache}  {}",
-                                if sel { "▸" } else { " " },
-                                sess.started_at,
-                                clip_chars(&sess.id, 18),
-                                sess.turns,
-                                sess.tool_calls,
-                                sess.errors,
-                                clip_chars(&sess.preview, 44)
-                            );
-                            let st = if sel {
-                                Style::default()
-                                    .fg(th.gold)
-                                    .bg(th.bar_bg)
-                                    .add_modifier(Modifier::BOLD)
-                            } else if sess.errors > 0 {
-                                Style::default().fg(th.err)
-                            } else {
-                                Style::default().fg(th.text)
-                            };
-                            lines.push(Line::from(Span::styled(row, st)));
-                        }
                     }
                     frame.render_widget(Paragraph::new(lines), main_inner);
-                } else if let Some(sess) = h.selected_session() {
-                    let filtered = h.filtered_steps();
-                    let cache = sess
-                        .cache_pct()
-                        .map(|p| format!("{p}%"))
-                        .unwrap_or_else(|| "-".to_owned());
-                    let summary = format!(
-                        "{} · model={} · {}t {}tool {}err · in={} out={} kv={cache} · {:.1}s · filter={} · [ ] turn · f filter · J json · c copy · r resume · Esc list",
-                        sess.id,
-                        if sess.model.is_empty() { "?" } else { &sess.model },
-                        sess.turns,
-                        sess.tool_calls,
-                        sess.errors,
-                        sess.in_tokens,
-                        sess.out_tokens,
-                        sess.duration_s(),
-                        h.filter.label()
+                } else if !hist.in_replay {
+                    // ---- Mode 0: RC-0.3.0 columned Session List ----
+                    let n_sess = hist.index.sessions.len();
+                    let hdr = format!(
+                        "HISTORY · {n_sess} session{} ({} events)",
+                        if n_sess == 1 { "" } else { "s" },
+                        hist.index.total_lines
                     );
-                    let parts = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).split(main_inner);
-                    frame.render_widget(
-                        Paragraph::new(vec![
-                            Line::from(Span::styled(summary, Style::default().fg(th.accent))),
-                            Line::from(Span::styled(
-                                "─".repeat(main_inner.width as usize),
-                                Style::default().fg(th.dim),
-                            )),
-                        ]),
-                        parts[0],
-                    );
-                    let panes = Layout::horizontal([
-                        Constraint::Percentage(50),
-                        Constraint::Percentage(50),
-                    ])
-                    .split(parts[1]);
-                    let tl_block = Block::default()
-                        .borders(Borders::RIGHT)
-                        .border_style(Style::default().fg(th.dim))
-                        .title(format!(" Timeline ({}/{}) ", filtered.len(), sess.steps.len()));
-                    let tl_inner = tl_block.inner(panes[0]);
-                    frame.render_widget(tl_block, panes[0]);
-
-                    let mut tl_lines = Vec::new();
-                    let sel_pos = h.step_sel.min(filtered.len().saturating_sub(1));
-                    if filtered.is_empty() {
-                        tl_lines.push(Line::from(Span::styled(
-                            "  no steps match active filter",
-                            Style::default().fg(th.dim),
-                        )));
-                    } else {
-                        let visible = tl_inner.height.max(1) as usize;
-                        let start = sel_pos
-                            .saturating_sub(visible / 2)
-                            .min(filtered.len().saturating_sub(visible));
-                        for (pos, si) in filtered.iter().enumerate().skip(start).take(visible) {
-                            let step = &sess.steps[*si];
-                            let is_sel = pos == sel_pos;
-                            let delta = if step.delta_ms > 0.0 {
-                                format!("+{:.0}ms", step.delta_ms)
-                            } else {
-                                "".to_owned()
-                            };
-                            let text = format!(
-                                "{} #{:<3} T{} {} {:>7} {}/{} {}",
-                                if is_sel { "▸" } else { " " },
-                                step.seq,
-                                step.turn,
-                                step.clock,
-                                delta,
-                                step.cat,
-                                step.ev,
-                                clip_chars(&step.headline, 36)
-                            );
-                            let st = if is_sel {
+                    let help = "↑↓/wheel scroll · enter/→ step into · r resume · R reload";
+                    let hdr_w = UnicodeWidthStr::width(hdr.as_str()) as u16;
+                    let help_w = UnicodeWidthStr::width(help) as u16;
+                    let hdr_line = if w >= 72 && w > hdr_w + help_w + 2 {
+                        let gap = (w - hdr_w - help_w) as usize;
+                        Line::from(vec![
+                            Span::styled(
+                                hdr,
                                 Style::default()
-                                    .fg(th.gold)
-                                    .bg(th.bar_bg)
-                                    .add_modifier(Modifier::BOLD)
-                            } else if step.is_error {
-                                Style::default().fg(th.err)
-                            } else if step.is_warn {
-                                Style::default().fg(th.warn)
-                            } else {
-                                Style::default().fg(th.text)
-                            };
-                            tl_lines.push(Line::from(Span::styled(text, st)));
-                        }
-                    }
-                    frame.render_widget(Paragraph::new(tl_lines), tl_inner);
+                                    .fg(th.session_label)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::raw(" ".repeat(gap)),
+                            Span::styled(help, Style::default().fg(th.muted)),
+                        ])
+                    } else {
+                        Line::from(Span::styled(
+                            clip_chars(&hdr, w as usize),
+                            Style::default()
+                                .fg(th.session_label)
+                                .add_modifier(Modifier::BOLD),
+                        ))
+                    };
+                    frame.render_widget(Paragraph::new(hdr_line), Rect::new(x, y, w, 1));
 
-                    let ins_title = if h.raw_json { " Inspector (raw JSON) " } else { " Inspector " };
-                    let ins_block = Block::default().title(ins_title);
-                    let ins_inner = ins_block.inner(panes[1]);
-                    frame.render_widget(ins_block, panes[1]);
-                    let mut ins_lines = Vec::new();
-                    if let Some(&si) = filtered.get(sel_pos) {
-                        let step = &sess.steps[si];
-                        if h.raw_json {
-                            let pretty = serde_json::from_str::<Value>(&step.raw_json)
-                                .ok()
-                                .and_then(|v| serde_json::to_string_pretty(&v).ok())
-                                .unwrap_or_else(|| step.raw_json.clone());
-                            for line in pretty.lines() {
-                                ins_lines.push(Line::from(Span::styled(
-                                    line.to_owned(),
+                    if h_rows >= 4 {
+                        let wide = w >= 92;
+                        let col_id: usize = 15;
+                        let col_when: usize = if wide { 17 } else { 10 };
+                        let col_mod: usize = if wide { 18 } else { 0 };
+                        let col_stat: usize = if wide { 24 } else { 18 };
+                        let used = 2 + col_id + col_when + col_mod + col_stat;
+                        let prev_w = (w as usize).saturating_sub(used);
+                        let lab_st = Style::default().fg(th.label);
+
+                        let mut h_spans = vec![
+                            Span::raw("  "),
+                            Span::styled(pad_clip_col("SESSION", col_id), lab_st),
+                            Span::styled(pad_clip_col(if wide { "STARTED" } else { "TIME" }, col_when), lab_st),
+                        ];
+                        if wide {
+                            h_spans.push(Span::styled(pad_clip_col("MODEL", col_mod), lab_st));
+                        }
+                        h_spans.push(Span::styled(pad_clip_col("STATS", col_stat), lab_st));
+                        if prev_w >= 8 {
+                            h_spans.push(Span::styled(pad_clip_col("PREVIEW", prev_w), lab_st));
+                        }
+                        frame.render_widget(
+                            Paragraph::new(Line::from(h_spans)),
+                            Rect::new(x, y + 2, w, 1),
+                        );
+
+                        let detail_h: u16 = if h_rows >= 12 { 4 } else { 0 };
+                        let list_y = y + 3;
+                        let list_h = h_rows.saturating_sub(3 + detail_h).max(1) as usize;
+                        let sel_idx = hist.session_sel.min(n_sess - 1);
+                        let scroll = sel_idx
+                            .saturating_sub(list_h / 2)
+                            .min(n_sess.saturating_sub(list_h));
+
+                        for row in 0..list_h {
+                            let idx = scroll + row;
+                            if idx >= n_sess {
+                                break;
+                            }
+                            let sh = &hist.index.sessions[idx];
+                            let sel = idx == sel_idx;
+                            let bg = if sel { th.bar_bg } else { Color::Reset };
+                            let ry = list_y + row as u16;
+                            let when = if wide {
+                                sh.started_at.get(..16).unwrap_or(&sh.started_at)
+                            } else {
+                                sh.started_at.get(11..19).unwrap_or(&sh.started_at)
+                            };
+                            let model_txt = if sh.model.is_empty() {
+                                "—".to_owned()
+                            } else {
+                                clean_model_display_name(&sh.model)
+                            };
+                            let cpct = sh.cache_pct();
+                            let mut stat = format!("{}t {}⚙", sh.turns, sh.tool_calls);
+                            if let Some(p) = cpct {
+                                stat.push_str(&format!(" {p}%"));
+                            }
+                            if sh.errors > 0 {
+                                stat.push_str(&format!(" !{}", sh.errors));
+                            }
+                            let stat_fg = if sh.errors > 0 {
+                                th.err
+                            } else if cpct.is_some_and(|p| p >= 80) {
+                                th.ok
+                            } else {
+                                th.text
+                            };
+                            let mut spans = vec![
+                                Span::styled(
+                                    if sel { "▸ " } else { "  " },
+                                    Style::default()
+                                        .fg(th.hot)
+                                        .bg(bg)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(
+                                    pad_clip_col(&sh.id, col_id),
+                                    if sel {
+                                        Style::default()
+                                            .fg(th.title)
+                                            .bg(bg)
+                                            .add_modifier(Modifier::BOLD)
+                                    } else {
+                                        Style::default().fg(th.accent).bg(bg)
+                                    },
+                                ),
+                                Span::styled(
+                                    pad_clip_col(when, col_when),
+                                    Style::default().fg(th.muted).bg(bg),
+                                ),
+                            ];
+                            if wide {
+                                spans.push(Span::styled(
+                                    pad_clip_col(&model_txt, col_mod),
+                                    Style::default().fg(th.text).bg(bg),
+                                ));
+                            }
+                            spans.push(Span::styled(
+                                pad_clip_col(&stat, col_stat),
+                                Style::default().fg(stat_fg).bg(bg),
+                            ));
+                            if prev_w >= 8 {
+                                spans.push(Span::styled(
+                                    pad_clip_col(&sh.preview, prev_w),
+                                    Style::default()
+                                        .fg(if sel { th.text } else { th.muted })
+                                        .bg(bg),
+                                ));
+                            }
+                            frame.render_widget(
+                                Paragraph::new(Line::from(spans)).style(Style::default().bg(bg)),
+                                Rect::new(x, ry, w, 1),
+                            );
+                            self.history_hits.push((ry, idx, false));
+                        }
+
+                        if detail_h > 0 {
+                            let sh = &hist.index.sessions[sel_idx];
+                            let by = y + h_rows - detail_h;
+                            let mut meta = format!(
+                                "{} · {} steps · {} turns · {} wire · {} tools",
+                                sh.id,
+                                sh.steps.len(),
+                                sh.turns,
+                                sh.llm_calls,
+                                sh.tool_calls
+                            );
+                            if sh.delegates > 0 {
+                                meta.push_str(&format!(" · {} delegates", sh.delegates));
+                            }
+                            if sh.in_tokens > 0 {
+                                meta.push_str(&format!(" · {} in", fmt_tok(sh.in_tokens.max(0) as u64)));
+                                if let Some(p) = sh.cache_pct() {
+                                    meta.push_str(&format!(" ({p}% cached)"));
+                                }
+                                meta.push_str(&format!(" / {} out", fmt_tok(sh.out_tokens.max(0) as u64)));
+                            }
+                            if sh.duration_s() > 0.0 {
+                                meta.push_str(&format!(" · {}", fmt_ms((sh.duration_s() * 1000.0) as u64)));
+                            }
+                            let mut detail_lines = vec![
+                                Line::from(Span::styled(
+                                    "─".repeat(w as usize),
+                                    Style::default().fg(th.dim),
+                                )),
+                                Line::from(Span::styled(
+                                    clip_chars(&meta, w as usize),
+                                    Style::default().fg(th.gold),
+                                )),
+                            ];
+                            let prev_max = detail_h.saturating_sub(2) as usize;
+                            if prev_max > 0 && !sh.preview.is_empty() {
+                                detail_lines.push(Line::from(Span::styled(
+                                    sh.preview.clone(),
                                     Style::default().fg(th.text),
                                 )));
                             }
-                        } else {
-                            ins_lines.push(Line::from(vec![
-                                Span::styled("seq: ", Style::default().fg(th.muted)),
-                                Span::styled(
-                                    format!("#{}  turn={}  lvl={}  ok={}", step.seq, step.turn, step.lvl, step.ok),
-                                    Style::default().fg(if step.is_error { th.err } else { th.gold }),
-                                ),
-                            ]));
-                            ins_lines.push(Line::from(vec![
-                                Span::styled("event: ", Style::default().fg(th.muted)),
-                                Span::styled(format!("{}/{}", step.cat, step.ev), Style::default().fg(th.accent)),
-                            ]));
-                            if step.ms > 0.0 || step.in_tokens > 0 || step.out_tokens > 0 {
-                                ins_lines.push(Line::from(vec![
-                                    Span::styled("metrics: ", Style::default().fg(th.muted)),
-                                    Span::styled(
-                                        format!(
-                                            "ms={:.0} in={} out={} cached={}",
-                                            step.ms, step.in_tokens, step.out_tokens, step.cached_tokens
-                                        ),
-                                        Style::default().fg(th.text),
+                            frame.render_widget(
+                                Paragraph::new(detail_lines).wrap(Wrap { trim: false }),
+                                Rect::new(x, by, w, detail_h),
+                            );
+                        }
+                    }
+                } else if let Some(sess) = hist.selected_session() {
+                    // ---- Mode 1: RC-0.3.0 Step-by-Step Replay View ----
+                    let filtered = hist.filtered_steps();
+                    let back_btn = "◂ SESSIONS";
+                    let mut shdr = format!("  {}", sess.id);
+                    if !sess.model.is_empty() {
+                        shdr.push_str(&format!(" · {}", clean_model_display_name(&sess.model)));
+                    }
+                    shdr.push_str(&format!(" · {}t · {}⚙", sess.turns, sess.tool_calls));
+                    if let Some(p) = sess.cache_pct() {
+                        shdr.push_str(&format!(" · {p}% KV"));
+                    }
+                    if sess.errors > 0 {
+                        shdr.push_str(&format!(" · {} err", sess.errors));
+                    }
+                    let fbadge = format!(" [{}]", hist.filter.label().to_ascii_uppercase());
+                    let back_w = UnicodeWidthStr::width(back_btn) as u16;
+                    let fbadge_w = UnicodeWidthStr::width(fbadge.as_str()) as u16;
+                    let mid_budget = w.saturating_sub(back_w + fbadge_w + 1) as usize;
+                    let shdr_clipped = clip_chars(&shdr, mid_budget);
+                    let used = back_w + UnicodeWidthStr::width(shdr_clipped.as_str()) as u16 + fbadge_w;
+                    let gap = w.saturating_sub(used) as usize;
+                    let hdr_line = Line::from(vec![
+                        Span::styled(
+                            back_btn,
+                            Style::default()
+                                .fg(th.bar_bg)
+                                .bg(th.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            shdr_clipped,
+                            Style::default()
+                                .fg(th.session_label)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(" ".repeat(gap)),
+                        Span::styled(
+                            fbadge,
+                            Style::default()
+                                .fg(if hist.filter == HistoryFilter::Errors {
+                                    th.err
+                                } else {
+                                    th.gold
+                                })
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]);
+                    frame.render_widget(Paragraph::new(hdr_line), Rect::new(x, y, w, 1));
+                    self.history_hits.push((y, 0, true));
+
+                    if h_rows >= 5 {
+                        let nav_hint = format!(
+                            "↑↓/jk step · ←→/[] turn · f filter · d/enter {} · c copy · r resume · esc/bksp back",
+                            if hist.raw_json { "parsed" } else { "raw JSON" }
+                        );
+                        frame.render_widget(
+                            Paragraph::new(Line::from(Span::styled(
+                                clip_chars(&nav_hint, w as usize),
+                                Style::default().fg(th.muted),
+                            ))),
+                            Rect::new(x, y + 1, w, 1),
+                        );
+
+                        if filtered.is_empty() {
+                            frame.render_widget(
+                                Paragraph::new(Line::from(Span::styled(
+                                    format!(
+                                        "no steps match filter [{}] — press f to switch filter",
+                                        hist.filter.label().to_ascii_uppercase()
                                     ),
-                                ]));
+                                    Style::default().fg(th.warn),
+                                ))),
+                                Rect::new(x, y + 3, w, 1),
+                            );
+                        } else {
+                            let n_steps = filtered.len();
+                            let sel_pos = hist.step_sel.min(n_steps - 1);
+                            let avail = h_rows.saturating_sub(3);
+                            let detail_h: u16 = if avail >= 10 {
+                                (avail * 42 / 100).max(5)
+                            } else if avail >= 6 {
+                                4
+                            } else {
+                                0
+                            };
+                            let list_y = y + 3;
+                            let list_h = avail.saturating_sub(detail_h).max(1) as usize;
+                            let scroll = sel_pos
+                                .saturating_sub(list_h / 2)
+                                .min(n_steps.saturating_sub(list_h));
+
+                            for row in 0..list_h {
+                                let fidx = scroll + row;
+                                if fidx >= n_steps {
+                                    break;
+                                }
+                                let st = &sess.steps[filtered[fidx]];
+                                let is_sel = fidx == sel_pos;
+                                let bg = if is_sel { th.bar_bg } else { Color::Reset };
+                                let ry = list_y + row as u16;
+                                let tbadge = if st.turn > 0 {
+                                    format!("T{}", st.turn)
+                                } else {
+                                    "--".to_owned()
+                                };
+                                let cat_col = if st.is_error {
+                                    th.err
+                                } else if st.is_warn {
+                                    th.warn
+                                } else if st.cat == "agent" {
+                                    th.title
+                                } else if st.cat == "tool" {
+                                    th.ok
+                                } else if st.cat == "wire" {
+                                    th.accent
+                                } else {
+                                    th.gold
+                                };
+                                let tag = format!(
+                                    "[{}]",
+                                    if st.cat.is_empty() { "ev" } else { &st.cat }
+                                );
+                                let mut used_cols = 2 + 5 + 4 + 9 + 12;
+                                let mut spans = vec![
+                                    Span::styled(
+                                        if is_sel { "▸ " } else { "  " },
+                                        Style::default()
+                                            .fg(th.hot)
+                                            .bg(bg)
+                                            .add_modifier(Modifier::BOLD),
+                                    ),
+                                    Span::styled(
+                                        pad_clip_col(&format!("#{:03}", st.seq), 5),
+                                        Style::default().fg(th.muted).bg(bg),
+                                    ),
+                                    Span::styled(
+                                        pad_clip_col(&tbadge, 4),
+                                        Style::default().fg(th.dim).bg(bg),
+                                    ),
+                                    Span::styled(
+                                        pad_clip_col(&st.clock, 9),
+                                        Style::default().fg(th.muted).bg(bg),
+                                    ),
+                                ];
+                                if w >= 86 {
+                                    let dlt = if st.delta_ms > 0.5 {
+                                        format!("+{}", fmt_ms(st.delta_ms as u64))
+                                    } else {
+                                        String::new()
+                                    };
+                                    spans.push(Span::styled(
+                                        pad_clip_col(&dlt, 8),
+                                        Style::default().fg(th.dim).bg(bg),
+                                    ));
+                                    used_cols += 8;
+                                }
+                                let cat_st = if st.is_error {
+                                    Style::default()
+                                        .fg(cat_col)
+                                        .bg(bg)
+                                        .add_modifier(Modifier::BOLD)
+                                } else {
+                                    Style::default().fg(cat_col).bg(bg)
+                                };
+                                spans.push(Span::styled(pad_clip_col(&tag, 12), cat_st));
+                                let head_w = (w as usize).saturating_sub(used_cols);
+                                if head_w > 0 {
+                                    let hcol = if st.is_error {
+                                        th.err
+                                    } else if is_sel || st.cat == "agent" {
+                                        th.text
+                                    } else {
+                                        th.muted
+                                    };
+                                    let h_st = if is_sel {
+                                        Style::default()
+                                            .fg(hcol)
+                                            .bg(bg)
+                                            .add_modifier(Modifier::BOLD)
+                                    } else {
+                                        Style::default().fg(hcol).bg(bg)
+                                    };
+                                    spans.push(Span::styled(
+                                        pad_clip_col(&st.headline, head_w),
+                                        h_st,
+                                    ));
+                                }
+                                frame.render_widget(
+                                    Paragraph::new(Line::from(spans))
+                                        .style(Style::default().bg(bg)),
+                                    Rect::new(x, ry, w, 1),
+                                );
+                                self.history_hits.push((ry, fidx, false));
                             }
-                            ins_lines.push(Line::raw(""));
-                            for fld in &step.fields {
-                                ins_lines.push(Line::from(vec![
-                                    Span::styled(format!("{}: ", fld.key), Style::default().fg(th.muted)),
-                                    Span::styled(fld.value.clone(), Style::default().fg(th.text)),
-                                ]));
+
+                            if detail_h >= 4 {
+                                let st = &sess.steps[filtered[sel_pos]];
+                                let dy = list_y + list_h as u16;
+                                let db_col = if st.is_error { th.err } else { th.border };
+                                let mut dtitle = format!(
+                                    " step {}/{} (#{}) · {}.{} · {}",
+                                    sel_pos + 1,
+                                    n_steps,
+                                    st.seq,
+                                    st.cat,
+                                    st.ev,
+                                    st.clock
+                                );
+                                if st.delta_ms > 0.5 {
+                                    dtitle.push_str(&format!(" (+{})", fmt_ms(st.delta_ms as u64)));
+                                }
+                                if hist.raw_json {
+                                    dtitle.push_str(" · RAW JSON");
+                                }
+                                dtitle.push(' ');
+                                let dblock = Block::default()
+                                    .borders(Borders::ALL)
+                                    .border_type(BorderType::Rounded)
+                                    .border_style(Style::default().fg(db_col))
+                                    .title(Span::styled(
+                                        clip_chars(&dtitle, w.saturating_sub(4) as usize),
+                                        Style::default()
+                                            .fg(if st.is_error {
+                                                th.err
+                                            } else {
+                                                th.session_label
+                                            })
+                                            .add_modifier(Modifier::BOLD),
+                                    ));
+                                let inner = dblock.inner(Rect::new(x, dy, w, detail_h));
+                                frame.render_widget(dblock, Rect::new(x, dy, w, detail_h));
+
+                                let mut ins_lines = Vec::new();
+                                if hist.raw_json {
+                                    let pretty = serde_json::from_str::<Value>(&st.raw_json)
+                                        .ok()
+                                        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                                        .unwrap_or_else(|| st.raw_json.clone());
+                                    for line in pretty.lines() {
+                                        ins_lines.push(Line::from(Span::styled(
+                                            line.to_owned(),
+                                            Style::default().fg(th.text),
+                                        )));
+                                    }
+                                } else if st.fields.is_empty() {
+                                    ins_lines.push(Line::from(Span::styled(
+                                        st.headline.clone(),
+                                        Style::default().fg(th.text),
+                                    )));
+                                } else {
+                                    let kw: usize = 14;
+                                    for fld in &st.fields {
+                                        let vcol = if st.is_error
+                                            && matches!(fld.key.as_str(), "why" | "error" | "said")
+                                        {
+                                            th.err
+                                        } else {
+                                            th.text
+                                        };
+                                        ins_lines.push(Line::from(vec![
+                                            Span::styled(
+                                                pad_clip_col(&fld.key, kw),
+                                                Style::default().fg(th.label),
+                                            ),
+                                            Span::styled(fld.value.clone(), Style::default().fg(vcol)),
+                                        ]));
+                                    }
+                                }
+                                frame.render_widget(
+                                    Paragraph::new(ins_lines).wrap(Wrap { trim: false }),
+                                    inner,
+                                );
                             }
                         }
                     }
-                    frame.render_widget(Paragraph::new(ins_lines).wrap(Wrap { trim: false }), ins_inner);
                 }
             }
             Tab::Options => {
@@ -5962,7 +6257,27 @@ pub fn run_tui(
                         }
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
-                        if let Some((_, _, target)) = state
+                        if state.tab == Tab::History
+                            && let Some((_, idx, is_back)) = state
+                                .history_hits
+                                .iter()
+                                .copied()
+                                .find(|(ry, _, _)| m.row == *ry)
+                        {
+                            if is_back {
+                                state.history.in_replay = false;
+                            } else if !state.history.in_replay {
+                                if state.history.session_sel == idx {
+                                    state.history.in_replay = true;
+                                    state.history.step_sel = 0;
+                                    state.history.filter = HistoryFilter::All;
+                                } else {
+                                    state.history.session_sel = idx;
+                                }
+                            } else {
+                                state.history.step_sel = idx;
+                            }
+                        } else if let Some((_, _, target)) = state
                             .copy_hits
                             .iter()
                             .find(|(hx, hy, _)| {
@@ -7800,6 +8115,35 @@ fn clip_preview(s: &str, max_chars: usize) -> String {
     out
 }
 
+fn pad_clip_col(s: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    if width == 0 {
+        return String::new();
+    }
+    let max_text = width.saturating_sub(1);
+    let mut out = String::new();
+    let mut cur_w = 0usize;
+    let chars: Vec<char> = s.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if cur_w + cw > max_text {
+            break;
+        }
+        if i + 1 < chars.len() && cur_w + cw == max_text && UnicodeWidthChar::width(chars[i + 1]).unwrap_or(0) > 0 {
+            out.push('…');
+            cur_w += 1;
+            break;
+        }
+        out.push(ch);
+        cur_w += cw;
+    }
+    while cur_w < width {
+        out.push(' ');
+        cur_w += 1;
+    }
+    out
+}
+
 fn cycle_tab(cur: Tab, delta: isize) -> Tab {
     const ORDER: [Tab; 5] = [Tab::Chat, Tab::Cpp, Tab::Agents, Tab::History, Tab::Options];
     let idx = ORDER.iter().position(|&t| t == cur).unwrap_or(0) as isize;
@@ -7862,7 +8206,7 @@ fn handle_history_key(key: KeyEvent, state: &mut TuiState, cmd_tx: &mpsc::Sender
                 }
                 true
             }
-            KeyCode::Enter => {
+            KeyCode::Enter | KeyCode::Right => {
                 if state.history.selected_session().is_some() {
                     state.history.in_replay = true;
                     state.history.step_sel = 0;
@@ -7928,7 +8272,7 @@ fn handle_history_key(key: KeyEvent, state: &mut TuiState, cmd_tx: &mpsc::Sender
                 state.history.step_sel = 0;
                 true
             }
-            KeyCode::Char('J') | KeyCode::Tab => {
+            KeyCode::Char('J') | KeyCode::Char('d') | KeyCode::Enter | KeyCode::Tab => {
                 state.history.raw_json = !state.history.raw_json;
                 true
             }
@@ -9499,15 +9843,35 @@ mod tests {
         handle_key(press(KeyCode::Esc), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
         assert!(!st.history.in_replay);
 
-        // Rendering Tab::History keeps the top tab bar visible on row 0.
-        let backend = ratatui::backend::TestBackend::new(120, 30);
+        // Rendering Tab::History Mode 0 keeps the top tab bar and RC-0.3.0 column headers.
+        let backend = ratatui::backend::TestBackend::new(140, 30);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal.draw(|f| st.draw(f)).unwrap();
         let buf = terminal.backend().buffer();
-        let row0: String = (0..120).map(|x| buf[(x, 0)].symbol()).collect();
+        let row0: String = (0..140).map(|x| buf[(x, 0)].symbol()).collect();
+        let all_m0: String = (0..30)
+            .map(|y| (0..140).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(row0.contains("ARIADNE"), "missing ARIADNE tab on row 0: {row0}");
         assert!(row0.contains("HISTORY"), "missing HISTORY tab on row 0: {row0}");
         assert!(row0.contains("OPTIONS"), "missing OPTIONS tab on row 0: {row0}");
+        for col in ["SESSION", "STARTED", "MODEL", "STATS", "PREVIEW"] {
+            assert!(all_m0.contains(col), "missing column {col} in Mode 0:\n{all_m0}");
+        }
+
+        // Rendering Mode 1 (Replay) shows clickable back badge, filter badge, and Step Inspector box.
+        st.history.in_replay = true;
+        terminal.draw(|f| st.draw(f)).unwrap();
+        let buf1 = terminal.backend().buffer();
+        let all_m1: String = (0..30)
+            .map(|y| (0..140).map(|x| buf1[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all_m1.contains("◂ SESSIONS"), "missing back badge:\n{all_m1}");
+        assert!(all_m1.contains("[ERRORS]"), "missing filter badge:\n{all_m1}");
+        assert!(all_m1.contains("[agent]") || all_m1.contains("[tool]"), "missing category col:\n{all_m1}");
+        st.history.in_replay = false;
 
         // F5 switches directly from History to Options; Ctrl+Left/Right cycles tabs.
         handle_key(press(KeyCode::F(5)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
