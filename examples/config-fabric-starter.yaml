@@ -1,0 +1,36 @@
+# Ariadne execution fabric — starter profile (issue #51), any Linux architecture.
+#
+# Safe first step: sandboxed shells with a workspace-only filesystem, no network
+# grant, and verified commits. `restricted` is the strongest profile that works
+# on every Linux arch; on non-Linux platforms use `full` (the default) — the
+# fabric refuses restricted/sandboxed fail-closed elsewhere. Copy the
+# `execution:` block into your Ariadne config file to activate it. This file is
+# loaded and validated by the test suite on every `cargo test`.
+
+execution:
+  fabric:
+    enabled: true
+    process_profile: restricted
+    # Durable exec journal + artifact store. Empty values mean no WAL journal,
+    # so keep them set if you want recorded commit-gate transitions.
+    journal_dir: "~/.ariadne/exec-journal"
+    artifact_dir: "~/.ariadne/exec-artifacts"
+    max_parallel: 1
+    grants:
+      - capability: fs.read
+        scope: "*"            # "*" (or empty) = the workspace directory only;
+                              # anything else is a literal filesystem path
+        budget: 0             # budgets are consulted for net.read at policy build
+        expires_unix: 0       # unix seconds; 0 = never expires
+      - capability: fs.write
+        scope: "*"
+        budget: 0
+        expires_unix: 0
+      # No net.read grant -> children run in a private network namespace and
+      # seccomp kills socket syscalls where the architecture supports it.
+    commit_gate_adapters:
+      - kind: test            # kinds: build | test | invariant
+        command: "cargo test --workspace"   # adapt commands to your repo;
+                                            # required for build/test kinds
+        timeout_secs: 0       # 0 = default 120 s, hard cap 3600 s
+        max_output_bytes: 0   # 0 = default 1 MiB, hard cap 64 MiB (exec clamps)

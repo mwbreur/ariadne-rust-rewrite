@@ -214,7 +214,70 @@ Environment variables override `config.yaml`; CLI flags override both.
 
 ---
 
-## 6. Troubleshooting
+## 6. Execution Fabric — sandboxed shells, capability grants and verified commits
+
+Everything lives under `execution.fabric` in your `config.yaml`. It is **off by default** — with the defaults, shells run exactly as they did before the fabric existed and no independent verification happens. `ariadne doctor` tells you what is actually configured: a `fabric` line (enabled/disabled + effective profile), this host's real sandbox capability lines, and the commit-gate roster — or an explicit *"mutating nodes are NOT verified"* warning when no adapters are configured.
+
+### Defaults, honestly
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | The fabric is entirely inactive |
+| `process_profile` | `"full"` | Documented pass-through (below). An *unknown* profile name also falls back to `full` — check with `ariadne doctor`. |
+| `grants` | `[]` | No capability grants |
+| `commit_gate_adapters` | `[]` | Mutating nodes are **not** independently verified |
+| `journal_dir`, `artifact_dir` | `""` | Empty = no durable exec journal (the coordinator runs without a WAL; a configured-but-unopenable journal dir is refused fail-closed) |
+| `max_parallel` | `1` | One coordinated node at a time |
+
+### Profiles: `full` → `restricted` → `sandboxed`
+
+- **`full`** — explicit pass-through on every platform. No env strip, rlimits, namespaces, Landlock or seccomp is applied, *by configuration*; each command result's `sandbox` key says so.
+- **`restricted`** — Linux only. The child environment is stripped to hygiene-filtered variables; configured rlimits apply; user + mount namespaces are established (plus a private network namespace unless a live `net.read` grant allows host network); `no-new-privs` is set. Landlock and seccomp are applied best-effort — what the kernel actually accepted is reported per command, never silently assumed. Works on every Linux architecture.
+- **`sandboxed`** — `restricted`, plus Landlock and seccomp-bpf become *required*: if either is unavailable the command is refused fail-closed. seccomp additionally needs a verified syscall table, which exists for x86_64-linux only; other architectures (e.g. aarch64) are refused up front with the reason — never silently downgraded. Use `restricted` there.
+- On Windows/macOS/Android both hardened profiles are refused fail-closed with an explicit reason (`sandbox unavailable on {os}`); use `full` there.
+
+Per-command tool output carries a `sandbox` key describing what the kernel **actually** enforced, while `ariadne doctor` shows what is **configured**. Read both before trusting any isolation claim — including `REFUSED by sandbox` results, which are fail-closed refusals, not bugs.
+
+### Grants: least privilege, expiry and budgets
+
+```yaml
+execution:
+  fabric:
+    enabled: true
+    process_profile: restricted
+    grants:
+      - capability: fs.read      # shapes the sandbox policy's directory allow-list
+        scope: "*"               # "*" or empty = the workspace dir; else a literal path
+        budget: 0                # budgets are consulted for net.read (must be > 0)
+        expires_unix: 0          # unix seconds; 0 = never expires
+```
+
+- Sandbox-shaping capabilities today: `fs.read`, `fs.write`, `net.read`. (`process.spawn`/`ext.write` exist in the grant ledger for delegation and do not widen or narrow kernel isolation.)
+- Without a **live** `net.read` grant (budget > 0 and unexpired), children get a private network namespace, and socket syscalls are killed where seccomp applies. Expired or budget-exhausted grants stop being honoured; delegated child agents receive strictly attenuated copies of the parent grants (unspent budget only, wildcard write/process scopes narrowed to the workspace).
+
+### Commit-gate adapters — verified commits, and their honest limit
+
+```yaml
+    commit_gate_adapters:
+      - kind: build                        # or test | invariant
+        command: "cargo check --workspace" # required for build/test kinds
+        timeout_secs: 300                  # 0 = default 120 s; hard cap 3600 s
+        max_output_bytes: 0                # 0 = default 1 MiB; exec clamps to 64 MiB
+      - kind: invariant
+        must_exist: ["Cargo.toml"]         # at least one path rule required
+```
+
+Unknown `kind`, a missing `command`, or a pathless invariant is rejected **at config load** with the reason — invalid gate configs never ship silently. An empty adapter list means the gate verifies nothing, and doctor says so explicitly.
+
+**Honest limit:** verification runs *after* the mutating operation; the gate decides whether the node's result is committed (`Verifying → Verified → Committed`, journaled) or marked `NodeFailed`. It cannot undo arbitrary side effects (writes outside the sandbox, API calls). The sandbox bounds blast radius; the journal records what happened; neither is a time machine.
+
+### Templates
+
+[`examples/config-fabric-starter.yaml`](../examples/config-fabric-starter.yaml) (any Linux arch, `restricted`) and [`examples/config-fabric-restrictive.yaml`](../examples/config-fabric-restrictive.yaml) (x86_64-linux, `sandboxed`, narrowed write scope, time-boxed network recipe) are checked in and **loaded + validated by the test suite on every `cargo test`**, so they cannot drift from the schema. Copy their `execution:` blocks into your own `config.yaml`.
+
+---
+
+## 7. Troubleshooting
 
 - **`connection failed` / refused port**: Run `ariadne doctor` to see which endpoint failed (`llm`, `maze`, `desktopd`). Check that your server is listening on the expected host/port (and includes `/v1` in `model.base_url`).
 - **Image/vision errors on text-only models**: Pass `--no-vision` or set `model.vision: false`. (For `limbo` / `llama.cpp`, `/props` auto-detects this.)
@@ -222,3 +285,5 @@ Environment variables override `config.yaml`; CLI flags override both.
 - **Switch model or effort live inside the TUI**: Use `/model <name>` and `/effort <level>` without restarting.
 - **Safer execution on unfamiliar repos**: Launch with `--confirm` (prompts `[y/N]` before mutating tools) or `--read-only`.
 - **Windows port `19443` permission error (`os error 10013`)**: Windows Hyper-V/WSL reserves `19362–19461`; forward `127.0.0.1:9443 → remote:19443` and set `desktop.tcp_addr: "127.0.0.1:9443"`.
+- **Windows port `19443` permission error (`os error 10013`)**: Windows Hyper-V/WSL reserves `19362–19461`; forward `127.0.0.1:9443 → remote:19443` and set `desktop.tcp_addr: "127.0.0.1:9443"`.
+- **`REFUSED by sandbox` / `sandbox unavailable on windows`**: the execution fabric fails closed — hardened profiles require Linux (`sandboxed` additionally requires x86_64 plus Landlock/seccomp support). Use the default `full` profile there, or `restricted` on non-x86_64 Linux. See §6 and `examples/config-fabric-*.yaml`.
