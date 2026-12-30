@@ -155,7 +155,7 @@ fn desktopd_v1_framing_and_tool_parity() {
     for e in desktop_tool_entries_with_client(std::sync::Arc::new(MockDesktop { mode: "snapshot" })) {
         snap_reg.register(e);
     }
-    let out = snap_reg.execute("desktop_snapshot", r#"{"unused":null}"#);
+    let out = snap_reg.execute("desktop_snapshot", r#"{}"#);
     assert!(out.ok);
     assert!(out.output.contains("[[IMAGE "));
     assert!(out.output.contains("\"capture_id\":\"cap-1\""));
@@ -166,7 +166,7 @@ fn desktopd_v1_framing_and_tool_parity() {
     }
     let stale = stale_reg.execute(
         "desktop_click",
-        r#"{"capture_id":"cap-0","revision":1,"x":1,"y":1}"#,
+        r#"{"capture_id":1,"revision":1,"dx":1,"dy":1}"#,
     );
     assert!(!stale.ok);
     assert!(stale.output.contains("stale_session"));

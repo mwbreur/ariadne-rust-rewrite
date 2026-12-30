@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/ariadne-core",
     "crates/ariadne-desktop",
+    "crates/ariadne-exec",
     "crates/ariadne-agent",
     "crates/ariadne-tools",
     "crates/ariadne-learn",
@@ -13,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.5.0"
+version = "1.6.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 authors = ["ITERFORM"]
@@ -35,6 +36,7 @@ unicode-width = "0.2"
 
 ariadne-core = { path = "crates/ariadne-core" }
 ariadne-desktop = { path = "crates/ariadne-desktop" }
+ariadne-exec = { path = "crates/ariadne-exec" }
 ariadne-agent = { path = "crates/ariadne-agent" }
 ariadne-tools = { path = "crates/ariadne-tools" }
 ariadne-learn = { path = "crates/ariadne-learn" }

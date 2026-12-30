@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ariadne_core::{
     ImageRef, Message, collapse_system_messages, drop_image_parts, extract_tool_images,
 };
+use ariadne_exec::ExecutionCoordinator;
 use ariadne_tools::ToolRegistry;
 
 use crate::llm::{LlmClient, LlmError, LlmEvent};
@@ -72,6 +73,7 @@ pub struct Agent {
     steer_hook: Option<SteerHook>,
     soak_hook: Option<SoakHook>,
     approval_hook: Option<ApprovalHook>,
+    coordinator: Option<Arc<ExecutionCoordinator>>,
 }
 
 fn is_tools_unsupported_error(status: u16, body: &str) -> bool {
@@ -229,6 +231,7 @@ impl Agent {
             steer_hook: None,
             soak_hook: None,
             approval_hook: None,
+            coordinator: None,
         }
     }
 
@@ -250,6 +253,11 @@ impl Agent {
     /// Attach an optional pre-execution approval hook `(tool_name, args_json) -> allow`.
     pub fn set_approval_hook(&mut self, hook: ApprovalHook) {
         self.approval_hook = Some(hook);
+    }
+
+    /// Attach an optional `ExecutionCoordinator` for validated/journaled batch dispatch.
+    pub fn set_execution_coordinator(&mut self, coordinator: Arc<ExecutionCoordinator>) {
+        self.coordinator = Some(coordinator);
     }
 
     /// Share an external interrupt flag (e.g. parent agent's `Esc` / `Ctrl+C` flag).
@@ -501,6 +509,33 @@ impl Agent {
                 }
                 sink(AgentEvent::Finished { iterations: iteration });
                 return RunOutcome::Finished;
+            }
+
+            if self.approval_hook.is_none()
+                && let Some(ref coord) = self.coordinator
+            {
+                let cr = coord.run(&calls);
+                if cr.handled {
+                    for (tc, outcome) in calls.into_iter().zip(cr.results) {
+                        sink(AgentEvent::ToolCall {
+                            id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            arguments: tc.arguments,
+                        });
+                        let mut msg = Message::tool(tc.id.clone(), outcome.output);
+                        extract_tool_images(&mut msg);
+                        msg.content = redact_secrets(&msg.content);
+                        cap_text(&mut msg.content, TOOL_OUTPUT_CAP_BYTES);
+                        sink(AgentEvent::ToolResult {
+                            id: tc.id,
+                            name: tc.name,
+                            ok: outcome.ok,
+                            output: msg.content.clone(),
+                        });
+                        self.tape.push(msg);
+                    }
+                    continue;
+                }
             }
 
             for tc in calls {
@@ -763,6 +798,80 @@ mod tests {
             .with_interrupt(Arc::clone(&flag));
         assert_eq!(child.run_subagent("task", &mut |_| {}), RunOutcome::Interrupted);
         assert!(flag.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn execution_coordinator_runs_granted_reads_and_refuses_ungranted_writes() {
+        let mut reg = ToolRegistry::new();
+        reg.register(ToolEntry {
+            name: "read_file".to_owned(),
+            toolset: "fs".to_owned(),
+            description: "read".to_owned(),
+            parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
+            handler: Some(Arc::new(|a| Ok(format!("content:{}", a["path"].as_str().unwrap_or(""))))),
+        });
+        reg.register(ToolEntry {
+            name: "write_file".to_owned(),
+            toolset: "fs".to_owned(),
+            description: "write".to_owned(),
+            parameters: json!({"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}),
+            handler: Some(Arc::new(|_| panic!("ungranted write_file must not run"))),
+        });
+        let reg = Arc::new(reg);
+        let ws = std::env::temp_dir().join(format!("ariadne-agent-exec-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&ws);
+        let p = ws.join("a.txt").display().to_string();
+
+        let coord = Arc::new(ExecutionCoordinator::new(
+            Arc::clone(&reg),
+            ariadne_exec::CoordinatorOptions {
+                enabled: true,
+                workspace: ws.clone(),
+                max_parallel: 2,
+                grants: vec![ariadne_exec::CapabilityGrant {
+                    capability: "fs.read".to_owned(),
+                    scope: ws.display().to_string(),
+                    issuer: "operator".to_owned(),
+                    budget: 4,
+                    expires_unix: 0,
+                }],
+                ..Default::default()
+            },
+        ));
+
+        let mut call_read = Message::assistant("");
+        call_read.tool_calls = vec![ToolCall {
+            id: "c1".to_owned(),
+            name: "read_file".to_owned(),
+            arguments: json!({"path": p}).to_string(),
+        }];
+        let mut call_write = Message::assistant("");
+        call_write.tool_calls = vec![ToolCall {
+            id: "c2".to_owned(),
+            name: "write_file".to_owned(),
+            arguments: json!({"path": p, "content": "x"}).to_string(),
+        }];
+
+        let llm = FakeLlm::boxed(vec![
+            Ok(call_read),
+            Ok(call_write),
+            Ok(Message::assistant("done")),
+        ]);
+        let mut agent = Agent::new(llm, reg, "sys", AgentOptions::default());
+        agent.set_execution_coordinator(coord);
+
+        let mut results = Vec::new();
+        let out = agent.run("test fabric", &mut |ev| {
+            if let AgentEvent::ToolResult { name, ok, output, .. } = ev {
+                results.push((name, ok, output));
+            }
+        });
+        assert_eq!(out, RunOutcome::Finished);
+        assert_eq!(results.len(), 2);
+        assert!(results[0].1 && results[0].2.contains("content:"));
+        assert!(!results[1].1 && results[1].2.contains("execution fabric refused"));
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]

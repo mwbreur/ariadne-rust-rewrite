@@ -13,6 +13,10 @@ use ariadne_agent::{
 use ariadne_core::{AriadneHome, Config};
 use ariadne_cron::JobStore;
 use ariadne_desktop::{DesktopClient, TcpProxyClient};
+use ariadne_exec::{
+    CapabilityGrant, CoordinatorOptions, ExecutionCoordinator, grants_from_config,
+    narrow_child_grants, parse_execution_profile,
+};
 use ariadne_know::{Catalogue, EngineeringQuery, RuleAction, TripwireEngine, engineering_task};
 use ariadne_tools::{
     DeferredConfig, DesktopActionBudget, MazeClient, McpClient, ToolEntry, ToolGate, ToolRegistry,
@@ -490,6 +494,15 @@ fn run_one_subagent(
     };
     let mut child = Agent::new(Box::new(llm), Arc::clone(child_registry), sys, opts)
         .with_interrupt(Arc::clone(parent_interrupt));
+    if let Some(coord) = build_coordinator(
+        None,
+        cfg,
+        Arc::clone(child_registry),
+        Arc::clone(parent_interrupt),
+        Some(&["fs".to_owned(), "patch".to_owned(), "shell".to_owned(), "web".to_owned(), "vision".to_owned(), "skills".to_owned()]),
+    ) {
+        child.set_execution_coordinator(coord);
+    }
     let prompt = if extra.trim().is_empty() {
         goal.to_owned()
     } else {
@@ -1283,8 +1296,18 @@ pub fn build_agent(home: &AriadneHome, cfg: &Config) -> Result<(Agent, RuntimeIn
         max_iterations: cfg.agent.max_iterations,
         vision,
     };
-    let mut agent =
-        Agent::new(Box::new(llm), Arc::new(parent_reg), sys, opts).with_interrupt(interrupt);
+    let parent_reg = Arc::new(parent_reg);
+    let mut agent = Agent::new(Box::new(llm), Arc::clone(&parent_reg), sys, opts)
+        .with_interrupt(Arc::clone(&interrupt));
+    if let Some(coord) = build_coordinator(
+        Some(home),
+        cfg,
+        parent_reg,
+        interrupt,
+        None,
+    ) {
+        agent.set_execution_coordinator(coord);
+    }
     if let Some(n_ctx) = probed_props.and_then(|p| p.n_ctx)
         && n_ctx > 0
     {
@@ -1340,6 +1363,92 @@ pub fn build_agent(home: &AriadneHome, cfg: &Config) -> Result<(Agent, RuntimeIn
         }));
     }
     Ok((agent, info))
+}
+
+/// Build an `ExecutionCoordinator` when `execution.fabric.enabled` is true.
+fn build_coordinator(
+    home: Option<&AriadneHome>,
+    cfg: &Config,
+    registry: Arc<ToolRegistry>,
+    interrupt: Arc<AtomicBool>,
+    child_toolsets: Option<&[String]>,
+) -> Option<Arc<ExecutionCoordinator>> {
+    if !cfg.execution.fabric.enabled {
+        return None;
+    }
+    let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let ws_str = workspace.display().to_string();
+    let mut grants = if cfg.execution.fabric.grants.is_empty() {
+        let mut g = vec![CapabilityGrant {
+            capability: "fs.read".to_owned(),
+            scope: ws_str.clone(),
+            issuer: "local_policy".to_owned(),
+            budget: 512,
+            expires_unix: 0,
+        }];
+        if !cfg.tools.read_only {
+            g.push(CapabilityGrant {
+                capability: "fs.write".to_owned(),
+                scope: ws_str.clone(),
+                issuer: "local_policy".to_owned(),
+                budget: 256,
+                expires_unix: 0,
+            });
+            g.push(CapabilityGrant {
+                capability: "process.spawn".to_owned(),
+                scope: ws_str.clone(),
+                issuer: "local_policy".to_owned(),
+                budget: 256,
+                expires_unix: 0,
+            });
+            g.push(CapabilityGrant {
+                capability: "ext.write".to_owned(),
+                scope: "*".to_owned(),
+                issuer: "local_policy".to_owned(),
+                budget: 128,
+                expires_unix: 0,
+            });
+        }
+        g.push(CapabilityGrant {
+            capability: "net.read".to_owned(),
+            scope: "*".to_owned(),
+            issuer: "local_policy".to_owned(),
+            budget: 128,
+            expires_unix: 0,
+        });
+        g
+    } else {
+        grants_from_config(&cfg.execution.fabric.grants, &workspace)
+    };
+    if let Some(allowed) = child_toolsets {
+        grants = narrow_child_grants(&grants, &[], allowed, &workspace);
+    }
+
+    let journal_dir = if !cfg.execution.fabric.journal_dir.trim().is_empty() {
+        Some(ariadne_core::expand_tilde(&cfg.execution.fabric.journal_dir))
+    } else {
+        home.map(|h| h.state().join("exec-journal"))
+    };
+    let artifact_dir = if !cfg.execution.fabric.artifact_dir.trim().is_empty() {
+        Some(ariadne_core::expand_tilde(&cfg.execution.fabric.artifact_dir))
+    } else {
+        home.map(|h| h.state().join("exec-artifacts"))
+    };
+
+    Some(Arc::new(ExecutionCoordinator::new(
+        registry,
+        CoordinatorOptions {
+            enabled: true,
+            workspace,
+            max_parallel: (cfg.execution.fabric.max_parallel as usize).max(1),
+            journal_dir,
+            artifact_dir,
+            artifact_threshold_bytes: ariadne_exec::DEFAULT_ARTIFACT_THRESHOLD_BYTES,
+            process_profile: parse_execution_profile(&cfg.execution.fabric.process_profile),
+            grants,
+            external_cancels: vec![interrupt],
+        },
+    )))
 }
 
 /// Execute all currently due cron jobs, persisting outputs and recording outcomes.
