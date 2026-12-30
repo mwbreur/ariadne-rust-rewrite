@@ -46,8 +46,9 @@ pub use mcp::{
 };
 pub use patch_apply::{apply_patch_text, patch_tool_entries};
 pub use shell::{
-    JobManager, is_secret_env_name, run_shell, run_shell_interruptible, shell_danger,
-    shell_tool_entries, shell_tool_entries_with_interrupt,
+    EnforcementCollector, JobManager, SandboxLauncher, is_secret_env_name, run_shell,
+    run_shell_interruptible, run_shell_isolated, shell_danger, shell_tool_entries,
+    shell_tool_entries_sandboxed, shell_tool_entries_with_interrupt,
 };
 pub use tool_search::{
     CatalogEntry, DeferredConfig, TOOL_CALL_NAME, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME,

@@ -142,6 +142,38 @@ impl VerifyAdapter {
     }
 }
 
+/// Issue #40: map validated configuration entries (loaded and rejected at parse time
+/// by `FabricGateAdapterConfig::validate`) to exec adapters. The mapping is total: a
+/// kind outside the known set — only reachable from hand-built configs — becomes an
+/// invariant with no path rules, which fails closed as a gate check instead of being
+/// silently skipped. Zero-valued limits become `None` (adapter defaults).
+pub fn gate_adapters_from_config(
+    list: &[ariadne_core::FabricGateAdapterConfig],
+) -> Vec<VerifyAdapter> {
+    list.iter()
+        .map(|a| {
+            let timeout_secs = (a.timeout_secs > 0).then_some(a.timeout_secs);
+            let max_output_bytes = (a.max_output_bytes > 0).then_some(a.max_output_bytes);
+            match a.kind.trim() {
+                "build" => VerifyAdapter::Build {
+                    command: a.command.clone(),
+                    timeout_secs,
+                    max_output_bytes,
+                },
+                "test" => VerifyAdapter::Test {
+                    command: a.command.clone(),
+                    timeout_secs,
+                    max_output_bytes,
+                },
+                _ => VerifyAdapter::Invariant {
+                    must_exist: a.must_exist.iter().map(PathBuf::from).collect(),
+                    must_not_exist: a.must_not_exist.iter().map(PathBuf::from).collect(),
+                },
+            }
+        })
+        .collect()
+}
+
 /// Everything an adapter may inspect about the node being committed.
 pub struct GateContext<'a> {
     pub workspace: &'a Path,

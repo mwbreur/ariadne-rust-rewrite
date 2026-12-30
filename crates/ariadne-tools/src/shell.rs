@@ -237,6 +237,38 @@ pub fn run_shell_interruptible(
     timeout: Duration,
     interrupt: Option<&AtomicBool>,
 ) -> Result<Value, String> {
+    run_shell_isolated(cmd, timeout, interrupt, None)
+}
+
+/// Issue #39: sandbox-aware launch hook for ordinary shell execution. Defined here
+/// (ariadne-tools owns the terminal path) and implemented by `ariadne_exec`, so the
+/// kernel isolation can be injected without a dependency cycle. A launcher decorates
+/// the child `Command` *before* spawn; every existing guarantee — timeout,
+/// cancellation, process-tree kill, output caps, secret-env filtering — still applies
+/// because spawning happens here either way.
+pub trait SandboxLauncher: Send + Sync {
+    /// Prepare `cmd` for a sandboxed spawn. `Err(reason)` refuses the spawn; callers
+    /// must surface the refusal and never fall back to an unsandboxed child.
+    fn prepare(&self, cmd: &mut Command) -> Result<Box<dyn EnforcementCollector>, String>;
+}
+
+/// Collects what the sandbox actually enforced for one spawned child — kernel
+/// reality, not intent. Non-blocking: `None` until the child has exec'd (or when no
+/// report is available), so background jobs can poll honestly.
+pub trait EnforcementCollector: Send + Sync {
+    fn summary(&self) -> Option<String>;
+}
+
+/// [`run_shell_interruptible`] plus an optional [`SandboxLauncher`] applied to the
+/// child command before spawn (issue #39). When a launcher is set and preparation
+/// fails, the call is refused fail-closed; on success the returned object carries a
+/// `"sandbox"` key with the enforcement summary.
+pub fn run_shell_isolated(
+    cmd: &str,
+    timeout: Duration,
+    interrupt: Option<&AtomicBool>,
+    launcher: Option<&dyn SandboxLauncher>,
+) -> Result<Value, String> {
     if cmd.trim().is_empty() {
         return Err("command is required".to_owned());
     }
@@ -254,6 +286,12 @@ pub fn run_shell_interruptible(
         }
     }
 
+    // Issue #39: the launcher decorates the command before spawn; the caps,
+    // timeout, tree-kill and secret-filtering machinery below are untouched.
+    let collector = match launcher {
+        Some(l) => Some(l.prepare(&mut proc).map_err(|e| format!("refused: {e}"))?),
+        None => None,
+    };
     let started = Instant::now();
     let mut child = proc
         .spawn()
@@ -321,6 +359,14 @@ pub fn run_shell_interruptible(
     {
         m.insert("hint".to_owned(), json!(hint));
     }
+    if let Some(c) = collector.as_ref()
+        && let Some(m) = obj.as_object_mut()
+    {
+        m.insert(
+            "sandbox".to_owned(),
+            json!(c.summary().unwrap_or_else(|| "enforcement report unavailable".to_owned())),
+        );
+    }
     Ok(obj)
 }
 
@@ -332,6 +378,12 @@ struct BackgroundJob {
     err_buf: Captured,
     started: Instant,
     exit_code: Option<i32>,
+    collector: Option<Box<dyn EnforcementCollector>>,
+    /// Drain threads for stdout/stderr. The child can be reaped *before* these
+    /// finish copying — completion must join them (bounded) before snapshotting,
+    /// or consumers observe `running:false` with missing/partial output.
+    readers: Vec<thread::JoinHandle<()>>,
+    drained: bool,
 }
 
 /// Manages background shell processes started via `run_terminal` (`background: true`).
@@ -339,11 +391,19 @@ struct BackgroundJob {
 pub struct JobManager {
     jobs: Arc<Mutex<BTreeMap<String, BackgroundJob>>>,
     next_id: Arc<AtomicU64>,
+    launcher: Option<Arc<dyn SandboxLauncher>>,
 }
 
 impl JobManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Issue #39: background jobs run under the same sandbox policy as foreground
+    /// commands; one shared launcher keeps both paths honest.
+    pub fn with_launcher(mut self, launcher: Option<Arc<dyn SandboxLauncher>>) -> Self {
+        self.launcher = launcher;
+        self
     }
 
     pub fn start(&self, cmd: &str) -> Result<Value, String> {
@@ -364,17 +424,24 @@ impl JobManager {
                 proc.env_remove(&k);
             }
         }
+        // Issue #39: same launcher, same fail-closed refusal — a background job can
+        // never silently fall back to an unsandboxed spawn.
+        let collector = match &self.launcher {
+            Some(l) => Some(l.prepare(&mut proc).map_err(|e| format!("refused: {e}"))?),
+            None => None,
+        };
         let mut child = proc
             .spawn()
             .map_err(|e| format!("failed to spawn background command: {e}"))?;
         let pid = child.id();
         let out_buf: Captured = Arc::new(Mutex::new((Vec::new(), false)));
         let err_buf: Captured = Arc::new(Mutex::new((Vec::new(), false)));
+        let mut readers: Vec<thread::JoinHandle<()>> = Vec::new();
         if let Some(s) = child.stdout.take() {
-            let _ = drain_into(s, Arc::clone(&out_buf));
+            readers.push(drain_into(s, Arc::clone(&out_buf)));
         }
         if let Some(s) = child.stderr.take() {
-            let _ = drain_into(s, Arc::clone(&err_buf));
+            readers.push(drain_into(s, Arc::clone(&err_buf)));
         }
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let id = format!("job-{seq}");
@@ -389,6 +456,9 @@ impl JobManager {
                 err_buf,
                 started: Instant::now(),
                 exit_code: None,
+                collector,
+                readers,
+                drained: false,
             },
         );
         Ok(json!({ "job_id": id, "pid": pid, "status": "running" }))
@@ -424,9 +494,25 @@ impl JobManager {
         {
             job.exit_code = Some(st.code().unwrap_or(-1));
         }
+        // Reaped != fully captured: join the drain threads (bounded, same pattern as
+        // the foreground path) before snapshotting, so a finished job never reports
+        // `running:false` with output still in flight. Grandchildren holding the pipes
+        // past the deadline degrade to a partial snapshot exactly like foreground.
+        if job.exit_code.is_some() && !job.drained {
+            job.drained = true;
+            let drain_deadline = Instant::now() + Duration::from_millis(500);
+            for h in std::mem::take(&mut job.readers) {
+                while !h.is_finished() && Instant::now() < drain_deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                if h.is_finished() {
+                    let _ = h.join();
+                }
+            }
+        }
         let (raw_out, out_trunc) = snapshot(&job.out_buf);
         let (raw_err, err_trunc) = snapshot(&job.err_buf);
-        Ok(json!({
+        let mut obj = json!({
             "job_id": job_id,
             "running": job.exit_code.is_none(),
             "exit_code": job.exit_code,
@@ -435,7 +521,13 @@ impl JobManager {
             "stderr": strip_ansi(&raw_err),
             "stdout_truncated": out_trunc,
             "stderr_truncated": err_trunc,
-        }))
+        });
+        if let Some(c) = job.collector.as_ref()
+            && let Some(m) = obj.as_object_mut()
+        {
+            m.insert("sandbox".to_owned(), json!(c.summary()));
+        }
+        Ok(obj)
     }
 
     pub fn stop(&self, job_id: &str) -> Result<Value, String> {
@@ -458,25 +550,47 @@ impl JobManager {
 }
 
 pub fn shell_tool_entries() -> Vec<ToolEntry> {
-    shell_tool_entries_opt(None)
+    shell_tool_entries_full(None, None)
 }
 
 pub fn shell_tool_entries_with_interrupt(interrupt: Arc<AtomicBool>) -> Vec<ToolEntry> {
-    shell_tool_entries_opt(Some(interrupt))
+    shell_tool_entries_full(Some(interrupt), None)
 }
 
-fn shell_tool_entries_opt(interrupt: Option<Arc<AtomicBool>>) -> Vec<ToolEntry> {
+/// Issue #39: `run_terminal` (foreground and background) entries whose spawns go
+/// through `launcher` when set. `None` keeps the documented Full-profile behavior:
+/// commands run exactly as before, with no kernel isolation by configuration.
+pub fn shell_tool_entries_sandboxed(
+    interrupt: Option<Arc<AtomicBool>>,
+    launcher: Option<Arc<dyn SandboxLauncher>>,
+) -> Vec<ToolEntry> {
+    shell_tool_entries_full(interrupt, launcher)
+}
+
+fn shell_tool_entries_full(
+    interrupt: Option<Arc<AtomicBool>>,
+    launcher: Option<Arc<dyn SandboxLauncher>>,
+) -> Vec<ToolEntry> {
     let shell_name = if cfg!(windows) { "cmd.exe" } else { "sh" };
-    let jobs = JobManager::new();
+    let jobs = JobManager::new().with_launcher(launcher.clone());
     let jobs_start = jobs.clone();
+    let launcher_fg = launcher;
     vec![
         ToolEntry {
             name: "run_terminal".to_owned(),
             toolset: "shell".to_owned(),
-            description: format!(
+            description: {
+                let mut d = format!(
                 "Run a command through {shell_name} and return exit code, stdout, and stderr (ANSI-stripped, secrets stripped, capped at {} KiB). Set background=true to run asynchronously and manage with the 'job' tool.",
                 OUTPUT_CAP_BYTES / 1024
-            ),
+                );
+                if launcher_fg.is_some() {
+                    d.push_str(
+                        " Commands run under the configured OS sandbox; each result reports what was actually enforced.",
+                    );
+                }
+                d
+            },
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -500,10 +614,11 @@ fn shell_tool_entries_opt(interrupt: Option<Arc<AtomicBool>>) -> Vec<ToolEntry> 
                     .and_then(Value::as_u64)
                     .unwrap_or(DEFAULT_TIMEOUT_MS)
                     .clamp(100, MAX_TIMEOUT_MS);
-                let res = run_shell_interruptible(
+                let res = run_shell_isolated(
                     cmd,
                     Duration::from_millis(timeout_ms),
                     interrupt.as_deref(),
+                    launcher_fg.as_deref(),
                 )?;
                 Ok(res.to_string())
             })),

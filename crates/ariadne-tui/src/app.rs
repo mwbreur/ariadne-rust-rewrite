@@ -14,15 +14,15 @@ use ariadne_core::{AriadneHome, Config};
 use ariadne_cron::JobStore;
 use ariadne_desktop::{DesktopClient, TcpProxyClient};
 use ariadne_exec::{
-    CapabilityGrant, CoordinatorOptions, ExecutionCoordinator, grants_from_config,
-    narrow_child_grants, parse_execution_profile,
+    CapabilityGrant, CoordinatorOptions, ExecutionCoordinator, ExecutionProfile, ShellSandboxLauncher,
+    grants_from_config, narrow_child_grants, parse_execution_profile, sandbox_policy_from_grants,
 };
 use ariadne_know::{Catalogue, EngineeringQuery, RuleAction, TripwireEngine, engineering_task};
 use ariadne_tools::{
-    DeferredConfig, DesktopActionBudget, MazeClient, McpClient, ToolEntry, ToolGate, ToolRegistry,
-    WebsitePolicy, desktop_tool_entries_with_budget, fs_tool_entries, maze_tool_entries,
-    mcp_tool_entries_with_cache, patch_tool_entries, shell_tool_entries_with_interrupt,
-    vision_tool_entries, web_tool_entries_with_policy,
+    DeferredConfig, DesktopActionBudget, EnforcementCollector, MazeClient, McpClient, SandboxLauncher,
+    ToolEntry, ToolGate, ToolRegistry, WebsitePolicy, desktop_tool_entries_with_budget,
+    fs_tool_entries, maze_tool_entries, mcp_tool_entries_with_cache, patch_tool_entries,
+    shell_tool_entries_sandboxed, vision_tool_entries, web_tool_entries_with_policy,
 };
 use serde_json::{Value, json};
 
@@ -1037,7 +1037,11 @@ pub fn build_registry_with_interrupt(
     for entry in patch_tool_entries() {
         reg.register(entry);
     }
-    for entry in shell_tool_entries_with_interrupt(interrupt) {
+    // Issue #39: ordinary run_terminal goes through the sandbox launcher when the
+    // configured profile demands isolation (fail-closed on refusal); Full/disabled
+    // keeps the documented passthrough with no kernel isolation.
+    let shell_launcher = shell_sandbox_launcher(cfg);
+    for entry in shell_tool_entries_sandboxed(Some(interrupt), shell_launcher) {
         reg.register(entry);
     }
     for entry in vision_tool_entries() {
@@ -1365,18 +1369,14 @@ pub fn build_agent(home: &AriadneHome, cfg: &Config) -> Result<(Agent, RuntimeIn
     Ok((agent, info))
 }
 
-/// Build an `ExecutionCoordinator` when `execution.fabric.enabled` is true.
-fn build_coordinator(
-    home: Option<&AriadneHome>,
+/// Issue #39: derive capability grants from validated configuration, attenuated for
+/// a delegated child toolset when one is in play. Shared by the coordinator and the
+/// ordinary-shell sandbox launcher so both paths see exactly the same policy.
+fn fabric_grants(
     cfg: &Config,
-    registry: Arc<ToolRegistry>,
-    interrupt: Arc<AtomicBool>,
+    workspace: &Path,
     child_toolsets: Option<&[String]>,
-) -> Option<Arc<ExecutionCoordinator>> {
-    if !cfg.execution.fabric.enabled {
-        return None;
-    }
-    let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+) -> Vec<CapabilityGrant> {
     let ws_str = workspace.display().to_string();
     let mut grants = if cfg.execution.fabric.grants.is_empty() {
         let mut g = vec![CapabilityGrant {
@@ -1418,11 +1418,67 @@ fn build_coordinator(
         });
         g
     } else {
-        grants_from_config(&cfg.execution.fabric.grants, &workspace)
+        grants_from_config(&cfg.execution.fabric.grants, workspace)
     };
     if let Some(allowed) = child_toolsets {
-        grants = narrow_child_grants(&grants, &[], allowed, &workspace);
+        grants = narrow_child_grants(&grants, &[], allowed, workspace);
     }
+    grants
+}
+
+/// Fail-closed stand-in used when the configured profile demands isolation this host
+/// cannot provide: every ordinary shell command is refused with the reason instead
+/// of silently running raw (issue #39 acceptance: never a silent unsandboxed path).
+struct RefusingSandboxLauncher(String);
+
+impl SandboxLauncher for RefusingSandboxLauncher {
+    fn prepare(
+        &self,
+        _cmd: &mut std::process::Command,
+    ) -> Result<Box<dyn EnforcementCollector>, String> {
+        Err(format!("sandbox unavailable: {}", self.0))
+    }
+}
+
+/// Issue #39: the sandbox launcher for ordinary `run_terminal`, derived from the same
+/// validated grants and configured profile the coordinator uses. `None` means Full
+/// profile or fabric disabled — the documented passthrough. A construction failure
+/// yields a refusing launcher so restricted profiles fail closed per command.
+fn shell_sandbox_launcher(cfg: &Config) -> Option<Arc<dyn SandboxLauncher>> {
+    if !cfg.execution.fabric.enabled {
+        return None;
+    }
+    let profile = parse_execution_profile(&cfg.execution.fabric.process_profile);
+    if matches!(profile, ExecutionProfile::Full) {
+        return None; // explicit: Full runs without kernel isolation, by configuration
+    }
+    let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let grants = fabric_grants(cfg, &workspace, None);
+    let policy = sandbox_policy_from_grants(&grants, &workspace, profile);
+    match ShellSandboxLauncher::new(policy) {
+        Ok(launcher) => Some(Arc::new(launcher)),
+        Err(reason) => {
+            eprintln!(
+                "warning: execution.fabric.process_profile demands isolation this host cannot provide — run_terminal will refuse commands: {reason}"
+            );
+            Some(Arc::new(RefusingSandboxLauncher(reason)))
+        }
+    }
+}
+
+/// Build an `ExecutionCoordinator` when `execution.fabric.enabled` is true.
+fn build_coordinator(
+    home: Option<&AriadneHome>,
+    cfg: &Config,
+    registry: Arc<ToolRegistry>,
+    interrupt: Arc<AtomicBool>,
+    child_toolsets: Option<&[String]>,
+) -> Option<Arc<ExecutionCoordinator>> {
+    if !cfg.execution.fabric.enabled {
+        return None;
+    }
+    let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let grants = fabric_grants(cfg, &workspace, child_toolsets);
 
     let journal_dir = if !cfg.execution.fabric.journal_dir.trim().is_empty() {
         Some(ariadne_core::expand_tilde(&cfg.execution.fabric.journal_dir))
@@ -1447,7 +1503,11 @@ fn build_coordinator(
             process_profile: parse_execution_profile(&cfg.execution.fabric.process_profile),
             grants,
             external_cancels: vec![interrupt],
-            verify_adapters: Vec::new(),
+            // Issue #40: configured, load-validated adapters reach the gate; an empty
+            // list means mutating nodes are not verified (and doctor says so).
+            verify_adapters: ariadne_exec::gate_adapters_from_config(
+                &cfg.execution.fabric.commit_gate_adapters,
+            ),
         },
     )))
 }

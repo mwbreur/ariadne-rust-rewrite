@@ -637,49 +637,51 @@ mod linux {
         }
     }
 
-    /// Spawn `program` behind the kernel isolation `policy` demands.
-    pub fn spawn_sandboxed(
-        program: &str,
-        args: &[&str],
-        cwd: &Path,
-        policy: &SandboxPolicy,
-    ) -> Result<SandboxedProcess, SandboxError> {
-        let full = matches!(policy.profile, ExecutionProfile::Full);
+    /// Parent/child half of the enforcement report pipe. The child's CLOEXEC copy
+    /// vanishes at execve; the parent keeps both ends until it has read (or handed
+    /// the pipe to a [`PipeCollector`] for the launcher path).
+    struct EnforcementPipe {
+        read_fd: libc::c_int,
+        write_fd: libc::c_int,
+    }
 
+    /// Issue #39 (Wave 8.1 refactor): apply the kernel isolation `policy` demands to
+    /// an arbitrary command — program, args, cwd and env are the caller's concern.
+    /// Returns the parent end of the enforcement pipe for non-Full profiles, or
+    /// `None` for Full (no pipe, no pre_exec, env untouched: exactly the historical
+    /// spawn behavior). The capability check happens here, before any pipe or fork.
+    fn attach_sandbox(
+        cmd: &mut std::process::Command,
+        policy: &SandboxPolicy,
+    ) -> Result<Option<EnforcementPipe>, SandboxError> {
         // Issue #42: user-visible capability check BEFORE any pipe or spawn — a
         // profile requiring seccomp on an architecture without a verified table
         // is refused here with the reason, never silently downgraded.
         if let Some(reason) = capability_refusal(std::env::consts::ARCH, policy.profile) {
             return Err(SandboxError::Refused { reason });
         }
+        if matches!(policy.profile, ExecutionProfile::Full) {
+            return Ok(None); // explicit passthrough: no isolation demanded
+        }
 
         // Enforcement pipe (CLOEXEC: vanishes in the child at execve, giving
-        // the parent EOF as the readiness signal). Full profile skips it.
+        // the parent EOF as the readiness signal).
         let mut fds = [-1i32; 2];
-        let use_pipe = !full;
-        if use_pipe && unsafe { libc::pipe2(fds.as_mut_ptr(), O_CLOEXEC_LINUX) } != 0 {
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), O_CLOEXEC_LINUX) } != 0 {
             return Err(SandboxError::Spawn(std::io::Error::last_os_error()));
         }
         let (read_fd, write_fd) = (fds[0], fds[1]);
 
-        let mut cmd = std::process::Command::new(program);
-        cmd.args(args);
-        cmd.current_dir(cwd);
         // Env strip for Restricted/Sandboxed: nothing reaches the child except
         // hygiene-filtered vars. Full keeps the parent environment untouched.
-        if !full {
-            cmd.env_clear();
-            for (k, v) in filtered_child_env(&policy.env_allow) {
-                cmd.env(&k, &v);
-            }
+        cmd.env_clear();
+        for (k, v) in filtered_child_env(&policy.env_allow) {
+            cmd.env(&k, &v);
         }
 
         let child_policy = policy.clone();
         unsafe {
             cmd.pre_exec(move || {
-                if full {
-                    return Ok(()); // no isolation demanded: behave exactly as before
-                }
                 let mut report = SandboxEnforcement::default();
                 let mut fatal: Option<String> = None;
                 let fail_closed = child_policy.fail_closed;
@@ -742,31 +744,211 @@ mod linux {
                 Ok(())
             });
         }
+        Ok(Some(EnforcementPipe { read_fd, write_fd }))
+    }
+
+    /// Issue #39: wire [`attach_sandbox`] for the tools-side launcher and hand back a
+    /// non-blocking enforcement collector. Full-profile policies pass through with an
+    /// honest "not applied" summary.
+    pub fn attach_launcher(
+        cmd: &mut std::process::Command,
+        policy: &SandboxPolicy,
+    ) -> Result<Box<dyn ariadne_tools::shell::EnforcementCollector>, SandboxError> {
+        match attach_sandbox(cmd, policy)? {
+            None => Ok(Box::new(super::PassthroughCollector)),
+            Some(pipe) => Ok(Box::new(PipeCollector::new(pipe))),
+        }
+    }
+
+    enum PipeState {
+        Pending,
+        Cached(String),
+        Done,
+    }
+
+    /// Parent-side holder of one enforcement pipe for the launcher path. Non-blocking
+    /// by design: the first [`PipeCollector::summary`] call closes our write end
+    /// (arming EOF), drains whatever arrived and parses the report once the child has
+    /// exec'd; before that it honestly returns `None` so background-job polling never
+    /// blocks.
+    struct PipeCollector {
+        inner: std::sync::Mutex<PipeInner>,
+    }
+
+    struct PipeInner {
+        read_fd: libc::c_int,
+        write_fd: libc::c_int,
+        state: PipeState,
+    }
+
+    impl PipeCollector {
+        fn new(pipe: EnforcementPipe) -> Self {
+            // Non-blocking reads: a job queried before its child exec'd gets `None`,
+            // never a stalled caller.
+            let flags = unsafe { libc::fcntl(pipe.read_fd, libc::F_GETFL) };
+            if flags >= 0 {
+                unsafe {
+                    libc::fcntl(pipe.read_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
+            Self {
+                inner: std::sync::Mutex::new(PipeInner {
+                    read_fd: pipe.read_fd,
+                    write_fd: pipe.write_fd,
+                    state: PipeState::Pending,
+                }),
+            }
+        }
+
+    }
+
+    impl ariadne_tools::shell::EnforcementCollector for PipeCollector {
+        fn summary(&self) -> Option<String> {
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if let PipeState::Cached(s) = &inner.state {
+                return Some(s.clone());
+            }
+            if matches!(inner.state, PipeState::Done) {
+                return None;
+            }
+            // Drop our write end once: EOF — the readiness signal — only arrives
+            // when every writer is gone. The child's CLOEXEC copy vanishes at exec
+            // (or at exit when it refuses); this one here. `write_fd >= 0` is the
+            // single-close guard.
+            if inner.write_fd >= 0 {
+                unsafe {
+                    libc::close(inner.write_fd);
+                }
+                inner.write_fd = -1;
+            }
+            let mut raw: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 512];
+            let mut eof = false;
+            loop {
+                let n = unsafe {
+                    libc::read(inner.read_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                };
+                if n > 0 {
+                    raw.extend_from_slice(&buf[..n as usize]);
+                } else if n == 0 {
+                    eof = true;
+                    break;
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break; // EAGAIN & friends: nothing arrived yet
+                }
+            }
+            if raw.is_empty() && !eof {
+                return None; // child has not reported yet — retry later
+            }
+            match serde_json::from_slice::<WireReport>(&raw) {
+                Ok(report) => {
+                    let summary = if report.ok {
+                        format_enforcement(&report.enforcement)
+                    } else {
+                        format!(
+                            "REFUSED by sandbox: {}",
+                            report.error.unwrap_or_else(|| "unknown refusal".to_owned())
+                        )
+                    };
+                    unsafe {
+                        libc::close(inner.read_fd);
+                    }
+                    inner.read_fd = -1;
+                    inner.state = PipeState::Cached(summary.clone());
+                    Some(summary)
+                }
+                Err(_) => {
+                    unsafe {
+                        libc::close(inner.read_fd);
+                    }
+                    inner.read_fd = -1;
+                    inner.state = PipeState::Done;
+                    None
+                }
+            }
+        }
+    }
+
+    impl Drop for PipeCollector {
+        fn drop(&mut self) {
+            let inner = self.inner.get_mut().unwrap_or_else(|p| p.into_inner());
+            if inner.read_fd >= 0 {
+                unsafe {
+                    libc::close(inner.read_fd);
+                }
+                inner.read_fd = -1;
+            }
+            if inner.write_fd >= 0 {
+                unsafe {
+                    libc::close(inner.write_fd);
+                }
+                inner.write_fd = -1;
+            }
+        }
+    }
+
+    fn format_enforcement(e: &SandboxEnforcement) -> String {
+        let rlimits = if e.rlimits_applied.is_empty() {
+            "none".to_owned()
+        } else {
+            e.rlimits_applied.join("; ")
+        };
+        format!(
+            "namespaces={} uid_map={} mount_private={} netns_isolated={} no_new_privs={} \
+             landlock={} seccomp={}({}) rlimits=[{}] env_stripped={}",
+            e.namespaces,
+            e.uid_gid_mapped,
+            e.mount_private,
+            e.network_isolated,
+            e.no_new_privs,
+            e.landlock,
+            e.seccomp,
+            e.seccomp_table,
+            rlimits,
+            e.env_stripped
+        )
+    }
+
+    /// Spawn `program` behind the kernel isolation `policy` demands. Behavior is
+    /// unchanged by the Wave 8.1 refactor: the isolation wiring lives in
+    /// [`attach_sandbox`] so the ordinary shell launcher can reuse it (#39).
+    pub fn spawn_sandboxed(
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+        policy: &SandboxPolicy,
+    ) -> Result<SandboxedProcess, SandboxError> {
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args);
+        cmd.current_dir(cwd);
+        let pipe = attach_sandbox(&mut cmd, policy)?;
 
         let mut child = cmd.spawn().map_err(|e| {
-            if use_pipe {
+            if let Some(p) = &pipe {
                 unsafe {
-                    libc::close(read_fd);
-                    libc::close(write_fd);
+                    libc::close(p.read_fd);
+                    libc::close(p.write_fd);
                 }
             }
             SandboxError::Spawn(e)
         })?;
 
-        if full {
+        let Some(pipe) = pipe else {
             return Ok(SandboxedProcess {
                 child,
                 enforcement: SandboxEnforcement::default(),
             });
-        }
+        };
 
         // Drop the parent's own write end *now*: EOF — the readiness signal —
         // only arrives when every writer is gone. The child's CLOEXEC copy
         // vanishes at exec (or at exit when it refuses); this one vanishes here.
-        if use_pipe {
-            unsafe {
-                libc::close(write_fd);
-            }
+        unsafe {
+            libc::close(pipe.write_fd);
         }
 
         // Read the enforcement report to EOF (the child execs with its CLOEXEC
@@ -774,8 +956,9 @@ mod linux {
         let mut raw: Vec<u8> = Vec::new();
         let mut buf = [0u8; 512];
         loop {
-            let n =
-                unsafe { libc::read(read_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            let n = unsafe {
+                libc::read(pipe.read_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+            };
             if n > 0 {
                 raw.extend_from_slice(&buf[..n as usize]);
             } else if n == 0 {
@@ -789,7 +972,7 @@ mod linux {
             }
         }
         unsafe {
-            libc::close(read_fd);
+            libc::close(pipe.read_fd);
         }
 
         let report: WireReport = serde_json::from_slice(&raw).map_err(|_| {
@@ -855,6 +1038,104 @@ mod platform_refusal {
 pub use linux::spawn_sandboxed;
 #[cfg(not(target_os = "linux"))]
 pub use platform_refusal::spawn_sandboxed;
+// ---------------------------------------------------------------------------
+// Issue #39: sandbox-aware launcher for the ordinary `run_terminal` path.
+// ---------------------------------------------------------------------------
+
+/// Full-profile launcher result: isolation is not applied, by explicit configuration.
+struct PassthroughCollector;
+
+impl ariadne_tools::shell::EnforcementCollector for PassthroughCollector {
+    fn summary(&self) -> Option<String> {
+        Some("full profile — isolation not applied (by configuration)".to_owned())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn os_name() -> &'static str {
+    if cfg!(target_os = "android") {
+        "android"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "this platform"
+    }
+}
+
+/// Why `profile` cannot be enforced on this host, or `None` when it can. Pure
+/// decision, unit-testable on any host; mirrors what [`spawn_sandboxed`] enforces
+/// and lets callers refuse closed at wiring time (issue #42 pattern).
+pub fn platform_refusal_reason(profile: ExecutionProfile) -> Option<String> {
+    if matches!(profile, ExecutionProfile::Full) {
+        return None; // explicit passthrough, every platform
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::capability_refusal(std::env::consts::ARCH, profile)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = profile;
+        Some(format!(
+            "sandbox unavailable on {os} for profile '{p}'",
+            os = os_name(),
+            p = profile.as_str()
+        ))
+    }
+}
+
+/// Issue #39: the sandbox launcher the application wires into ordinary
+/// `run_terminal` execution (foreground and background jobs share one instance).
+/// Constructing it refuses closed when the platform or architecture cannot provide
+/// what `policy.profile` demands, so a caller learns the reason before any command
+/// runs instead of discovering it per spawn.
+pub struct ShellSandboxLauncher {
+    policy: SandboxPolicy,
+}
+
+impl ShellSandboxLauncher {
+    pub fn new(policy: SandboxPolicy) -> Result<Self, String> {
+        if let Some(reason) = platform_refusal_reason(policy.profile) {
+            return Err(reason);
+        }
+        Ok(Self { policy })
+    }
+
+    /// The isolation this launcher applies at prepare time.
+    pub fn policy(&self) -> &SandboxPolicy {
+        &self.policy
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ariadne_tools::shell::SandboxLauncher for ShellSandboxLauncher {
+    fn prepare(
+        &self,
+        cmd: &mut std::process::Command,
+    ) -> Result<Box<dyn ariadne_tools::shell::EnforcementCollector>, String> {
+        linux::attach_launcher(cmd, &self.policy).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl ariadne_tools::shell::SandboxLauncher for ShellSandboxLauncher {
+    fn prepare(
+        &self,
+        _cmd: &mut std::process::Command,
+    ) -> Result<Box<dyn ariadne_tools::shell::EnforcementCollector>, String> {
+        // Mirrors [`spawn_sandboxed`] on these platforms: Full passes through
+        // (nothing to isolate), everything else is refused with the reason. The
+        // application wiring never constructs a non-Full launcher here — it refuses
+        // closed at construction time instead.
+        if matches!(self.policy.profile, ExecutionProfile::Full) {
+            return Ok(Box::new(PassthroughCollector));
+        }
+        Err(platform_refusal_reason(self.policy.profile)
+            .unwrap_or_else(|| "sandbox unavailable".to_owned()))
+    }
+}
 
 /// What this build can actually enforce on this machine (issue #42/#44
 /// diagnostics). Plain data for doctor/launcher surfacing.
