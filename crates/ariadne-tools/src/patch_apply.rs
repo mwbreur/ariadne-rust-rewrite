@@ -1,9 +1,17 @@
 //! Multi-file V4A-style `apply_patch` tool with staged, rollback-safe commits.
 //!
 //! Validates and backs up every touched file in memory, stages all replacement
-//! temp files first, commits writes before deletes, and rolls back in reverse
-//! order on failure (reporting an explicit partial-rollback error if any restore
-//! step itself fails).
+//! temp files first (without creating missing parent directories), verifies
+//! Update/Delete targets still match the bytes read during planning, commits
+//! writes before deletes, and rolls back in reverse order on failure
+//! (reporting an explicit partial-rollback error if any restore step or Windows
+//! backup restoration itself fails).
+//!
+//! Note on concurrency: Update and Delete verify exact original bytes right
+//! before the commit syscall, aborting and rolling back earlier commits on any
+//! mismatch. Because POSIX and standard Win32 do not offer an atomic
+//! content-conditional rename/unlink syscall, a very narrow TOCTOU window
+//! remains between the final read-compare check and the OS rename/remove call.
 //!
 //! Supported format:
 //! ```text
@@ -28,7 +36,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
-use crate::{DEFAULT_READ_CAP_BYTES, ToolEntry, validate_path_text, write_file_atomic};
+use crate::{DEFAULT_READ_CAP_BYTES, ToolEntry, validate_path_text};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Hunk {
@@ -43,7 +51,10 @@ enum PatchOp {
 }
 
 fn parse_patch(text: &str) -> Result<Vec<PatchOp>, String> {
-    let raw_lines: Vec<&str> = text.lines().map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let raw_lines: Vec<&str> = text
+        .lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
     let Some(start) = raw_lines.iter().position(|l| l.trim() == "*** Begin Patch") else {
         return Err("missing '*** Begin Patch' header".to_owned());
     };
@@ -70,9 +81,9 @@ fn parse_patch(text: &str) -> Result<Vec<PatchOp>, String> {
             let mut body_lines = Vec::new();
             while i < end && !raw_lines[i].starts_with("*** ") {
                 let l = raw_lines[i];
-                let content = l.strip_prefix('+').ok_or_else(|| {
-                    format!("Add File '{path}': expected '+' line, got '{l}'")
-                })?;
+                let content = l
+                    .strip_prefix('+')
+                    .ok_or_else(|| format!("Add File '{path}': expected '+' line, got '{l}'"))?;
                 body_lines.push(content);
                 i += 1;
             }
@@ -134,7 +145,11 @@ fn parse_patch(text: &str) -> Result<Vec<PatchOp>, String> {
 }
 
 fn apply_hunks(path: &str, original: &str, hunks: &[Hunk]) -> Result<String, String> {
-    let nl = if original.contains("\r\n") { "\r\n" } else { "\n" };
+    let nl = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let had_trailing_nl = original.ends_with('\n');
     let mut file_lines: Vec<String> = original
         .lines()
@@ -199,12 +214,39 @@ fn find_subslice(haystack: &[String], needle: &[&str], from: usize) -> Option<us
     None
 }
 
+enum CommitPrecondition<'a> {
+    MustNotExist,
+    MustMatchBytes(&'a [u8]),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReplaceFailure {
+    /// Destination is intact (either untouched or restored from backup).
+    Clean(String),
+    /// Windows two-step replacement moved `dest` to `backup_path`, failed to
+    /// install `staged`, AND failed to move `backup_path` back to `dest`.
+    /// `backup_path` is left on disk as recovery material.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    BackupRestoreFailed {
+        dest: PathBuf,
+        backup_path: PathBuf,
+        replace_err: String,
+        restore_err: String,
+    },
+}
+
 trait PatchFs {
     fn exists(&self, path: &Path) -> bool;
     fn is_file(&self, path: &Path) -> bool;
     fn read_bytes(&self, path: &Path) -> Result<Vec<u8>, String>;
     fn stage_write(&self, dest: &Path, bytes: &[u8]) -> Result<PathBuf, String>;
-    fn commit_staged(&self, staged: &Path, dest: &Path, must_not_exist: bool) -> Result<(), String>;
+    fn commit_staged(
+        &self,
+        staged: &Path,
+        dest: &Path,
+        precondition: CommitPrecondition<'_>,
+    ) -> Result<(), ReplaceFailure>;
+    fn delete_target(&self, path: &Path, expected_bytes: &[u8]) -> Result<(), String>;
     fn remove_file(&self, path: &Path) -> Result<(), String>;
     fn restore_bytes(&self, path: &Path, bytes: &[u8]) -> Result<(), String>;
 }
@@ -214,10 +256,7 @@ struct RealPatchFs;
 fn unique_tmp_path(dest: &Path, tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let name = dest
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("patch");
+    let name = dest.file_name().and_then(|s| s.to_str()).unwrap_or("patch");
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -225,30 +264,119 @@ fn unique_tmp_path(dest: &Path, tag: &str) -> PathBuf {
     parent.join(format!(".{name}.{tag}.{}.{seq}.tmp", std::process::id()))
 }
 
-fn replace_file_atomic(staged: &Path, dest: &Path) -> Result<(), String> {
+#[cfg(any(windows, test))]
+fn replace_via_backup_with<FExists, FRename, FRemove>(
+    staged: &Path,
+    dest: &Path,
+    bak: &Path,
+    exists_fn: FExists,
+    mut rename_fn: FRename,
+    mut remove_fn: FRemove,
+) -> Result<(), ReplaceFailure>
+where
+    FExists: FnOnce(&Path) -> bool,
+    FRename: FnMut(&Path, &Path) -> std::io::Result<()>,
+    FRemove: FnMut(&Path) -> std::io::Result<()>,
+{
+    if !exists_fn(dest) {
+        return rename_fn(staged, dest).map_err(|e| {
+            ReplaceFailure::Clean(format!("rename failed for '{}': {e}", dest.display()))
+        });
+    }
+    rename_fn(dest, bak).map_err(|e| {
+        ReplaceFailure::Clean(format!(
+            "backup rename failed for '{}': {e}",
+            dest.display()
+        ))
+    })?;
+    match rename_fn(staged, dest) {
+        Ok(()) => {
+            let _ = remove_fn(bak);
+            Ok(())
+        }
+        Err(replace_err) => match rename_fn(bak, dest) {
+            Ok(()) => Err(ReplaceFailure::Clean(format!(
+                "replace rename failed for '{}': {replace_err} (original restored from backup)",
+                dest.display()
+            ))),
+            Err(restore_err) => Err(ReplaceFailure::BackupRestoreFailed {
+                dest: dest.to_path_buf(),
+                backup_path: bak.to_path_buf(),
+                replace_err: replace_err.to_string(),
+                restore_err: restore_err.to_string(),
+            }),
+        },
+    }
+}
+
+fn replace_file_atomic(staged: &Path, dest: &Path) -> Result<(), ReplaceFailure> {
     #[cfg(unix)]
     {
-        fs::rename(staged, dest).map_err(|e| format!("rename failed for '{}': {e}", dest.display()))
+        fs::rename(staged, dest).map_err(|e| {
+            ReplaceFailure::Clean(format!("rename failed for '{}': {e}", dest.display()))
+        })
     }
     #[cfg(windows)]
     {
-        if !dest.exists() {
-            return fs::rename(staged, dest)
-                .map_err(|e| format!("rename failed for '{}': {e}", dest.display()));
-        }
         let bak = unique_tmp_path(dest, "ariadne-bak");
-        fs::rename(dest, &bak)
-            .map_err(|e| format!("backup rename failed for '{}': {e}", dest.display()))?;
-        match fs::rename(staged, dest) {
-            Ok(()) => {
-                let _ = fs::remove_file(&bak);
-                Ok(())
-            }
-            Err(e) => {
-                let _ = fs::rename(&bak, dest);
-                Err(format!("replace rename failed for '{}': {e}", dest.display()))
-            }
+        replace_via_backup_with(
+            staged,
+            dest,
+            &bak,
+            |p| p.exists(),
+            |a, b| fs::rename(a, b),
+            |p| fs::remove_file(p),
+        )
+    }
+}
+
+fn finish_restore_replace(tmp: &Path, res: Result<(), ReplaceFailure>) -> Result<(), String> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(ReplaceFailure::Clean(e)) => {
+            let _ = fs::remove_file(tmp);
+            Err(e)
         }
+        Err(ReplaceFailure::BackupRestoreFailed {
+            dest,
+            backup_path,
+            replace_err,
+            restore_err,
+        }) => Err(format!(
+            "replace rename failed for '{}': {replace_err}; backup restore failed: {restore_err}; surviving backup at '{}', staged restore bytes at '{}'",
+            dest.display(),
+            backup_path.display(),
+            tmp.display()
+        )),
+    }
+}
+
+impl RealPatchFs {
+    /// Verifies that `path` is still a regular file with exact `expected_bytes`
+    /// right before an Update overwrite or Delete unlink. Note: standard POSIX
+    /// and Win32 filesystems do not provide an atomic content-conditional
+    /// rename/unlink, so a narrow TOCTOU window remains between this check and
+    /// the subsequent OS operation.
+    fn verify_unchanged(
+        &self,
+        path: &Path,
+        expected_bytes: &[u8],
+        action: &str,
+    ) -> Result<(), String> {
+        if !self.is_file(path) {
+            return Err(format!(
+                "target '{}' disappeared or is no longer a regular file before {action}",
+                path.display()
+            ));
+        }
+        let current = self.read_bytes(path)?;
+        if current.as_slice() != expected_bytes {
+            return Err(format!(
+                "target '{}' changed concurrently since planning (refusing to {action})",
+                path.display()
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -274,9 +402,12 @@ impl PatchFs for RealPatchFs {
     }
 
     fn stage_write(&self, dest: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
-        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("mkdir '{}': {e}", parent.display()))?;
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !parent.is_dir() {
+            return Err(format!("parent directory missing: {}", parent.display()));
         }
         let tmp = unique_tmp_path(dest, "ariadne-stage");
         let write_res = (|| -> std::io::Result<()> {
@@ -293,37 +424,57 @@ impl PatchFs for RealPatchFs {
         Ok(tmp)
     }
 
-    fn commit_staged(&self, staged: &Path, dest: &Path, must_not_exist: bool) -> Result<(), String> {
-        if must_not_exist {
-            #[cfg(unix)]
-            {
-                fs::hard_link(staged, dest).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::AlreadyExists {
-                        format!(
+    fn commit_staged(
+        &self,
+        staged: &Path,
+        dest: &Path,
+        precondition: CommitPrecondition<'_>,
+    ) -> Result<(), ReplaceFailure> {
+        match precondition {
+            CommitPrecondition::MustNotExist => {
+                #[cfg(unix)]
+                {
+                    fs::hard_link(staged, dest).map_err(|e| {
+                        let msg = if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            format!(
+                                "destination '{}' appeared before Add commit (refusing to overwrite)",
+                                dest.display()
+                            )
+                        } else {
+                            format!("commit link failed for '{}': {e}", dest.display())
+                        };
+                        ReplaceFailure::Clean(msg)
+                    })?;
+                    let _ = fs::remove_file(staged);
+                    Ok(())
+                }
+                #[cfg(windows)]
+                {
+                    if dest.exists() {
+                        return Err(ReplaceFailure::Clean(format!(
                             "destination '{}' appeared before Add commit (refusing to overwrite)",
                             dest.display()
-                        )
-                    } else {
-                        format!("commit link failed for '{}': {e}", dest.display())
+                        )));
                     }
-                })?;
-                let _ = fs::remove_file(staged);
-                return Ok(());
-            }
-            #[cfg(windows)]
-            {
-                if dest.exists() {
-                    return Err(format!(
-                        "destination '{}' appeared before Add commit (refusing to overwrite)",
-                        dest.display()
-                    ));
+                    fs::rename(staged, dest).map_err(|e| {
+                        ReplaceFailure::Clean(format!(
+                            "commit rename failed for '{}': {e}",
+                            dest.display()
+                        ))
+                    })
                 }
-                return fs::rename(staged, dest).map_err(|e| {
-                    format!("commit rename failed for '{}': {e}", dest.display())
-                });
+            }
+            CommitPrecondition::MustMatchBytes(expected) => {
+                self.verify_unchanged(dest, expected, "overwrite")
+                    .map_err(ReplaceFailure::Clean)?;
+                replace_file_atomic(staged, dest)
             }
         }
-        replace_file_atomic(staged, dest)
+    }
+
+    fn delete_target(&self, path: &Path, expected_bytes: &[u8]) -> Result<(), String> {
+        self.verify_unchanged(path, expected_bytes, "delete")?;
+        self.remove_file(path)
     }
 
     fn remove_file(&self, path: &Path) -> Result<(), String> {
@@ -331,18 +482,11 @@ impl PatchFs for RealPatchFs {
     }
 
     fn restore_bytes(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
-        let text = std::str::from_utf8(bytes);
-        match text {
-            Ok(s) => write_file_atomic(path, s),
-            Err(_) => {
-                let tmp = self.stage_write(path, bytes)?;
-                if let Err(e) = replace_file_atomic(&tmp, path) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(e);
-                }
-                Ok(())
-            }
-        }
+        // Use the platform-aware replacement path for both text and binary data.
+        // On Windows, write_file_atomic()'s plain rename cannot replace an
+        // existing destination, which is exactly what rollback must do.
+        let tmp = self.stage_write(path, bytes)?;
+        finish_restore_replace(&tmp, replace_file_atomic(&tmp, path))
     }
 }
 
@@ -390,7 +534,9 @@ fn format_rollback_error(
     rollback_failures: &[(String, String)],
 ) -> String {
     if rollback_failures.is_empty() {
-        format!("apply_patch failed during {phase} for '{path}': {err} (all prior changes rolled back)")
+        format!(
+            "apply_patch failed during {phase} for '{path}': {err} (all prior changes rolled back)"
+        )
     } else {
         let details = rollback_failures
             .iter()
@@ -418,7 +564,9 @@ fn apply_patch_with_fs(patch_text: &str, fs_impl: &dyn PatchFs) -> Result<Value,
                     return Err(format!("patch touches '{path}' more than once"));
                 }
                 if fs_impl.exists(Path::new(&path)) {
-                    return Err(format!("Add File: '{path}' already exists (use Update File)"));
+                    return Err(format!(
+                        "Add File: '{path}' already exists (use Update File)"
+                    ));
                 }
                 summary.push(format!("A {path}"));
                 writes.insert(path, (body.into_bytes(), true));
@@ -429,7 +577,9 @@ fn apply_patch_with_fs(patch_text: &str, fs_impl: &dyn PatchFs) -> Result<Value,
                 }
                 let p = Path::new(&path);
                 if !fs_impl.is_file(p) {
-                    return Err(format!("Delete File: '{path}' not found or not a regular file"));
+                    return Err(format!(
+                        "Delete File: '{path}' not found or not a regular file"
+                    ));
                 }
                 let orig = fs_impl.read_bytes(p)?;
                 backups.insert(path.clone(), orig);
@@ -477,12 +627,46 @@ fn apply_patch_with_fs(patch_text: &str, fs_impl: &dyn PatchFs) -> Result<Value,
     let mut applied_adds: Vec<String> = Vec::new();
     let mut applied_updates: Vec<String> = Vec::new();
     for (idx, sw) in staged.iter().enumerate() {
-        if let Err(err) = fs_impl.commit_staged(&sw.staged, &sw.dest, sw.must_not_exist) {
+        let precondition = if sw.must_not_exist {
+            CommitPrecondition::MustNotExist
+        } else {
+            let expected = backups.get(&sw.path).map(Vec::as_slice).unwrap_or(&[]);
+            CommitPrecondition::MustMatchBytes(expected)
+        };
+        if let Err(err) = fs_impl.commit_staged(&sw.staged, &sw.dest, precondition) {
             for rem in &staged[idx..] {
                 let _ = fs_impl.remove_file(&rem.staged);
             }
+            let (primary_err, mut extra_rb_fail) = match err {
+                ReplaceFailure::Clean(msg) => (msg, Vec::new()),
+                ReplaceFailure::BackupRestoreFailed {
+                    dest,
+                    backup_path,
+                    replace_err,
+                    restore_err,
+                } => (
+                    format!(
+                        "replace rename failed for '{}': {replace_err}",
+                        dest.display()
+                    ),
+                    vec![(
+                        sw.path.clone(),
+                        format!(
+                            "backup restore failed for '{}': {restore_err}; surviving backup at '{}'",
+                            dest.display(),
+                            backup_path.display()
+                        ),
+                    )],
+                ),
+            };
             let rb_fail = rollback_changes(fs_impl, &backups, &applied_adds, &applied_updates, &[]);
-            return Err(format_rollback_error("write-commit", &sw.path, &err, &rb_fail));
+            extra_rb_fail.extend(rb_fail);
+            return Err(format_rollback_error(
+                "write-commit",
+                &sw.path,
+                &primary_err,
+                &extra_rb_fail,
+            ));
         }
         if sw.must_not_exist {
             applied_adds.push(sw.path.clone());
@@ -494,7 +678,8 @@ fn apply_patch_with_fs(patch_text: &str, fs_impl: &dyn PatchFs) -> Result<Value,
     // Phase 4: Commit deletes only after all writes succeeded.
     let mut applied_deletes: Vec<String> = Vec::new();
     for path in &deletes {
-        if let Err(err) = fs_impl.remove_file(Path::new(path)) {
+        let expected = backups.get(path).map(Vec::as_slice).unwrap_or(&[]);
+        if let Err(err) = fs_impl.delete_target(Path::new(path), expected) {
             let rb_fail = rollback_changes(
                 fs_impl,
                 &backups,
@@ -514,8 +699,14 @@ fn apply_patch_with_fs(patch_text: &str, fs_impl: &dyn PatchFs) -> Result<Value,
     }))
 }
 
-/// Validate and stage every operation in memory and on disk first, then commit
-/// writes before deletes with reverse-order rollback on failure.
+/// Validate and stage every operation in memory and on disk first (without
+/// creating missing parent directories), verify Update/Delete targets still
+/// match the bytes read during planning, then commit writes before deletes
+/// with reverse-order rollback on failure.
+///
+/// Note: Because standard POSIX and Win32 lack an atomic content-conditional
+/// rename/unlink syscall, a narrow TOCTOU window remains between the final
+/// read-compare check and the OS rename/remove operation.
 pub fn apply_patch_text(patch_text: &str) -> Result<Value, String> {
     apply_patch_with_fs(patch_text, &RealPatchFs)
 }
@@ -587,7 +778,10 @@ mod tests {
         let res = apply_patch_text(&patch).unwrap();
         assert_eq!(res["changed"], 3);
         assert_eq!(fs::read_to_string(&fresh).unwrap(), "created\n");
-        assert_eq!(fs::read_to_string(&existing).unwrap(), "line1\nLINE_TWO\nline3\n");
+        assert_eq!(
+            fs::read_to_string(&existing).unwrap(),
+            "line1\nLINE_TWO\nline3\n"
+        );
         assert!(!doomed.exists());
 
         let _ = fs::remove_dir_all(&dir);
@@ -646,6 +840,13 @@ mod tests {
         fail_remove_on: Option<usize>,
         fail_restore_path: Option<PathBuf>,
         appear_before_add: Option<(PathBuf, Vec<u8>)>,
+        mutate_before_update: Option<(PathBuf, Vec<u8>)>,
+        mutate_before_delete: Option<(PathBuf, Vec<u8>)>,
+        /// `(target, fail_backup_restore)` — simulates Windows two-step rename
+        /// where installing `staged` fails and optionally restoring `bak` also fails.
+        windows_backup_commit_fault: Option<(PathBuf, bool)>,
+        /// Simulates Windows double-rename failure during `restore_bytes()`.
+        windows_backup_restore_fault: Option<PathBuf>,
     }
 
     struct FailingPatchFs {
@@ -653,7 +854,9 @@ mod tests {
         cfg: FaultConfig,
         stage_calls: AtomicU64,
         commit_calls: AtomicU64,
-        remove_calls: AtomicU64,
+        delete_calls: AtomicU64,
+        recorded_backup: std::sync::Mutex<Option<PathBuf>>,
+        recorded_staged_restore: std::sync::Mutex<Option<PathBuf>>,
     }
 
     impl FailingPatchFs {
@@ -663,7 +866,9 @@ mod tests {
                 cfg,
                 stage_calls: AtomicU64::new(0),
                 commit_calls: AtomicU64::new(0),
-                remove_calls: AtomicU64::new(0),
+                delete_calls: AtomicU64::new(0),
+                recorded_backup: std::sync::Mutex::new(None),
+                recorded_staged_restore: std::sync::Mutex::new(None),
             }
         }
     }
@@ -689,37 +894,106 @@ mod tests {
             &self,
             staged: &Path,
             dest: &Path,
-            must_not_exist: bool,
-        ) -> Result<(), String> {
+            precondition: CommitPrecondition<'_>,
+        ) -> Result<(), ReplaceFailure> {
             let n = self.commit_calls.fetch_add(1, Ordering::SeqCst) as usize + 1;
-            if must_not_exist
-                && let Some((ref target, ref bytes)) = self.cfg.appear_before_add
+            match precondition {
+                CommitPrecondition::MustNotExist => {
+                    if let Some((ref target, ref bytes)) = self.cfg.appear_before_add
+                        && dest == target.as_path()
+                    {
+                        fs::write(target, bytes).unwrap();
+                    }
+                }
+                CommitPrecondition::MustMatchBytes(_) => {
+                    if let Some((ref target, ref bytes)) = self.cfg.mutate_before_update
+                        && dest == target.as_path()
+                    {
+                        fs::write(target, bytes).unwrap();
+                    }
+                }
+            }
+            if self.cfg.fail_commit_on == Some(n) {
+                return Err(ReplaceFailure::Clean(format!(
+                    "injected commit failure #{n}"
+                )));
+            }
+            if let CommitPrecondition::MustMatchBytes(expected) = precondition
+                && let Some((ref target, fail_backup_restore)) =
+                    self.cfg.windows_backup_commit_fault
                 && dest == target.as_path()
+            {
+                self.inner
+                    .verify_unchanged(dest, expected, "overwrite")
+                    .map_err(ReplaceFailure::Clean)?;
+                let bak = unique_tmp_path(dest, "ariadne-bak");
+                *self.recorded_backup.lock().unwrap() = Some(bak.clone());
+                let mut rename_step = 0usize;
+                return replace_via_backup_with(
+                    staged,
+                    dest,
+                    &bak,
+                    |p| p.exists(),
+                    |a, b| {
+                        rename_step += 1;
+                        match rename_step {
+                            1 => fs::rename(a, b),
+                            2 => Err(std::io::Error::other("injected install rename failure")),
+                            3 if fail_backup_restore => Err(std::io::Error::other(
+                                "injected backup restore rename failure",
+                            )),
+                            _ => fs::rename(a, b),
+                        }
+                    },
+                    |p| fs::remove_file(p),
+                );
+            }
+            self.inner.commit_staged(staged, dest, precondition)
+        }
+        fn delete_target(&self, path: &Path, expected_bytes: &[u8]) -> Result<(), String> {
+            let n = self.delete_calls.fetch_add(1, Ordering::SeqCst) as usize + 1;
+            if let Some((ref target, ref bytes)) = self.cfg.mutate_before_delete
+                && path == target.as_path()
             {
                 fs::write(target, bytes).unwrap();
             }
-            if self.cfg.fail_commit_on == Some(n) {
-                return Err(format!("injected commit failure #{n}"));
+            if self.cfg.fail_remove_on == Some(n) {
+                return Err(format!("injected delete failure #{n}"));
             }
-            self.inner.commit_staged(staged, dest, must_not_exist)
+            self.inner.delete_target(path, expected_bytes)
         }
         fn remove_file(&self, path: &Path) -> Result<(), String> {
-            // Do not count cleanup of `.tmp` staging files toward injected delete failures.
-            let is_tmp = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e == "tmp");
-            if !is_tmp {
-                let n = self.remove_calls.fetch_add(1, Ordering::SeqCst) as usize + 1;
-                if self.cfg.fail_remove_on == Some(n) {
-                    return Err(format!("injected delete failure #{n}"));
-                }
-            }
             self.inner.remove_file(path)
         }
         fn restore_bytes(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
             if self.cfg.fail_restore_path.as_deref() == Some(path) {
                 return Err("injected restore failure".to_owned());
+            }
+            if self.cfg.windows_backup_restore_fault.as_deref() == Some(path) {
+                let tmp = self.inner.stage_write(path, bytes)?;
+                let bak = unique_tmp_path(path, "ariadne-bak");
+                *self.recorded_backup.lock().unwrap() = Some(bak.clone());
+                *self.recorded_staged_restore.lock().unwrap() = Some(tmp.clone());
+                let mut rename_step = 0usize;
+                let res = replace_via_backup_with(
+                    &tmp,
+                    path,
+                    &bak,
+                    |p| p.exists(),
+                    |a, b| {
+                        rename_step += 1;
+                        match rename_step {
+                            1 => fs::rename(a, b),
+                            2 => Err(std::io::Error::other("injected install rename failure")),
+                            3 => Err(std::io::Error::other(
+                                "injected backup restore rename failure",
+                            )),
+                            _ => fs::rename(a, b),
+                        }
+                    },
+                    |p| fs::remove_file(p),
+                );
+                return finish_restore_replace(&tmp, res);
             }
             self.inner.restore_bytes(path, bytes)
         }
@@ -732,7 +1006,16 @@ mod tests {
         })
     }
 
-    fn mixed_fixture(tag: &str) -> (std::path::PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, String) {
+    fn mixed_fixture(
+        tag: &str,
+    ) -> (
+        std::path::PathBuf,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+        String,
+    ) {
         let dir = temp_dir(tag);
         let add = dir.join("add.txt");
         let upd = dir.join("upd.txt");
@@ -878,6 +1161,200 @@ mod tests {
         assert_eq!(fs::read(&add).unwrap(), racer_bytes);
         assert_eq!(fs::read(&upd).unwrap(), b"line1\r\nline2\r\nline3\r\n");
         assert_eq!(fs::read(&del1).unwrap(), b"delete-one\r\n");
+        assert_eq!(fs::read(&del2).unwrap(), b"delete-two\n");
+        assert!(no_tmp_leftovers(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fault_8_missing_add_parent_does_not_create_directories() {
+        let dir = temp_dir("f8");
+        let nested = dir.join("not-created").join("new.txt");
+        let patch = format!(
+            "*** Begin Patch\n*** Add File: {}\n+new content\n*** End Patch\n",
+            nested.display()
+        );
+        let err = apply_patch_text(&patch).unwrap_err();
+        assert!(err.contains("parent directory missing"), "got: {err}");
+        assert!(!nested.parent().unwrap().exists());
+        assert!(!nested.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fault_9_restore_bytes_replaces_existing_utf8_and_binary_files() {
+        let dir = temp_dir("f9");
+        let utf8 = dir.join("text.txt");
+        let bin = dir.join("data.bin");
+        fs::write(&utf8, "updated text\n").unwrap();
+        fs::write(&bin, [0xffu8, 0x00, 0x01]).unwrap();
+
+        let real = RealPatchFs;
+        let orig_utf8 = b"original utf8\r\n";
+        let orig_bin = [0x80u8, 0xff, 0xfe, 0x00, 0x42];
+        real.restore_bytes(&utf8, orig_utf8).unwrap();
+        real.restore_bytes(&bin, &orig_bin).unwrap();
+
+        assert_eq!(fs::read(&utf8).unwrap(), orig_utf8);
+        assert_eq!(fs::read(&bin).unwrap(), orig_bin);
+        assert!(no_tmp_leftovers(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fault_10_windows_backup_install_fail_restores_backup_cleanly() {
+        let (dir, add, upd, del1, del2, patch) = mixed_fixture("f10");
+        let f = FailingPatchFs::new(FaultConfig {
+            windows_backup_commit_fault: Some((upd.clone(), false)),
+            ..Default::default()
+        });
+        let err = apply_patch_with_fs(&patch, &f).unwrap_err();
+        assert!(
+            err.contains("injected install rename failure"),
+            "got: {err}"
+        );
+        assert!(err.contains("original restored from backup"), "got: {err}");
+        assert!(err.contains("rolled back"), "got: {err}");
+        assert!(!err.contains("PARTIAL ROLLBACK"), "got: {err}");
+        assert!(!add.exists());
+        assert_eq!(fs::read(&upd).unwrap(), b"line1\r\nline2\r\nline3\r\n");
+        assert_eq!(fs::read(&del1).unwrap(), b"delete-one\r\n");
+        assert_eq!(fs::read(&del2).unwrap(), b"delete-two\n");
+        assert!(no_tmp_leftovers(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fault_11_windows_double_rename_commit_reports_partial_rollback_and_preserves_backup() {
+        let (dir, add, upd, del1, del2, patch) = mixed_fixture("f11");
+        let f = FailingPatchFs::new(FaultConfig {
+            windows_backup_commit_fault: Some((upd.clone(), true)),
+            ..Default::default()
+        });
+        let err = apply_patch_with_fs(&patch, &f).unwrap_err();
+        let bak = f.recorded_backup.lock().unwrap().clone().unwrap();
+        assert!(err.contains("PARTIAL ROLLBACK"), "got: {err}");
+        assert!(
+            err.contains("injected install rename failure"),
+            "got: {err}"
+        );
+        assert!(
+            err.contains("injected backup restore rename failure"),
+            "got: {err}"
+        );
+        assert!(err.contains(&upd.display().to_string()), "got: {err}");
+        assert!(err.contains(&bak.display().to_string()), "got: {err}");
+        assert!(!add.exists());
+        assert!(!upd.exists());
+        assert!(bak.exists());
+        assert_eq!(fs::read(&bak).unwrap(), b"line1\r\nline2\r\nline3\r\n");
+        assert_eq!(fs::read(&del1).unwrap(), b"delete-one\r\n");
+        assert_eq!(fs::read(&del2).unwrap(), b"delete-two\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fault_12_windows_double_rename_restore_reports_partial_rollback_and_preserves_recovery() {
+        let (dir, add, upd, del1, del2, patch) = mixed_fixture("f12");
+        let f = FailingPatchFs::new(FaultConfig {
+            fail_remove_on: Some(1),
+            windows_backup_restore_fault: Some(upd.clone()),
+            ..Default::default()
+        });
+        let err = apply_patch_with_fs(&patch, &f).unwrap_err();
+        let bak = f.recorded_backup.lock().unwrap().clone().unwrap();
+        let staged_restore = f.recorded_staged_restore.lock().unwrap().clone().unwrap();
+        assert!(err.contains("PARTIAL ROLLBACK"), "got: {err}");
+        assert!(err.contains(&upd.display().to_string()), "got: {err}");
+        assert!(err.contains(&bak.display().to_string()), "got: {err}");
+        assert!(
+            err.contains(&staged_restore.display().to_string()),
+            "got: {err}"
+        );
+        assert!(!add.exists());
+        assert!(bak.exists());
+        assert_eq!(fs::read(&bak).unwrap(), b"line1\r\nCHANGED\r\nline3\r\n");
+        assert!(staged_restore.exists());
+        assert_eq!(
+            fs::read(&staged_restore).unwrap(),
+            b"line1\r\nline2\r\nline3\r\n"
+        );
+        assert_eq!(fs::read(&del1).unwrap(), b"delete-one\r\n");
+        assert_eq!(fs::read(&del2).unwrap(), b"delete-two\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fault_13_stale_update_target_aborts_without_overwriting_and_rolls_back_earlier_writes() {
+        let dir = temp_dir("f13");
+        let add = dir.join("a_add.txt");
+        let upd1 = dir.join("b_upd1.txt");
+        let upd2 = dir.join("c_upd2.txt");
+        fs::write(&upd1, b"orig-one\n").unwrap();
+        fs::write(&upd2, b"orig-two\n").unwrap();
+        let concurrent = b"concurrent-edit-two\n".to_vec();
+
+        let patch = format!(
+            "*** Begin Patch\n\
+             *** Add File: {}\n\
+             +brand new\n\
+             *** Update File: {}\n\
+             @@\n-orig-one\n+patched-one\n\
+             *** Update File: {}\n\
+             @@\n-orig-two\n+patched-two\n\
+             *** End Patch\n",
+            add.display(),
+            upd1.display(),
+            upd2.display(),
+        );
+        let f = FailingPatchFs::new(FaultConfig {
+            mutate_before_update: Some((upd2.clone(), concurrent.clone())),
+            ..Default::default()
+        });
+        let err = apply_patch_with_fs(&patch, &f).unwrap_err();
+        assert!(err.contains("changed concurrently"), "got: {err}");
+        assert!(err.contains("rolled back"), "got: {err}");
+        assert!(!add.exists());
+        assert_eq!(fs::read(&upd1).unwrap(), b"orig-one\n");
+        assert_eq!(fs::read(&upd2).unwrap(), concurrent);
+        assert!(no_tmp_leftovers(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fault_14_stale_delete_target_aborts_without_deleting_and_rolls_back_all_prior_ops() {
+        let (dir, add, upd, del1, del2, patch) = mixed_fixture("f14");
+        let concurrent = b"concurrent-keep-me\n".to_vec();
+        let f = FailingPatchFs::new(FaultConfig {
+            mutate_before_delete: Some((del2.clone(), concurrent.clone())),
+            ..Default::default()
+        });
+        let err = apply_patch_with_fs(&patch, &f).unwrap_err();
+        assert!(err.contains("changed concurrently"), "got: {err}");
+        assert!(err.contains("rolled back"), "got: {err}");
+        assert!(!add.exists());
+        assert_eq!(fs::read(&upd).unwrap(), b"line1\r\nline2\r\nline3\r\n");
+        assert_eq!(fs::read(&del1).unwrap(), b"delete-one\r\n");
+        assert_eq!(fs::read(&del2).unwrap(), concurrent);
+        assert!(no_tmp_leftovers(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fault_15_stale_target_with_rollback_failure_reports_partial_rollback() {
+        let (dir, add, upd, del1, del2, patch) = mixed_fixture("f15");
+        let concurrent = b"concurrent-del1\n".to_vec();
+        let f = FailingPatchFs::new(FaultConfig {
+            mutate_before_delete: Some((del1.clone(), concurrent.clone())),
+            fail_restore_path: Some(upd.clone()),
+            ..Default::default()
+        });
+        let err = apply_patch_with_fs(&patch, &f).unwrap_err();
+        assert!(err.contains("changed concurrently"), "got: {err}");
+        assert!(err.contains("PARTIAL ROLLBACK"), "got: {err}");
+        assert!(err.contains(&upd.display().to_string()), "got: {err}");
+        assert!(!add.exists());
+        assert_eq!(fs::read(&del1).unwrap(), concurrent);
         assert_eq!(fs::read(&del2).unwrap(), b"delete-two\n");
         assert!(no_tmp_leftovers(&dir));
         let _ = fs::remove_dir_all(&dir);
