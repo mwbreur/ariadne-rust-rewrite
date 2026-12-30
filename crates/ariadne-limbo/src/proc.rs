@@ -383,7 +383,7 @@ mod sys {
 }
 
 #[cfg(unix)]
-pub use sys::{find_nvcc, nvcc_search_dirs, proc_state, probe_nvcc, run, run_capture, socket_up, which, Nvcc};
+pub use sys::{find_nvcc, nvcc_search_dirs, pid_alive, proc_state, probe_nvcc, run, run_capture, socket_up, which, Nvcc};
 
 /// HTTP GET with a short timeout and a body cap — the Rust replacement for C++ net::get / curl.
 /// (status, body); status None means a transport error (refused, timeout, DNS). Portable:
