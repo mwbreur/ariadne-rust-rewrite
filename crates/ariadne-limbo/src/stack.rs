@@ -1923,7 +1923,9 @@ pub fn cmd_conf(a: &crate::Args) -> i32 {
 
 /// Shell quoting (C++ shell_quote): the safe charset passes through bare, anything else gets
 /// single-quote wrapped with the '"'\'"'"' dance around embedded quotes. Hand-rolled — no regex.
-fn shell_quote(s: &str) -> String {
+/// Quote one token for copy-pasteable shell (issue #32 test seam): the safe charset passes
+/// through unchanged; anything else is single-quote wrapped, embedded ' escaped as '"'"'.
+pub fn shell_quote(s: &str) -> String {
     let safe = !s.is_empty()
         && s.chars().all(|ch| {
             ch.is_ascii_alphanumeric()
@@ -1946,7 +1948,7 @@ fn shell_quote(s: &str) -> String {
 
 /// A flag token, per the C++ regex ^--?[a-z]: a dash (optionally doubled) then a LOWERCASE
 /// letter. "-1" is therefore a value, not a flag — faithful to the original's quirk.
-fn is_flag_token(t: &str) -> bool {
+pub fn is_flag_token(t: &str) -> bool {
     let b = t.as_bytes();
     if b.is_empty() || b[0] != b'-' {
         return false;
@@ -1960,7 +1962,7 @@ fn is_flag_token(t: &str) -> bool {
 
 /// The launch line as copy-pasteable shell (C++ format_command): env KEY=VALUE prefix, then one
 /// option per line joined with " \\". Values that look like flags stay attached to their option.
-fn format_command(l: &Launch) -> String {
+pub fn format_command(l: &Launch) -> String {
     if l.argv.is_empty() {
         return String::new();
     }
