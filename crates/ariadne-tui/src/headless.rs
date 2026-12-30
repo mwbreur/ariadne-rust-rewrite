@@ -8,7 +8,7 @@ use ariadne_core::{AriadneHome, Config, Logbook};
 use crate::app::build_agent;
 
 pub fn run_headless(home: &AriadneHome, cfg: &Config, prompt: &str) -> i32 {
-    let logbook = Logbook::default_at(&home.logs());
+    let logbook = Logbook::for_config(&home.logs(), &cfg.logging);
     let (mut agent, _info) = match build_agent(home, cfg) {
         Ok(v) => v,
         Err(e) => {

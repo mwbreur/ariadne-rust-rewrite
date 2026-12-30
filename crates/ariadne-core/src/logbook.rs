@@ -7,17 +7,76 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
 pub const DEFAULT_LOG_BACKUPS: usize = 3;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LogLevel {
+    Off = 0,
+    Error = 1,
+    Warn = 2,
+    Info = 3,
+    Debug = 4,
+    Full = 5,
+}
+
+impl LogLevel {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Some(Self::Off),
+            "error" | "err" => Some(Self::Error),
+            "warn" | "warning" => Some(Self::Warn),
+            "info" => Some(Self::Info),
+            "debug" => Some(Self::Debug),
+            "full" | "trace" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Full => "full",
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Off,
+            1 => Self::Error,
+            2 => Self::Warn,
+            4 => Self::Debug,
+            5 => Self::Full,
+            _ => Self::Info,
+        }
+    }
+
+    fn from_tag(tag: &str) -> Self {
+        match tag.trim().to_ascii_uppercase().as_str() {
+            "ERROR" => Self::Error,
+            "WARN" | "WARNING" => Self::Warn,
+            "DEBUG" => Self::Debug,
+            "FULL" | "TRACE" => Self::Full,
+            _ => Self::Info,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Logbook {
     path: PathBuf,
     max_bytes: u64,
     max_backups: usize,
+    level: Arc<AtomicU8>,
+    written: Arc<AtomicU64>,
     lock: Arc<Mutex<()>>,
 }
 
@@ -27,6 +86,8 @@ impl Logbook {
             path: path.into(),
             max_bytes: max_bytes.max(1),
             max_backups,
+            level: Arc::new(AtomicU8::new(LogLevel::Info as u8)),
+            written: Arc::new(AtomicU64::new(0)),
             lock: Arc::new(Mutex::new(())),
         }
     }
@@ -39,8 +100,33 @@ impl Logbook {
         )
     }
 
+    pub fn for_config(logs_dir: &Path, logging: &crate::config::LoggingConfig) -> Self {
+        let path = if logging.path.trim().is_empty() {
+            logs_dir.join("ariadne.log")
+        } else {
+            crate::expand_tilde(logging.path.trim())
+        };
+        let lb = Self::new(path, DEFAULT_LOG_MAX_BYTES, DEFAULT_LOG_BACKUPS);
+        if let Some(lvl) = LogLevel::parse(&logging.level) {
+            lb.set_level(lvl);
+        }
+        lb
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn set_level(&self, level: LogLevel) {
+        self.level.store(level as u8, Ordering::Relaxed);
+    }
+
+    pub fn level(&self) -> LogLevel {
+        LogLevel::from_u8(self.level.load(Ordering::Relaxed))
+    }
+
+    pub fn entries_written(&self) -> u64 {
+        self.written.load(Ordering::Relaxed)
     }
 
     fn backup_path(&self, idx: usize) -> PathBuf {
@@ -73,6 +159,10 @@ impl Logbook {
 
     /// Append one structured log line, rotating `.1..=.N` when `max_bytes` is reached.
     pub fn write(&self, level: &str, target: &str, msg: &str) {
+        let cur = self.level();
+        if cur == LogLevel::Off || cur < LogLevel::from_tag(level) {
+            return;
+        }
         let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(parent) = self.path.parent() {
             let _ = fs::create_dir_all(parent);
@@ -93,8 +183,9 @@ impl Logbook {
             .create(true)
             .append(true)
             .open(&self.path)
+            && f.write_all(line.as_bytes()).is_ok()
         {
-            let _ = f.write_all(line.as_bytes());
+            self.written.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -108,6 +199,14 @@ impl Logbook {
 
     pub fn error(&self, target: &str, msg: &str) {
         self.write("ERROR", target, msg);
+    }
+
+    pub fn debug(&self, target: &str, msg: &str) {
+        self.write("DEBUG", target, msg);
+    }
+
+    pub fn full(&self, target: &str, msg: &str) {
+        self.write("FULL", target, msg);
     }
 
     /// Return up to the last `max_lines` lines from the active log file.
@@ -169,6 +268,40 @@ mod tests {
         assert_eq!(lb.tail(1).len(), 1);
         assert!(lb.tail(1)[0].contains("third entry"));
         assert!(lb.tail(0).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filters_entries_by_log_level_and_counts_written() {
+        let dir = temp_dir("levels");
+        let log_path = dir.join("ariadne.log");
+        let lb = Logbook::new(&log_path, 4096, 1);
+
+        assert_eq!(LogLevel::parse("WARN"), Some(LogLevel::Warn));
+        assert_eq!(LogLevel::parse("trace"), Some(LogLevel::Full));
+        assert_eq!(LogLevel::parse("nope"), None);
+
+        lb.set_level(LogLevel::Warn);
+        lb.info("test", "ignored info");
+        lb.debug("test", "ignored debug");
+        lb.warn("test", "kept warn");
+        assert_eq!(lb.entries_written(), 1);
+
+        lb.set_level(LogLevel::Off);
+        lb.error("test", "ignored while off");
+        assert_eq!(lb.entries_written(), 1);
+
+        lb.set_level(LogLevel::Full);
+        lb.debug("test", "kept debug");
+        lb.full("test", "kept full");
+        assert_eq!(lb.entries_written(), 3);
+
+        let lines = lb.tail(10);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("kept warn"));
+        assert!(lines[1].contains("kept debug"));
+        assert!(lines[2].contains("kept full"));
 
         let _ = fs::remove_dir_all(&dir);
     }

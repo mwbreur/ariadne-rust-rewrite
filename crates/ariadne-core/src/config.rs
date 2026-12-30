@@ -13,6 +13,8 @@ pub enum ConfigError {
     },
     #[error("invalid YAML config: {0}")]
     Yaml(#[from] serde_yaml_ng::Error),
+    #[error("invalid config: {0}")]
+    Validation(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -26,7 +28,10 @@ pub struct Config {
     pub compression: CompressionConfig,
     pub desktop: DesktopConfig,
     pub memory: MemoryConfig,
+    pub skills: SkillsConfig,
+    pub knowledge: KnowledgeConfig,
     pub learn: LearnConfig,
+    pub tool_search: ToolSearchConfig,
     pub mcp: McpConfig,
     /// Upstream alias for `mcp.servers`. Merged into `mcp.servers` during load.
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
@@ -34,6 +39,9 @@ pub struct Config {
     pub command_denylist: Vec<String>,
     pub web: WebPolicyConfig,
     pub tools: ToolsConfig,
+    pub highlight: HighlightConfig,
+    pub approvals: ApprovalsConfig,
+    pub execution: ExecutionConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,20 +178,38 @@ pub struct McpConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct McpToolOverride {
+    pub enabled: bool,
+}
+
+impl Default for McpToolOverride {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct McpServerConfig {
     pub url: String,
+    pub transport: String,
+    pub instructions: String,
     pub headers: BTreeMap<String, String>,
     pub timeout_ms: u64,
     pub enabled: bool,
+    pub tools: BTreeMap<String, McpToolOverride>,
 }
 
 impl Default for McpServerConfig {
     fn default() -> Self {
         Self {
             url: String::new(),
+            transport: "http".to_owned(),
+            instructions: String::new(),
             headers: BTreeMap::new(),
             timeout_ms: 30_000,
             enabled: true,
+            tools: BTreeMap::new(),
         }
     }
 }
@@ -267,6 +293,84 @@ impl Default for RetryConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopTransportConfig {
+    pub socket: String,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopCaptureConfig {
+    pub max_bytes: usize,
+}
+
+impl Default for DesktopCaptureConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: 8 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopSecurityConfig {
+    pub allow_host_display: bool,
+    pub require_fresh_observation: bool,
+}
+
+impl Default for DesktopSecurityConfig {
+    fn default() -> Self {
+        Self {
+            allow_host_display: false,
+            require_fresh_observation: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopLimitsConfig {
+    pub max_actions_per_task: usize,
+}
+
+impl Default for DesktopLimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_actions_per_task: 120,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopViewerConfig {
+    pub cmd: String,
+    pub host: String,
+    pub port: u16,
+    pub readonly: bool,
+}
+
+impl Default for DesktopViewerConfig {
+    fn default() -> Self {
+        Self {
+            cmd: "vncviewer".to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port: 5900,
+            readonly: true,
+        }
+    }
+}
+
+pub fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "[::1]"
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopConfig {
@@ -275,6 +379,11 @@ pub struct DesktopConfig {
     /// Optional TCP address (e.g. `127.0.0.1:19443`) for Windows/remote SSH-forwarded `desktopd`.
     pub tcp_addr: String,
     pub timeout_ms: u64,
+    pub transport: DesktopTransportConfig,
+    pub capture: DesktopCaptureConfig,
+    pub security: DesktopSecurityConfig,
+    pub limits: DesktopLimitsConfig,
+    pub viewer: DesktopViewerConfig,
 }
 
 impl Default for DesktopConfig {
@@ -284,7 +393,63 @@ impl Default for DesktopConfig {
             socket_path: "~/.local/share/ariadne-desktop/run/desktop.sock".to_owned(),
             tcp_addr: String::new(),
             timeout_ms: 10_000,
+            transport: DesktopTransportConfig::default(),
+            capture: DesktopCaptureConfig::default(),
+            security: DesktopSecurityConfig::default(),
+            limits: DesktopLimitsConfig::default(),
+            viewer: DesktopViewerConfig::default(),
         }
+    }
+}
+
+impl DesktopConfig {
+    pub fn effective_socket_path(&self) -> &str {
+        if !self.transport.socket.trim().is_empty() {
+            self.transport.socket.trim()
+        } else {
+            &self.socket_path
+        }
+    }
+
+    pub fn effective_timeout_ms(&self) -> u64 {
+        if self.transport.timeout_ms > 0 {
+            self.transport.timeout_ms
+        } else {
+            self.timeout_ms
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.security.allow_host_display {
+            return Err(
+                "desktop.security.allow_host_display must be false (host X11/Wayland mounting is forbidden)"
+                    .to_owned(),
+            );
+        }
+        if self.capture.max_bytes == 0 || self.capture.max_bytes > 16 * 1024 * 1024 {
+            return Err("desktop.capture.max_bytes must be in 1..=16777216".to_owned());
+        }
+        if self.limits.max_actions_per_task == 0 {
+            return Err("desktop.limits.max_actions_per_task must be >= 1".to_owned());
+        }
+        if !is_loopback_host(&self.viewer.host) {
+            return Err(
+                "desktop.viewer.host must be loopback (127.0.0.1, localhost, or ::1)".to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemorySoakConfig {
+    pub window_turns: usize,
+}
+
+impl Default for MemorySoakConfig {
+    fn default() -> Self {
+        Self { window_turns: 18 }
     }
 }
 
@@ -298,6 +463,7 @@ pub struct MemoryConfig {
     pub enrich_timeout_ms: u64,
     pub recall_timeout_ms: u64,
     pub recall_chars: usize,
+    pub soak: MemorySoakConfig,
 }
 
 impl Default for MemoryConfig {
@@ -309,6 +475,173 @@ impl Default for MemoryConfig {
             enrich_timeout_ms: 20_000,
             recall_timeout_ms: 120_000,
             recall_chars: 2_400,
+            soak: MemorySoakConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkillsConfig {
+    pub enabled: bool,
+    pub auto_route: bool,
+    pub maze: bool,
+    pub external_dirs: Vec<String>,
+    pub disabled: Vec<String>,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_route: true,
+            maze: true,
+            external_dirs: Vec::new(),
+            disabled: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KnowledgeBudgetConfig {
+    pub turn_tokens: usize,
+    pub hint_tokens: usize,
+    pub max_turn_tokens: usize,
+    pub deep_tokens: usize,
+}
+
+impl Default for KnowledgeBudgetConfig {
+    fn default() -> Self {
+        Self {
+            turn_tokens: 900,
+            hint_tokens: 300,
+            max_turn_tokens: 4_000,
+            deep_tokens: 2_500,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KnowledgeConfidenceConfig {
+    pub offer_score: f64,
+    pub offer_mass: f64,
+    pub calibrated_at: usize,
+    pub open_score: f64,
+    pub memory_offer_mass: f64,
+    pub memory_offer_score: f64,
+    pub memory_open_score: f64,
+}
+
+impl Default for KnowledgeConfidenceConfig {
+    fn default() -> Self {
+        Self {
+            offer_score: 0.15,
+            offer_mass: 9.5,
+            calibrated_at: 502,
+            open_score: 0.4,
+            memory_offer_mass: 8.0,
+            memory_offer_score: 0.2,
+            memory_open_score: 0.45,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KnowledgeRefusalConfig {
+    pub enabled: bool,
+    pub offers: usize,
+    pub floor: f64,
+    pub probe_turns: usize,
+}
+
+impl Default for KnowledgeRefusalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            offers: 8,
+            floor: 0.15,
+            probe_turns: 12,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KnowledgeRankConfig {
+    pub name: f64,
+    pub tags: f64,
+    pub group: f64,
+    pub gist: f64,
+    pub k1: f64,
+}
+
+impl Default for KnowledgeRankConfig {
+    fn default() -> Self {
+        Self {
+            name: 8.0,
+            tags: 3.0,
+            group: 1.5,
+            gist: 1.0,
+            k1: 2.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KnowledgeMidTurnConfig {
+    pub shift: bool,
+    pub shift_deep: bool,
+    pub shift_deep_per_turn: usize,
+    pub failure: bool,
+    pub stall: bool,
+}
+
+impl Default for KnowledgeMidTurnConfig {
+    fn default() -> Self {
+        Self {
+            shift: true,
+            shift_deep: true,
+            shift_deep_per_turn: 2,
+            failure: true,
+            stall: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KnowledgeConfig {
+    pub deep_ms: u64,
+    pub deep_recall_ms: u64,
+    pub proactive: bool,
+    pub deep_required: bool,
+    pub budget: KnowledgeBudgetConfig,
+    pub confidence: KnowledgeConfidenceConfig,
+    pub refusal: KnowledgeRefusalConfig,
+    pub rank: KnowledgeRankConfig,
+    pub mid_turn: KnowledgeMidTurnConfig,
+    pub rules: bool,
+    pub stopword_languages: Vec<String>,
+}
+
+impl Default for KnowledgeConfig {
+    fn default() -> Self {
+        Self {
+            deep_ms: 8_000,
+            deep_recall_ms: 20_000,
+            proactive: true,
+            deep_required: true,
+            budget: KnowledgeBudgetConfig::default(),
+            confidence: KnowledgeConfidenceConfig::default(),
+            refusal: KnowledgeRefusalConfig::default(),
+            rank: KnowledgeRankConfig::default(),
+            mid_turn: KnowledgeMidTurnConfig::default(),
+            rules: true,
+            stopword_languages: vec!["en".to_owned()],
         }
     }
 }
@@ -318,6 +651,9 @@ impl Default for MemoryConfig {
 pub struct LearnConfig {
     pub enabled: bool,
     pub shared: bool,
+    pub feedback: bool,
+    pub author: bool,
+    pub max_drafts_per_day: usize,
 }
 
 impl Default for LearnConfig {
@@ -325,9 +661,106 @@ impl Default for LearnConfig {
         Self {
             enabled: true,
             shared: true,
+            feedback: true,
+            author: false,
+            max_drafts_per_day: 3,
         }
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolSearchConfig {
+    pub enabled: bool,
+    pub threshold_pct: f64,
+    pub search_default_limit: usize,
+    pub max_search_limit: usize,
+    pub always_load: Vec<String>,
+}
+
+impl Default for ToolSearchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold_pct: 5.0,
+            search_default_limit: 5,
+            max_search_limit: 20,
+            always_load: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HighlightConfig {
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApprovalsConfig {
+    pub cron_mode: String,
+}
+
+impl Default for ApprovalsConfig {
+    fn default() -> Self {
+        Self {
+            cron_mode: "off".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExecutionFabricConfig {
+    pub enabled: bool,
+    pub max_parallel: u32,
+    pub journal_dir: String,
+    pub artifact_dir: String,
+    pub process_profile: String,
+}
+
+impl Default for ExecutionFabricConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_parallel: 1,
+            journal_dir: String::new(),
+            artifact_dir: String::new(),
+            process_profile: "full".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExecutionConfig {
+    pub fabric: ExecutionFabricConfig,
+}
+
+const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
+    "model",
+    "agent",
+    "display",
+    "logging",
+    "context",
+    "compression",
+    "desktop",
+    "memory",
+    "skills",
+    "knowledge",
+    "learn",
+    "tool_search",
+    "mcp",
+    "mcp_servers",
+    "tool_output",
+    "command_denylist",
+    "web",
+    "tools",
+    "highlight",
+    "approvals",
+    "execution",
+];
 
 impl Config {
     pub fn from_yaml_str(text: &str) -> Result<Self, ConfigError> {
@@ -337,6 +770,44 @@ impl Config {
         }
         if cfg.model.reasoning_effort.is_empty() && !cfg.agent.reasoning_effort.is_empty() {
             cfg.model.reasoning_effort = cfg.agent.reasoning_effort.clone();
+        }
+        if !cfg.desktop.transport.socket.trim().is_empty() {
+            cfg.desktop.socket_path = cfg.desktop.transport.socket.trim().to_owned();
+        }
+        if cfg.desktop.transport.timeout_ms > 0 {
+            cfg.desktop.timeout_ms = cfg.desktop.transport.timeout_ms;
+        }
+        Ok(cfg)
+    }
+
+    pub fn unknown_top_level_keys(text: &str) -> Result<Vec<String>, ConfigError> {
+        let val: serde_yaml_ng::Value = serde_yaml_ng::from_str(text)?;
+        let Some(map) = val.as_mapping() else {
+            return Ok(Vec::new());
+        };
+        let mut unknown = Vec::new();
+        for key in map.keys() {
+            if let Some(s) = key.as_str()
+                && !KNOWN_TOP_LEVEL_KEYS.contains(&s)
+            {
+                unknown.push(s.to_owned());
+            }
+        }
+        unknown.sort();
+        Ok(unknown)
+    }
+
+    pub fn from_yaml_str_strict(text: &str) -> Result<Self, ConfigError> {
+        let unknown = Self::unknown_top_level_keys(text)?;
+        if !unknown.is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "unknown top-level key(s): {}",
+                unknown.join(", ")
+            )));
+        }
+        let cfg = Self::from_yaml_str(text)?;
+        if cfg.desktop.enabled {
+            cfg.desktop.validate().map_err(ConfigError::Validation)?;
         }
         Ok(cfg)
     }
@@ -677,5 +1148,147 @@ agent:
         .unwrap();
         assert!(!cfg.agent.load_agents_md);
         assert_eq!(cfg.agent.agents_md_max_bytes, 8_192);
+    }
+
+    #[test]
+    fn parses_rc030_sections_and_nested_desktop_config() {
+        let cfg = Config::from_yaml_str_strict(
+            r#"
+memory:
+  soak:
+    window_turns: 24
+skills:
+  enabled: true
+  auto_route: true
+  maze: false
+  external_dirs: ["./skills-maze"]
+  disabled: ["noisy"]
+knowledge:
+  deep_ms: 6000
+  deep_recall_ms: 15000
+  proactive: false
+  deep_required: true
+  budget:
+    turn_tokens: 700
+    hint_tokens: 200
+    max_turn_tokens: 3000
+    deep_tokens: 2000
+  confidence:
+    offer_score: 0.2
+    offer_mass: 10.0
+    calibrated_at: 400
+    open_score: 0.5
+    memory_offer_mass: 7.0
+    memory_offer_score: 0.25
+    memory_open_score: 0.5
+  refusal:
+    enabled: true
+    offers: 6
+    floor: 0.1
+    probe_turns: 10
+  rank:
+    name: 9.0
+    tags: 3.5
+    group: 1.5
+    gist: 1.0
+    k1: 1.8
+  mid_turn:
+    shift: true
+    shift_deep: false
+    shift_deep_per_turn: 1
+    failure: true
+    stall: false
+  rules: true
+  stopword_languages: ["en", "de"]
+learn:
+  enabled: true
+  feedback: false
+  author: true
+  max_drafts_per_day: 5
+tool_search:
+  enabled: true
+  threshold_pct: 4.5
+  search_default_limit: 8
+  max_search_limit: 16
+  always_load: ["mazemaker_recall"]
+mcp_servers:
+  mazemaker:
+    enabled: true
+    transport: http
+    url: "http://127.0.0.1:8765/mcp"
+    instructions: harness
+    tools:
+      mazemaker_prune:
+        enabled: false
+highlight:
+  paths: ["./skills"]
+approvals:
+  cron_mode: "off"
+execution:
+  fabric:
+    enabled: true
+    max_parallel: 4
+    journal_dir: "/tmp/jnl"
+    artifact_dir: "/tmp/art"
+    process_profile: "restricted"
+desktop:
+  enabled: true
+  transport:
+    socket: "/tmp/desktop.sock"
+    timeout_ms: 4500
+  capture:
+    max_bytes: 4194304
+  security:
+    allow_host_display: false
+    require_fresh_observation: true
+  limits:
+    max_actions_per_task: 50
+  viewer:
+    cmd: "vncviewer"
+    host: "127.0.0.1"
+    port: 5901
+    readonly: true
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.memory.soak.window_turns, 24);
+        assert!(!cfg.skills.maze);
+        assert_eq!(cfg.skills.external_dirs, vec!["./skills-maze"]);
+        assert_eq!(cfg.knowledge.deep_ms, 6_000);
+        assert_eq!(cfg.knowledge.stopword_languages, vec!["en", "de"]);
+        assert!(cfg.learn.author);
+        assert_eq!(cfg.learn.max_drafts_per_day, 5);
+        assert_eq!(cfg.tool_search.always_load, vec!["mazemaker_recall"]);
+        assert!(
+            !cfg.mcp.servers["mazemaker"].tools["mazemaker_prune"].enabled
+        );
+        assert_eq!(cfg.highlight.paths, vec!["./skills"]);
+        assert_eq!(cfg.approvals.cron_mode, "off");
+        assert!(cfg.execution.fabric.enabled);
+        assert_eq!(cfg.execution.fabric.max_parallel, 4);
+        assert_eq!(cfg.desktop.effective_socket_path(), "/tmp/desktop.sock");
+        assert_eq!(cfg.desktop.socket_path, "/tmp/desktop.sock");
+        assert_eq!(cfg.desktop.effective_timeout_ms(), 4_500);
+        assert_eq!(cfg.desktop.limits.max_actions_per_task, 50);
+        assert_eq!(cfg.desktop.viewer.port, 5901);
+    }
+
+    #[test]
+    fn strict_config_rejects_unknown_keys_and_unsafe_desktop() {
+        let unknown = Config::unknown_top_level_keys("bogus_key: 1\nanother: 2\n").unwrap();
+        assert_eq!(unknown, vec!["another", "bogus_key"]);
+        assert!(Config::from_yaml_str_strict("bogus_key: 1\n").is_err());
+
+        let err_disp = Config::from_yaml_str_strict(
+            "desktop:\n  enabled: true\n  security:\n    allow_host_display: true\n",
+        )
+        .unwrap_err();
+        assert!(err_disp.to_string().contains("allow_host_display"));
+
+        let err_host = Config::from_yaml_str_strict(
+            "desktop:\n  enabled: true\n  viewer:\n    host: \"0.0.0.0\"\n",
+        )
+        .unwrap_err();
+        assert!(err_host.to_string().contains("loopback"));
     }
 }

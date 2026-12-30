@@ -243,6 +243,40 @@ pub trait DesktopClient: Send + Sync {
     fn call(&self, method: &str, params: Value) -> Result<(ResponseEnvelope, Vec<u8>), DesktopError>;
 }
 
+/// Returns true only for loopback addresses (`127.0.0.1`, `localhost`, `::1`, `[::1]`).
+pub fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "[::1]"
+    )
+}
+
+/// Spawn a detached VNC viewer targeting a loopback endpoint (defaulting to `-ViewOnly`).
+pub fn launch_readonly_viewer(cmd: &str, host: &str, port: u16, readonly: bool) -> Result<u32, String> {
+    let bin = cmd.trim();
+    if bin.is_empty() {
+        return Err("desktop viewer command is empty".to_owned());
+    }
+    let host_trimmed = host.trim();
+    if !is_loopback_host(host_trimmed) {
+        return Err(format!(
+            "refusing to launch VNC viewer for non-loopback host '{host_trimmed}'"
+        ));
+    }
+    let mut proc = std::process::Command::new(bin);
+    if readonly {
+        proc.arg("-ViewOnly");
+    }
+    proc.arg(format!("{host_trimmed}:{port}"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let child = proc
+        .spawn()
+        .map_err(|e| format!("failed to launch viewer '{bin}': {e}"))?;
+    Ok(child.id())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,5 +327,21 @@ mod tests {
         assert_eq!(state, ActionState::Dispatched);
         assert!(state.is_ok());
         assert!(!ActionState::Failed.is_ok());
+    }
+
+    #[test]
+    fn viewer_launcher_enforces_loopback_and_non_empty_cmd() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("LOCALHOST"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(!is_loopback_host("0.0.0.0"));
+        assert!(!is_loopback_host("192.168.1.10"));
+
+        let err_cmd = launch_readonly_viewer("   ", "127.0.0.1", 5900, true).unwrap_err();
+        assert!(err_cmd.contains("empty"));
+
+        let err_host = launch_readonly_viewer("vncviewer", "192.168.1.10", 5900, true).unwrap_err();
+        assert!(err_host.contains("non-loopback"));
     }
 }

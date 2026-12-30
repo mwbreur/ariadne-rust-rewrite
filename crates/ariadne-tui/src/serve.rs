@@ -1310,7 +1310,7 @@ fn serve_loop(
         .unwrap_or_default();
     let devices = Arc::new(DeviceStore::new(home.gateway()));
     let nonces = Arc::new(NonceCache::new());
-    let logbook = Arc::new(Logbook::default_at(&home.logs()));
+    let logbook = Arc::new(Logbook::for_config(&home.logs(), &cfg.logging));
     let live = Arc::new(AtomicUsize::new(0));
     logbook.info("serve", &format!("started on http://{actual} model={}", cfg.model.name));
 
@@ -1468,7 +1468,7 @@ mod tests {
         let key = Arc::new("secret-token".to_owned());
         let devices = Arc::new(DeviceStore::new(home.gateway()));
         let nonces = Arc::new(NonceCache::new());
-        let logbook = Arc::new(Logbook::default_at(&home.logs()));
+        let logbook = Arc::new(Logbook::for_config(&home.logs(), &cfg.logging));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1573,7 +1573,7 @@ mod tests {
         let devices = Arc::new(DeviceStore::new(home.gateway()));
         let nonces = Arc::new(NonceCache::new());
         let (_, _) = devices.pair("tablet").unwrap();
-        let logbook = Arc::new(Logbook::default_at(&home.logs()));
+        let logbook = Arc::new(Logbook::for_config(&home.logs(), &cfg.logging));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1627,7 +1627,7 @@ mod tests {
         let key = Arc::new("api-key".to_owned());
         let devices = Arc::new(DeviceStore::new(home.gateway()));
         let nonces = Arc::new(NonceCache::new());
-        let logbook = Arc::new(Logbook::default_at(&home.logs()));
+        let logbook = Arc::new(Logbook::for_config(&home.logs(), &cfg.logging));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1732,7 +1732,7 @@ mod tests {
         let key = Arc::new("gm".to_owned());
         let devices = Arc::new(DeviceStore::new(home.gateway()));
         let nonces = Arc::new(NonceCache::new());
-        let logbook = Arc::new(Logbook::default_at(&home.logs()));
+        let logbook = Arc::new(Logbook::for_config(&home.logs(), &cfg.logging));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1775,7 +1775,7 @@ mod tests {
         let key = Arc::new("lk".to_owned());
         let devices = Arc::new(DeviceStore::new(home.gateway()));
         let nonces = Arc::new(NonceCache::new());
-        let logbook = Arc::new(Logbook::default_at(&home.logs()));
+        let logbook = Arc::new(Logbook::for_config(&home.logs(), &cfg.logging));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1837,7 +1837,7 @@ mod tests {
         let key = Arc::new("sk".to_owned());
         let devices = Arc::new(DeviceStore::new(home.gateway()));
         let nonces = Arc::new(NonceCache::new());
-        let logbook = Arc::new(Logbook::default_at(&home.logs()));
+        let logbook = Arc::new(Logbook::for_config(&home.logs(), &cfg.logging));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1891,7 +1891,7 @@ mod tests {
         let key = Arc::new("rk".to_owned());
         let devices = Arc::new(DeviceStore::new(home.gateway()));
         let nonces = Arc::new(NonceCache::new());
-        let logbook = Arc::new(Logbook::default_at(&home.logs()));
+        let logbook = Arc::new(Logbook::for_config(&home.logs(), &cfg.logging));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1990,7 +1990,7 @@ mod tests {
         let key = Arc::new("tok".to_owned());
         let devices = Arc::new(DeviceStore::new(home.gateway()));
         let nonces = Arc::new(NonceCache::new());
-        let logbook = Arc::new(Logbook::default_at(&home.logs()));
+        let logbook = Arc::new(Logbook::for_config(&home.logs(), &cfg.logging));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2138,7 +2138,7 @@ mod tests {
         let key = Arc::new("tok".to_owned());
         let devices = Arc::new(DeviceStore::new(home.gateway()));
         let nonces = Arc::new(NonceCache::new());
-        let logbook = Arc::new(Logbook::default_at(&home.logs()));
+        let logbook = Arc::new(Logbook::for_config(&home.logs(), &cfg.logging));
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
