@@ -379,6 +379,11 @@ struct BackgroundJob {
     started: Instant,
     exit_code: Option<i32>,
     collector: Option<Box<dyn EnforcementCollector>>,
+    /// Drain threads for stdout/stderr. The child can be reaped *before* these
+    /// finish copying — completion must join them (bounded) before snapshotting,
+    /// or consumers observe `running:false` with missing/partial output.
+    readers: Vec<thread::JoinHandle<()>>,
+    drained: bool,
 }
 
 /// Manages background shell processes started via `run_terminal` (`background: true`).
@@ -431,11 +436,12 @@ impl JobManager {
         let pid = child.id();
         let out_buf: Captured = Arc::new(Mutex::new((Vec::new(), false)));
         let err_buf: Captured = Arc::new(Mutex::new((Vec::new(), false)));
+        let mut readers: Vec<thread::JoinHandle<()>> = Vec::new();
         if let Some(s) = child.stdout.take() {
-            let _ = drain_into(s, Arc::clone(&out_buf));
+            readers.push(drain_into(s, Arc::clone(&out_buf)));
         }
         if let Some(s) = child.stderr.take() {
-            let _ = drain_into(s, Arc::clone(&err_buf));
+            readers.push(drain_into(s, Arc::clone(&err_buf)));
         }
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let id = format!("job-{seq}");
@@ -451,6 +457,8 @@ impl JobManager {
                 started: Instant::now(),
                 exit_code: None,
                 collector,
+                readers,
+                drained: false,
             },
         );
         Ok(json!({ "job_id": id, "pid": pid, "status": "running" }))
@@ -485,6 +493,22 @@ impl JobManager {
             && let Ok(Some(st)) = job.child.try_wait()
         {
             job.exit_code = Some(st.code().unwrap_or(-1));
+        }
+        // Reaped != fully captured: join the drain threads (bounded, same pattern as
+        // the foreground path) before snapshotting, so a finished job never reports
+        // `running:false` with output still in flight. Grandchildren holding the pipes
+        // past the deadline degrade to a partial snapshot exactly like foreground.
+        if job.exit_code.is_some() && !job.drained {
+            job.drained = true;
+            let drain_deadline = Instant::now() + Duration::from_millis(500);
+            for h in std::mem::take(&mut job.readers) {
+                while !h.is_finished() && Instant::now() < drain_deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                if h.is_finished() {
+                    let _ = h.join();
+                }
+            }
         }
         let (raw_out, out_trunc) = snapshot(&job.out_buf);
         let (raw_err, err_trunc) = snapshot(&job.err_buf);
