@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <code>Rust 2024</code> · <code>Cargo Workspace (9 crates)</code> · <code>ratatui</code> · <code>reqwest + rustls</code> · <code>OpenAI-compatible /v1</code> · <code>Windows &amp; Linux</code>
+  <code>Rust 2024</code> · <code>Cargo Workspace (12 crates)</code> · <code>ratatui</code> · <code>reqwest + rustls</code> · <code>OpenAI-compatible /v1</code> · <code>Windows &amp; Linux</code>
 </p>
 
 ---
@@ -26,6 +26,7 @@
 It combines:
 
 - A shared native agent execution loop across the TUI, headless CLI, and HTTP server.
+- An execution fabric for typed tool contracts, capability-grant validation, conflict-aware scheduling, durable journaling, optional verification, and OS sandbox integration.
 - Live OpenAI-compatible `/v1` SSE streaming with `/props` probing, reasoning effort ladder, OpenRouter attribution headers, `model.extra` passthrough, and `Retry-After` total-budget handling.
 - Runtime-discovered Model Context Protocol (MCP) tools and native coding, patch, shell, vision, web, skills, cron, MazeMaker, and `desktopd` tools.
 - An append-oriented `TapeWindow` designed for inference-prefix reuse, explicit epochs, KV watermarks, and `/rebase`.
@@ -156,6 +157,9 @@ cargo build --release --bin ariadne
 | `ariadne-core` | Wire message model (`Message`, `ToolCall`, `ImageRef`), invariant helpers, YAML config + `DD_*` env overrides, sessions, rotating `Logbook`, home paths |
 | `ariadne-desktop` | `desktopd` v1 binary framing, JSON envelopes, error codes, action verification states, Unix & TCP clients |
 | `ariadne-agent` | `TapeWindow` + refusal parser + `rebase`, SSE accumulator, `OpenAiClient` + `/props` + retry budget, secret redaction, shared `Agent` loop |
+| `ariadne-exec` | Execution graph and tool contracts, capability-grant validation, conflict-aware scheduler, durable WAL/artifacts, commit-gate verifier, and Linux sandbox launcher primitives |
+| `ariadne-lab` | Evolution laboratory for isolated candidate evaluation in Git worktrees, scoring, gated promotion, and rollback |
+| `ariadne-limbo` | Native local inference stack manager for supervising model servers and routing configurations |
 | `ariadne-cron` | Cross-platform `fs2`-locked cron job store, schedule parser, and `cron_*` tools |
 | `ariadne-gateway` | Cross-platform `fs2`-locked device registry, CSPRNG pairing, constant-time verification, and bounded `NonceCache` |
 | `ariadne-know` | Local `SKILL.md` catalogue with BM25F search (prior-boosted) and strict path-contained `view()` |
