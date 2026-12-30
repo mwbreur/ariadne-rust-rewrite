@@ -723,6 +723,7 @@ mod linux {
 
 #[cfg(not(target_os = "linux"))]
 mod platform_refusal {
+    use std::path::Path;
     use super::{SandboxEnforcement, SandboxError, SandboxPolicy, SandboxedProcess};
     use crate::graph::ExecutionProfile;
 
