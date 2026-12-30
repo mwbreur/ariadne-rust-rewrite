@@ -173,6 +173,145 @@ pub fn edit_file_exact(
     Ok(if replace_all { count } else { 1 })
 }
 
+/// Replace `old_text` with `new_text` atomically, falling back to a unique
+/// whitespace/indentation-insensitive line-window match when exact matching fails
+/// and `replace_all` is false. Returns `(replacements, used_fuzzy)`.
+pub fn edit_file_with_fuzzy(
+    path: &Path,
+    old_text: &str,
+    new_text: &str,
+    replace_all: bool,
+) -> Result<(usize, bool), String> {
+    if old_text.is_empty() {
+        return Err("old_text must not be empty".to_owned());
+    }
+    let src = read_file_bounded(path, DEFAULT_READ_CAP_BYTES)?;
+    let is_crlf = src.contains("\r\n");
+    let nl = if is_crlf { "\r\n" } else { "\n" };
+    let (eff_old, eff_new) = if src.matches(old_text).count() == 0
+        && is_crlf
+        && !old_text.contains("\r\n")
+    {
+        (
+            old_text.replace('\n', "\r\n"),
+            new_text.replace('\n', "\r\n"),
+        )
+    } else {
+        (old_text.to_owned(), new_text.to_owned())
+    };
+    let count = src.matches(&eff_old).count();
+    if count > 0 {
+        if !replace_all && count > 1 {
+            return Err(format!(
+                "old_text matched {count} times in '{}'; provide more context or set replace_all=true",
+                path.display()
+            ));
+        }
+        let updated = if replace_all {
+            src.replace(&eff_old, &eff_new)
+        } else {
+            src.replacen(&eff_old, &eff_new, 1)
+        };
+        write_file_atomic(path, &updated)?;
+        return Ok((if replace_all { count } else { 1 }, false));
+    }
+
+    if replace_all {
+        return Err(format!("old_text not found in '{}'", path.display()));
+    }
+
+    // Fuzzy line-window match comparing trimmed lines.
+    let mut old_lines: Vec<&str> = old_text
+        .lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    if old_text.ends_with('\n') && old_lines.last() == Some(&"") {
+        old_lines.pop();
+    }
+    if old_lines.is_empty() || old_lines.iter().all(|l| l.trim().is_empty()) {
+        return Err(format!("old_text not found in '{}'", path.display()));
+    }
+
+    let mut src_lines: Vec<(usize, usize, &str)> = Vec::new(); // (start_byte, content_end_byte, line_no_nl)
+    let mut offset = 0usize;
+    for chunk in src.split_inclusive('\n') {
+        let len = chunk.len();
+        let no_nl = chunk
+            .strip_suffix("\r\n")
+            .or_else(|| chunk.strip_suffix('\n'))
+            .unwrap_or(chunk);
+        src_lines.push((offset, offset + no_nl.len(), no_nl));
+        offset += len;
+    }
+    if offset < src.len() {
+        let tail = &src[offset..];
+        let no_nl = tail.strip_suffix('\r').unwrap_or(tail);
+        src_lines.push((offset, offset + no_nl.len(), no_nl));
+    }
+
+    if src_lines.len() < old_lines.len() {
+        return Err(format!("old_text not found in '{}'", path.display()));
+    }
+
+    let mut hits = Vec::new();
+    for i in 0..=(src_lines.len() - old_lines.len()) {
+        let all_match = old_lines
+            .iter()
+            .enumerate()
+            .all(|(j, ol)| src_lines[i + j].2.trim() == ol.trim());
+        if all_match {
+            hits.push(i);
+        }
+    }
+
+    if hits.is_empty() {
+        return Err(format!("old_text not found in '{}'", path.display()));
+    }
+    if hits.len() > 1 {
+        return Err(format!(
+            "old_text fuzzy-matched {} locations in '{}'; provide more context",
+            hits.len(),
+            path.display()
+        ));
+    }
+
+    let start_idx = hits[0];
+    let end_idx = start_idx + old_lines.len() - 1;
+    let span_start = src_lines[start_idx].0;
+    let span_end = src_lines[end_idx].1;
+
+    fn lead_ws(s: &str) -> &str {
+        let idx = s.find(|c: char| !c.is_whitespace()).unwrap_or(s.len());
+        &s[..idx]
+    }
+    let src_indent = lead_ws(src_lines[start_idx].2);
+    let old_indent = lead_ws(old_lines[0]);
+
+    let new_lines: Vec<&str> = new_text
+        .lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let adjusted: Vec<String> = new_lines
+        .iter()
+        .map(|l| {
+            if l.trim().is_empty() {
+                String::new()
+            } else if let Some(rest) = l.strip_prefix(old_indent) {
+                format!("{src_indent}{rest}")
+            } else {
+                format!("{src_indent}{}", l.trim_start())
+            }
+        })
+        .collect();
+    let replacement = adjusted.join(nl);
+    let mut updated = String::with_capacity(src.len() + replacement.len());
+    updated.push_str(&src[..span_start]);
+    updated.push_str(&replacement);
+    updated.push_str(&src[span_end..]);
+    write_file_atomic(path, &updated)?;
+    Ok((1, true))
+}
+
 /// Sorted directory listing skipping noisy build/VCS dirs unless explicitly targeted.
 pub fn list_dir_entries(path: &Path, max_entries: usize) -> Result<Vec<String>, String> {
     let meta = fs::metadata(path).map_err(|e| format!("cannot stat '{}': {e}", path.display()))?;
@@ -359,9 +498,9 @@ pub fn fs_tool_entries() -> Vec<ToolEntry> {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 validate_path_text(raw)?;
-                let count = edit_file_exact(Path::new(raw), old_text, new_text, replace_all)?;
+                let (count, fuzzy) = edit_file_with_fuzzy(Path::new(raw), old_text, new_text, replace_all)?;
                 let bytes = fs::metadata(raw).map(|m| m.len()).unwrap_or(0);
-                Ok(json!({ "path": raw, "replacements": count, "bytes": bytes }).to_string())
+                Ok(json!({ "path": raw, "replacements": count, "fuzzy": fuzzy, "bytes": bytes }).to_string())
             })),
         },
         ToolEntry {
@@ -499,6 +638,33 @@ mod tests {
             read_file_bounded(&target, 1024).unwrap(),
             "alpha\r\nBETA\r\ngamma\r\n"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_file_fuzzy_matches_indentation_and_rejects_ambiguity() {
+        let dir = std::env::temp_dir().join(format!("ariadne-fuzzy-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("indent.rs");
+        write_file_atomic(&target, "fn main() {\r\n    let x = 1;\r\n    let y = 2;\r\n}\r\n")
+            .unwrap();
+
+        let (count, fuzzy) =
+            edit_file_with_fuzzy(&target, "let x = 1;\nlet y = 2;", "let x = 10;\nlet y = 20;", false)
+                .unwrap();
+        assert_eq!(count, 1);
+        assert!(fuzzy);
+        assert_eq!(
+            read_file_bounded(&target, 1024).unwrap(),
+            "fn main() {\r\n    let x = 10;\r\n    let y = 20;\r\n}\r\n"
+        );
+
+        let amb = dir.join("amb.rs");
+        write_file_atomic(&amb, "  a()\n    b()\n    a()\n      b()\n").unwrap();
+        let err = edit_file_with_fuzzy(&amb, "a()\nb()", "x()\ny()", false).unwrap_err();
+        assert!(err.contains("fuzzy-matched 2"), "got: {err}");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

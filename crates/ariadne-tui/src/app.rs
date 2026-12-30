@@ -15,10 +15,10 @@ use ariadne_cron::JobStore;
 use ariadne_desktop::{DesktopClient, TcpProxyClient};
 use ariadne_know::Catalogue;
 use ariadne_tools::{
-    DesktopActionBudget, MazeClient, McpClient, ToolEntry, ToolGate, ToolRegistry, WebsitePolicy,
-    desktop_tool_entries_with_budget, fs_tool_entries, maze_tool_entries, mcp_tool_entries,
-    patch_tool_entries, shell_tool_entries_with_interrupt, vision_tool_entries,
-    web_tool_entries_with_policy,
+    DeferredConfig, DesktopActionBudget, MazeClient, McpClient, ToolEntry, ToolGate, ToolRegistry,
+    WebsitePolicy, desktop_tool_entries_with_budget, fs_tool_entries, maze_tool_entries,
+    mcp_tool_entries_with_cache, patch_tool_entries, shell_tool_entries_with_interrupt,
+    vision_tool_entries, web_tool_entries_with_policy,
 };
 use serde_json::{Value, json};
 
@@ -257,6 +257,7 @@ pub struct RuntimeInfo {
     pub maze_client: Option<Arc<MazeClient>>,
     pub catalogue: Arc<Catalogue>,
     pub mcp_tools: usize,
+    pub deferred_tools: usize,
     pub cron_jobs: usize,
     pub read_only: bool,
     pub subagents: SubagentStore,
@@ -1089,13 +1090,15 @@ pub fn build_registry_with_interrupt(
     }
 
     let mut mcp_tools = 0usize;
+    let mcp_cache_dir = home.state().join("mcp-cache");
     for (name, sc) in &cfg.mcp.servers {
         if !sc.enabled || sc.url.trim().is_empty() {
             continue;
         }
         let timeout = Duration::from_millis(sc.timeout_ms.max(1000));
         if let Ok(client) = McpClient::new(&sc.url, &sc.headers, timeout)
-            && let Ok(entries) = mcp_tool_entries(name, Arc::new(client))
+            && let Ok(entries) =
+                mcp_tool_entries_with_cache(name, &sc.url, Arc::new(client), &mcp_cache_dir)
         {
             for entry in entries {
                 if sc.tools.get(&entry.name).is_some_and(|o| !o.enabled) {
@@ -1116,6 +1119,17 @@ pub fn build_registry_with_interrupt(
     };
     reg.apply_gate(&gate);
 
+    let dcfg = DeferredConfig {
+        enabled: cfg.tool_search.enabled,
+        threshold_pct: cfg.tool_search.threshold_pct,
+        search_default_limit: cfg.tool_search.search_default_limit,
+        max_search_limit: cfg.tool_search.max_search_limit,
+        always_load: cfg.tool_search.always_load.clone(),
+    };
+    let ctx_hint = (cfg.compression.fast_layer_tokens > 0)
+        .then_some(cfg.compression.fast_layer_tokens);
+    let deferred_tools = reg.configure_deferred(&dcfg, ctx_hint);
+
     let info = RuntimeInfo {
         desktop_ready,
         desktop_budget,
@@ -1123,6 +1137,7 @@ pub fn build_registry_with_interrupt(
         maze_client,
         catalogue,
         mcp_tools,
+        deferred_tools,
         cron_jobs,
         read_only: cfg.tools.read_only,
         subagents: new_subagent_store(),

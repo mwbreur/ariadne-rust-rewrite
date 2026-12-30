@@ -5,23 +5,72 @@
 //! and sanitizes `Mcp-Session-Id` before storing or re-sending.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::ToolEntry;
+use crate::fs_tools::write_file_atomic;
+use crate::hygiene::sanitize_tool_schema;
 use crate::maze::{parse_mcp_response, sanitize_session_id};
 
 const MCP_SESSION_HEADER: &str = "Mcp-Session-Id";
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpToolSpec {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedMcpPayload {
+    url: String,
+    specs: Vec<McpToolSpec>,
+}
+
+fn cache_file_path(cache_dir: &Path, server_name: &str) -> PathBuf {
+    let safe: String = server_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    cache_dir.join(format!("{safe}.json"))
+}
+
+pub fn load_cached_mcp_specs(
+    cache_dir: &Path,
+    server_name: &str,
+    url: &str,
+) -> Option<Vec<McpToolSpec>> {
+    let path = cache_file_path(cache_dir, server_name);
+    let raw = std::fs::read_to_string(path).ok()?;
+    let payload: CachedMcpPayload = serde_json::from_str(&raw).ok()?;
+    if payload.url != url {
+        return None;
+    }
+    Some(payload.specs)
+}
+
+pub fn save_cached_mcp_specs(
+    cache_dir: &Path,
+    server_name: &str,
+    url: &str,
+    specs: &[McpToolSpec],
+) -> Result<(), String> {
+    std::fs::create_dir_all(cache_dir)
+        .map_err(|e| format!("mcp cache mkdir '{}': {e}", cache_dir.display()))?;
+    let path = cache_file_path(cache_dir, server_name);
+    let body = serde_json::to_string_pretty(&CachedMcpPayload {
+        url: url.to_owned(),
+        specs: specs.to_vec(),
+    })
+    .map_err(|e| format!("mcp cache serialize error: {e}"))?;
+    write_file_atomic(&path, &body)
 }
 
 /// Expand `${VAR}` occurrences from the process environment (unset vars expand to empty).
@@ -235,11 +284,12 @@ impl McpClient {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let input_schema = t
+            let raw_schema = t
                 .get("inputSchema")
                 .filter(|v| v.is_object())
                 .cloned()
                 .unwrap_or_else(|| json!({ "type": "object" }));
+            let input_schema = sanitize_tool_schema(&raw_schema);
             specs.push(McpToolSpec {
                 name: name.to_owned(),
                 description,
@@ -265,12 +315,10 @@ impl McpClient {
     }
 }
 
-/// Discover all tools from an MCP server and wrap them as executable `ToolEntry` values.
-pub fn mcp_tool_entries(server_name: &str, client: Arc<McpClient>) -> Result<Vec<ToolEntry>, String> {
-    let specs = client.list_tools()?;
+fn wrap_mcp_specs(server_name: &str, client: Arc<McpClient>, specs: Vec<McpToolSpec>) -> Vec<ToolEntry> {
     let prefix = format!("{server_name}_");
     let toolset = format!("mcp:{server_name}");
-    Ok(specs
+    specs
         .into_iter()
         .map(|spec| {
             let exposed_name = if spec.name.starts_with(&prefix) {
@@ -284,13 +332,41 @@ pub fn mcp_tool_entries(server_name: &str, client: Arc<McpClient>) -> Result<Vec
                 name: exposed_name,
                 toolset: toolset.clone(),
                 description: spec.description,
-                parameters: spec.input_schema,
+                parameters: sanitize_tool_schema(&spec.input_schema),
                 handler: Some(Arc::new(move |args: &Value| {
                     c.call_tool(&remote_name, args.clone())
                 })),
             }
         })
-        .collect())
+        .collect()
+}
+
+/// Discover all tools from an MCP server and wrap them as executable `ToolEntry` values.
+pub fn mcp_tool_entries(server_name: &str, client: Arc<McpClient>) -> Result<Vec<ToolEntry>, String> {
+    let specs = client.list_tools()?;
+    Ok(wrap_mcp_specs(server_name, client, specs))
+}
+
+/// Discover MCP tools live (persisting to `cache_dir`), falling back to cached specs if offline.
+pub fn mcp_tool_entries_with_cache(
+    server_name: &str,
+    url: &str,
+    client: Arc<McpClient>,
+    cache_dir: &Path,
+) -> Result<Vec<ToolEntry>, String> {
+    match client.list_tools() {
+        Ok(specs) => {
+            let _ = save_cached_mcp_specs(cache_dir, server_name, url, &specs);
+            Ok(wrap_mcp_specs(server_name, client, specs))
+        }
+        Err(err) => {
+            if let Some(cached) = load_cached_mcp_specs(cache_dir, server_name, url) {
+                Ok(wrap_mcp_specs(server_name, client, cached))
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -461,5 +537,37 @@ mod tests {
         assert_eq!(err, "bad arg");
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn mcp_schema_cache_roundtrips_and_invalidates_on_url_change() {
+        let dir = std::env::temp_dir().join(format!("ariadne-mcp-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let specs = vec![McpToolSpec {
+            name: "ping".to_owned(),
+            description: "Ping".to_owned(),
+            input_schema: json!({"type": "object", "properties": {}}),
+        }];
+        save_cached_mcp_specs(&dir, "demo", "http://127.0.0.1:1/mcp", &specs).unwrap();
+        assert_eq!(
+            load_cached_mcp_specs(&dir, "demo", "http://127.0.0.1:1/mcp").unwrap(),
+            specs
+        );
+        assert!(load_cached_mcp_specs(&dir, "demo", "http://127.0.0.1:2/mcp").is_none());
+
+        // Offline server falls back to cached schema seamlessly.
+        let offline = Arc::new(
+            McpClient::new(
+                "http://127.0.0.1:1/mcp",
+                &BTreeMap::new(),
+                Duration::from_millis(100),
+            )
+            .unwrap(),
+        );
+        let entries =
+            mcp_tool_entries_with_cache("demo", "http://127.0.0.1:1/mcp", offline, &dir).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "demo_ping");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
