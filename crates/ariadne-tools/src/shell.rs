@@ -1,11 +1,10 @@
 //! Cross-platform shell execution: secret env filtering, timeouts, output caps,
 //! and a minimal destructive-command guard (a guard, not a sandbox).
 
+use std::collections::BTreeMap;
 use std::io::Read;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(windows)]
-use std::sync::atomic::AtomicU64;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::ToolEntry;
+use crate::hygiene::{strip_ansi, terminal_failure_hint};
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 pub const MAX_TIMEOUT_MS: u64 = 600_000;
@@ -302,17 +302,159 @@ pub fn run_shell_interruptible(
         }
     }
 
-    let (stdout, stdout_truncated) = snapshot(&out_buf);
-    let (stderr, stderr_truncated) = snapshot(&err_buf);
-    Ok(json!({
-        "exit_code": status.and_then(|s| s.code()).unwrap_or(-1),
+    let (raw_stdout, stdout_truncated) = snapshot(&out_buf);
+    let (raw_stderr, stderr_truncated) = snapshot(&err_buf);
+    let stdout = strip_ansi(&raw_stdout);
+    let stderr = strip_ansi(&raw_stderr);
+    let exit_code = status.and_then(|s| s.code()).unwrap_or(-1);
+    let mut obj = json!({
+        "exit_code": exit_code,
         "timed_out": timed_out,
         "duration_ms": started.elapsed().as_millis() as u64,
         "stdout": stdout,
         "stderr": stderr,
         "stdout_truncated": stdout_truncated,
         "stderr_truncated": stderr_truncated,
-    }))
+    });
+    if let Some(hint) = terminal_failure_hint(cmd, exit_code, &stderr)
+        && let Some(m) = obj.as_object_mut()
+    {
+        m.insert("hint".to_owned(), json!(hint));
+    }
+    Ok(obj)
+}
+
+struct BackgroundJob {
+    cmd: String,
+    child: Child,
+    _script_guard: TempScript,
+    out_buf: Captured,
+    err_buf: Captured,
+    started: Instant,
+    exit_code: Option<i32>,
+}
+
+/// Manages background shell processes started via `run_terminal` (`background: true`).
+#[derive(Clone, Default)]
+pub struct JobManager {
+    jobs: Arc<Mutex<BTreeMap<String, BackgroundJob>>>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl JobManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn start(&self, cmd: &str) -> Result<Value, String> {
+        if cmd.trim().is_empty() {
+            return Err("command is required".to_owned());
+        }
+        if let Some(why) = shell_danger(cmd) {
+            return Err(format!("refused: {why}"));
+        }
+        let (mut proc, script_guard) = build_command(cmd);
+        proc.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, _) in std::env::vars_os() {
+            if let Some(name) = k.to_str()
+                && is_secret_env_name(name)
+            {
+                proc.env_remove(&k);
+            }
+        }
+        let mut child = proc
+            .spawn()
+            .map_err(|e| format!("failed to spawn background command: {e}"))?;
+        let pid = child.id();
+        let out_buf: Captured = Arc::new(Mutex::new((Vec::new(), false)));
+        let err_buf: Captured = Arc::new(Mutex::new((Vec::new(), false)));
+        if let Some(s) = child.stdout.take() {
+            let _ = drain_into(s, Arc::clone(&out_buf));
+        }
+        if let Some(s) = child.stderr.take() {
+            let _ = drain_into(s, Arc::clone(&err_buf));
+        }
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let id = format!("job-{seq}");
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        g.insert(
+            id.clone(),
+            BackgroundJob {
+                cmd: cmd.to_owned(),
+                child,
+                _script_guard: script_guard,
+                out_buf,
+                err_buf,
+                started: Instant::now(),
+                exit_code: None,
+            },
+        );
+        Ok(json!({ "job_id": id, "pid": pid, "status": "running" }))
+    }
+
+    pub fn list(&self) -> Value {
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        let mut items = Vec::with_capacity(g.len());
+        for (id, job) in g.iter_mut() {
+            if job.exit_code.is_none()
+                && let Ok(Some(st)) = job.child.try_wait()
+            {
+                job.exit_code = Some(st.code().unwrap_or(-1));
+            }
+            items.push(json!({
+                "job_id": id,
+                "cmd": job.cmd,
+                "running": job.exit_code.is_none(),
+                "exit_code": job.exit_code,
+                "elapsed_ms": job.started.elapsed().as_millis() as u64,
+            }));
+        }
+        json!({ "jobs": items })
+    }
+
+    pub fn output(&self, job_id: &str) -> Result<Value, String> {
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        let job = g
+            .get_mut(job_id)
+            .ok_or_else(|| format!("unknown job '{job_id}'"))?;
+        if job.exit_code.is_none()
+            && let Ok(Some(st)) = job.child.try_wait()
+        {
+            job.exit_code = Some(st.code().unwrap_or(-1));
+        }
+        let (raw_out, out_trunc) = snapshot(&job.out_buf);
+        let (raw_err, err_trunc) = snapshot(&job.err_buf);
+        Ok(json!({
+            "job_id": job_id,
+            "running": job.exit_code.is_none(),
+            "exit_code": job.exit_code,
+            "elapsed_ms": job.started.elapsed().as_millis() as u64,
+            "stdout": strip_ansi(&raw_out),
+            "stderr": strip_ansi(&raw_err),
+            "stdout_truncated": out_trunc,
+            "stderr_truncated": err_trunc,
+        }))
+    }
+
+    pub fn stop(&self, job_id: &str) -> Result<Value, String> {
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        let job = g
+            .get_mut(job_id)
+            .ok_or_else(|| format!("unknown job '{job_id}'"))?;
+        if job.exit_code.is_none() {
+            kill_process_tree(job.child.id());
+            let _ = job.child.kill();
+            let code = job.child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+            job.exit_code = Some(code);
+        }
+        Ok(json!({
+            "job_id": job_id,
+            "stopped": true,
+            "exit_code": job.exit_code,
+        }))
+    }
 }
 
 pub fn shell_tool_entries() -> Vec<ToolEntry> {
@@ -325,40 +467,85 @@ pub fn shell_tool_entries_with_interrupt(interrupt: Arc<AtomicBool>) -> Vec<Tool
 
 fn shell_tool_entries_opt(interrupt: Option<Arc<AtomicBool>>) -> Vec<ToolEntry> {
     let shell_name = if cfg!(windows) { "cmd.exe" } else { "sh" };
-    vec![ToolEntry {
-        name: "run_terminal".to_owned(),
-        toolset: "shell".to_owned(),
-        description: format!(
-            "Run a command through {shell_name} and return exit code, stdout, and stderr. Secret environment variables are stripped; output is capped at {} KiB.",
-            OUTPUT_CAP_BYTES / 1024
-        ),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "cmd": {"type": "string", "description": "The command line to run"},
-                "timeout_ms": {"type": "integer", "minimum": 100, "maximum": MAX_TIMEOUT_MS,
-                               "description": "Wall-clock limit (default 120000)"}
-            },
-            "required": ["cmd"]
-        }),
-        handler: Some(Arc::new(move |args: &Value| {
-            let cmd = args
-                .get("cmd")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing string 'cmd'".to_owned())?;
-            let timeout_ms = args
-                .get("timeout_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or(DEFAULT_TIMEOUT_MS)
-                .clamp(100, MAX_TIMEOUT_MS);
-            let res = run_shell_interruptible(
-                cmd,
-                Duration::from_millis(timeout_ms),
-                interrupt.as_deref(),
-            )?;
-            Ok(res.to_string())
-        })),
-    }]
+    let jobs = JobManager::new();
+    let jobs_start = jobs.clone();
+    vec![
+        ToolEntry {
+            name: "run_terminal".to_owned(),
+            toolset: "shell".to_owned(),
+            description: format!(
+                "Run a command through {shell_name} and return exit code, stdout, and stderr (ANSI-stripped, secrets stripped, capped at {} KiB). Set background=true to run asynchronously and manage with the 'job' tool.",
+                OUTPUT_CAP_BYTES / 1024
+            ),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "cmd": {"type": "string", "description": "The command line to run"},
+                    "timeout_ms": {"type": "integer", "minimum": 100, "maximum": MAX_TIMEOUT_MS,
+                                   "description": "Wall-clock limit (default 120000)"},
+                    "background": {"type": "boolean", "description": "Start asynchronously and return a job_id"}
+                },
+                "required": ["cmd"]
+            }),
+            handler: Some(Arc::new(move |args: &Value| {
+                let cmd = args
+                    .get("cmd")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing string 'cmd'".to_owned())?;
+                if args.get("background").and_then(Value::as_bool) == Some(true) {
+                    return Ok(jobs_start.start(cmd)?.to_string());
+                }
+                let timeout_ms = args
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(DEFAULT_TIMEOUT_MS)
+                    .clamp(100, MAX_TIMEOUT_MS);
+                let res = run_shell_interruptible(
+                    cmd,
+                    Duration::from_millis(timeout_ms),
+                    interrupt.as_deref(),
+                )?;
+                Ok(res.to_string())
+            })),
+        },
+        ToolEntry {
+            name: "job".to_owned(),
+            toolset: "shell".to_owned(),
+            description: "Inspect or stop background shell jobs started by run_terminal(background=true).".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "output", "stop"]},
+                    "job_id": {"type": "string", "description": "Job id returned by run_terminal (required for output/stop)"}
+                },
+                "required": ["action"]
+            }),
+            handler: Some(Arc::new(move |args: &Value| {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing string 'action'".to_owned())?;
+                match action {
+                    "list" => Ok(jobs.list().to_string()),
+                    "output" => {
+                        let id = args
+                            .get("job_id")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "missing string 'job_id'".to_owned())?;
+                        Ok(jobs.output(id)?.to_string())
+                    }
+                    "stop" => {
+                        let id = args
+                            .get("job_id")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "missing string 'job_id'".to_owned())?;
+                        Ok(jobs.stop(id)?.to_string())
+                    }
+                    other => Err(format!("unknown job action '{other}' (use list, output, stop)")),
+                }
+            })),
+        },
+    ]
 }
 
 #[cfg(test)]
@@ -444,5 +631,44 @@ mod tests {
         let err = run_shell_interruptible(cmd, Duration::from_secs(10), Some(&flag)).unwrap_err();
         assert_eq!(err, "interrupted");
         assert!(t0.elapsed() < Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn background_job_lifecycle_list_output_stop() {
+        let mgr = JobManager::new();
+        let cmd = if cfg!(windows) {
+            "echo bg-ready & ping -n 6 127.0.0.1 >nul"
+        } else {
+            "echo bg-ready; sleep 5"
+        };
+        let started = mgr.start(cmd).unwrap();
+        let id = started["job_id"].as_str().unwrap().to_owned();
+        assert_eq!(started["status"], "running");
+
+        let listed = mgr.list();
+        assert_eq!(listed["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["jobs"][0]["job_id"], id);
+
+        thread::sleep(Duration::from_millis(150));
+        let out = mgr.output(&id).unwrap();
+        assert_eq!(out["job_id"], id);
+
+        let stopped = mgr.stop(&id).unwrap();
+        assert_eq!(stopped["stopped"], true);
+
+        let out2 = mgr.output(&id).unwrap();
+        assert_eq!(out2["running"], false);
+    }
+
+    #[test]
+    fn run_shell_attaches_hint_on_missing_command() {
+        let res = run_shell("definitely_no_such_ariadne_cmd_xyz", Duration::from_secs(5)).unwrap();
+        assert_ne!(res["exit_code"], 0);
+        assert!(
+            res.get("hint")
+                .and_then(Value::as_str)
+                .is_some_and(|h| h.contains("PATH")),
+            "got: {res}"
+        );
     }
 }

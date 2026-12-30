@@ -1147,7 +1147,7 @@ impl TuiState {
             epoch: 0,
             msg_count: init_msgs,
             calls_total: 0,
-            deferred_tools: 0,
+            deferred_tools: info.deferred_tools,
             last_metrics: CallMetrics::default(),
             tps_hist: Vec::new(),
             read_only: info.read_only,
@@ -4099,6 +4099,14 @@ fn summarize_tool_args(name: &str, raw: &str) -> String {
         "run_terminal" => {
             let cmd = v.get("cmd").and_then(Value::as_str).unwrap_or("");
             clip_chars(cmd, 120)
+        }
+        "job" => {
+            let act = v.get("action").and_then(Value::as_str).unwrap_or("");
+            if let Some(id) = v.get("job_id").and_then(Value::as_str) {
+                format!("{act} {id}")
+            } else {
+                act.to_owned()
+            }
         }
         "mazemaker_recall" => {
             let q = v.get("query").and_then(Value::as_str).unwrap_or("");
@@ -7375,6 +7383,7 @@ mod tests {
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
+            deferred_tools: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -7475,6 +7484,7 @@ mod tests {
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
+            deferred_tools: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -7614,6 +7624,7 @@ mod tests {
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
+            deferred_tools: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -7711,6 +7722,7 @@ mod tests {
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
+            deferred_tools: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -7756,6 +7768,7 @@ mod tests {
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
+            deferred_tools: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -7819,6 +7832,7 @@ mod tests {
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
+            deferred_tools: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -7883,6 +7897,7 @@ mod tests {
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
+            deferred_tools: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -8026,6 +8041,7 @@ mod tests {
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
+            deferred_tools: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -8147,6 +8163,7 @@ mod tests {
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
+            deferred_tools: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -8259,6 +8276,7 @@ mod tests {
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
+            deferred_tools: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -8373,6 +8391,7 @@ mod tests {
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
+            deferred_tools: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -8480,6 +8499,7 @@ mod tests {
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
+            deferred_tools: 0,
         };
         let mut st = TuiState::new(
             "init-model".to_owned(),
