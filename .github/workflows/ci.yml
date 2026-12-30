@@ -29,3 +29,24 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --bin ariadne
+
+  cross-arch-check:
+    name: aarch64 cross-compile check (issue #42)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+
+      # Native C deps in the graph (ring via rustls) need a cross cc for this
+      # target; cc-rs probes for exactly `aarch64-linux-gnu-gcc`.
+      - name: Install aarch64 cross toolchain
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      # The seccomp syscall tables are architecture-gated (verified x86_64 only):
+      # prove the workspace still compiles on an unverified ABI, where Sandboxed
+      # refuses early and Restricted reports `seccomp_table: none` honestly.
+      - name: cargo check --target aarch64-unknown-linux-gnu
+        run: cargo check --workspace --all-targets --target aarch64-unknown-linux-gnu
