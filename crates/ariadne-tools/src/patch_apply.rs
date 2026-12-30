@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
-use crate::{DEFAULT_READ_CAP_BYTES, ToolEntry, validate_path_text, write_file_atomic};
+use crate::{DEFAULT_READ_CAP_BYTES, ToolEntry, validate_path_text};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Hunk {
@@ -334,18 +334,15 @@ impl PatchFs for RealPatchFs {
     }
 
     fn restore_bytes(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
-        let text = std::str::from_utf8(bytes);
-        match text {
-            Ok(s) => write_file_atomic(path, s),
-            Err(_) => {
-                let tmp = self.stage_write(path, bytes)?;
-                if let Err(e) = replace_file_atomic(&tmp, path) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(e);
-                }
-                Ok(())
-            }
+        // Use the platform-aware replacement path for both text and binary data.
+        // On Windows, write_file_atomic()'s plain rename cannot replace an
+        // existing destination, which is exactly what rollback must do.
+        let tmp = self.stage_write(path, bytes)?;
+        if let Err(e) = replace_file_atomic(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
+        Ok(())
     }
 }
 
