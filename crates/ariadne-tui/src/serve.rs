@@ -709,6 +709,66 @@ fn handle_conn(
                 Err(e) => write_json(&mut stream, "502 Bad Gateway", &json!({ "error": e })),
             }
         }
+        ("GET", "/api/learn/status") => {
+            let paths = ariadne_learn::inspect::InspectPaths {
+                learn_dir: home.learn(),
+                skills_root: home.skills(),
+            };
+            let res = ariadne_learn::inspect::status(&paths);
+            let stats = Ledger::load_readonly(&home.learn()).ok();
+            let code = if res.ok { "200 OK" } else { "500 Internal Server Error" };
+            write_json(&mut stream, code, &json!({ "ok": res.ok, "text": res.text, "stats": stats }));
+        }
+        ("GET", p) if p.starts_with("/api/learn/why/") => {
+            let skill = p.trim_start_matches("/api/learn/why/");
+            let paths = ariadne_learn::inspect::InspectPaths {
+                learn_dir: home.learn(),
+                skills_root: home.skills(),
+            };
+            let res = ariadne_learn::inspect::why(&paths, skill);
+            let code = if res.ok { "200 OK" } else { "400 Bad Request" };
+            write_json(&mut stream, code, &json!({ "ok": res.ok, "skill": skill, "text": res.text }));
+        }
+        ("GET", "/api/learn/report") => {
+            let paths = ariadne_learn::inspect::InspectPaths {
+                learn_dir: home.learn(),
+                skills_root: home.skills(),
+            };
+            let res = ariadne_learn::inspect::report(&paths);
+            let code = if res.ok { "200 OK" } else { "500 Internal Server Error" };
+            write_json(&mut stream, code, &json!({ "ok": res.ok, "report": res.text }));
+        }
+        ("GET", "/api/learn/export") => {
+            let paths = ariadne_learn::inspect::InspectPaths {
+                learn_dir: home.learn(),
+                skills_root: home.skills(),
+            };
+            let res = ariadne_learn::inspect::export_jsonl(&paths);
+            let code = if res.ok { "200 OK" } else { "500 Internal Server Error" };
+            write_json(&mut stream, code, &json!({ "ok": res.ok, "jsonl": res.text }));
+        }
+        ("POST", "/api/learn/forget") => {
+            if cfg.tools.read_only {
+                write_json(&mut stream, "403 Forbidden", &json!({ "error": "read-only mode is enabled" }));
+                return;
+            }
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": "invalid JSON" }));
+                return;
+            };
+            let skill = body.get("skill").and_then(Value::as_str).unwrap_or("").trim();
+            if skill.is_empty() {
+                write_json(&mut stream, "400 Bad Request", &json!({ "error": "skill is required" }));
+                return;
+            }
+            let paths = ariadne_learn::inspect::InspectPaths {
+                learn_dir: home.learn(),
+                skills_root: home.skills(),
+            };
+            let res = ariadne_learn::inspect::forget(&paths, skill, ariadne_core::now_unix());
+            let code = if res.ok { "200 OK" } else { "400 Bad Request" };
+            write_json(&mut stream, code, &json!({ "ok": res.ok, "text": res.text }));
+        }
         ("POST", "/api/learn/pin") => {
             let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
                 write_json(&mut stream, "400 Bad Request", &json!({ "error": "invalid JSON" }));
@@ -1780,7 +1840,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..7 {
                 let (s, _) = listener.accept().unwrap();
                 handle_conn(
                     s,
@@ -1809,6 +1869,43 @@ mod tests {
         );
         assert!(cmp_resp.starts_with("HTTP/1.1 200 OK"));
         assert!(cmp_resp.contains("\"seq\":1"));
+
+        let status_resp = send_raw(
+            addr,
+            "GET /api/learn/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer lk\r\n\r\n",
+        );
+        assert!(status_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(status_resp.contains("\"ok\":true"));
+
+        let why_resp = send_raw(
+            addr,
+            "GET /api/learn/why/demo-skill HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer lk\r\n\r\n",
+        );
+        assert!(why_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(why_resp.contains("demo-skill"));
+
+        let report_resp = send_raw(
+            addr,
+            "GET /api/learn/report HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer lk\r\n\r\n",
+        );
+        assert!(report_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(report_resp.contains("Ariadne Learn Report"));
+
+        let export_resp = send_raw(
+            addr,
+            "GET /api/learn/export HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer lk\r\n\r\n",
+        );
+        assert!(export_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(export_resp.contains("\"jsonl\""));
+
+        let forget_body = r#"{"skill":"demo-skill"}"#;
+        let forget_req = format!(
+            "POST /api/learn/forget HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer lk\r\nContent-Length: {}\r\n\r\n{forget_body}",
+            forget_body.len()
+        );
+        let forget_resp = send_raw(addr, &forget_req);
+        assert!(forget_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(forget_resp.contains("forgot 'demo-skill'"));
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&home_dir);

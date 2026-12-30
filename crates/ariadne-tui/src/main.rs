@@ -80,7 +80,7 @@ fn print_help() {
          \tdoctor          Probe live LLM, MazeMaker, desktopd, and local stores with latencies\n\
          \tlogs [N]        Show last N lines from <home>/logs/ariadne.log (default 40)\n\
          \ttools           List registered tool schemas (fs, shell, vision, web, skills, cron, maze, desktop v{PROTOCOL_VERSION})\n\
-         \tlearn [...]     status | compact\n\
+         \tlearn [...]     status | why <skill> | report | forget <skill> | export | compact\n\
          \tskills [...]    list | search <query> | route <prompt> | view <name> [file] | replay <file> [--k N]\n\
          \tcron [...]      list | add <name> <schedule> <prompt> | pause <id> | resume <id> | remove <id> | run\n\
          \tgateway [...]   devices | pair <name> | revoke <id>\n\
@@ -325,6 +325,10 @@ fn print_status(home: &AriadneHome, cfg: &Config) {
 
 fn print_learn(home: &AriadneHome, subargs: &[String]) -> i32 {
     let dir = home.learn();
+    let paths = ariadne_learn::inspect::InspectPaths {
+        learn_dir: dir.clone(),
+        skills_root: home.skills(),
+    };
     let action = subargs.first().map(String::as_str).unwrap_or("status");
     match action {
         "compact" => match Ledger::open_shared(&dir).and_then(|l| l.compact_snapshot()) {
@@ -337,33 +341,68 @@ fn print_learn(home: &AriadneHome, subargs: &[String]) -> i32 {
                 1
             }
         },
-        "status" => match Ledger::load_readonly(&dir) {
-            Ok(st) => {
-                let pct = st
-                    .tool_success_pct()
-                    .map(|p| format!("{p}%"))
-                    .unwrap_or_else(|| "n/a".to_owned());
-                println!("learn dir:   {}", dir.display());
-                println!("records:     {} (torn {} B)", st.records, st.torn_bytes);
-                println!("turns:       {}/{} ok", st.turns_ok, st.turns);
-                println!("tool calls:  {}/{} ok ({pct})", st.tool_ok, st.tool_calls);
-                println!("pins:        {}", st.pins);
-                if !st.by_tool.is_empty() {
-                    println!("by tool:");
-                    for (name, ts) in &st.by_tool {
-                        let avg = ts.total_ms.checked_div(ts.calls).unwrap_or(0);
-                        println!("  {:<22} {}/{} ok (avg {avg}ms)", name, ts.ok, ts.calls);
-                    }
-                }
+        "status" => {
+            let res = ariadne_learn::inspect::status(&paths);
+            if res.ok {
+                print!("{}", res.text);
                 0
-            }
-            Err(e) => {
-                eprintln!("ariadne learn: {e}");
+            } else {
+                eprintln!("ariadne learn status: {}", res.text);
                 1
             }
-        },
+        }
+        "why" => {
+            let Some(skill) = subargs.get(1) else {
+                eprintln!("usage: ariadne learn why <skill>");
+                return 2;
+            };
+            let res = ariadne_learn::inspect::why(&paths, skill);
+            if res.ok {
+                print!("{}", res.text);
+                0
+            } else {
+                eprintln!("ariadne learn why: {}", res.text);
+                1
+            }
+        }
+        "report" => {
+            let res = ariadne_learn::inspect::report(&paths);
+            if res.ok {
+                print!("{}", res.text);
+                0
+            } else {
+                eprintln!("ariadne learn report: {}", res.text);
+                1
+            }
+        }
+        "forget" => {
+            let Some(skill) = subargs.get(1) else {
+                eprintln!("usage: ariadne learn forget <skill>");
+                return 2;
+            };
+            let res = ariadne_learn::inspect::forget(&paths, skill, ariadne_core::now_unix());
+            if res.ok {
+                println!("{}", res.text);
+                0
+            } else {
+                eprintln!("ariadne learn forget: {}", res.text);
+                1
+            }
+        }
+        "export" => {
+            let res = ariadne_learn::inspect::export_jsonl(&paths);
+            if res.ok {
+                print!("{}", res.text);
+                0
+            } else {
+                eprintln!("ariadne learn export: {}", res.text);
+                1
+            }
+        }
         other => {
-            eprintln!("ariadne learn: unknown subcommand '{other}' (use: status | compact)");
+            eprintln!(
+                "ariadne learn: unknown subcommand '{other}' (use: status | why <skill> | report | forget <skill> | export | compact)"
+            );
             2
         }
     }
