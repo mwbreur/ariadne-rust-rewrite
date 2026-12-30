@@ -15,7 +15,7 @@ use ariadne_core::{
 use ariadne_cron::JobStore;
 use ariadne_desktop::{MAX_BINARY_BYTES, MAX_METADATA_BYTES, PROTOCOL_VERSION, default_socket_path};
 use ariadne_gateway::DeviceStore;
-use ariadne_know::Catalogue;
+use ariadne_know::{Catalogue, replay_catalogue};
 use ariadne_learn::Ledger;
 use ariadne_tools::{
     MazeClient, ToolRegistry, desktop_tool_entries, fs_tool_entries, patch_tool_entries,
@@ -81,7 +81,7 @@ fn print_help() {
          \tlogs [N]        Show last N lines from <home>/logs/ariadne.log (default 40)\n\
          \ttools           List registered tool schemas (fs, shell, vision, web, skills, cron, maze, desktop v{PROTOCOL_VERSION})\n\
          \tlearn [...]     status | compact\n\
-         \tskills [...]    list | search <query> | route <prompt> | view <name> [file]\n\
+         \tskills [...]    list | search <query> | route <prompt> | view <name> [file] | replay <file> [--k N]\n\
          \tcron [...]      list | add <name> <schedule> <prompt> | pause <id> | resume <id> | remove <id> | run\n\
          \tgateway [...]   devices | pair <name> | revoke <id>\n\
          \tprovider [...]  list | add <name> <url> [model] [key|$ENV] | use <name|default> | remove <name> | presets | test [name]\n\
@@ -436,8 +436,58 @@ fn print_skills(home: &AriadneHome, subargs: &[String]) -> i32 {
                 }
             }
         }
+        "replay" => {
+            let Some(file) = subargs.get(1) else {
+                eprintln!("usage: ariadne skills replay <file> [--k N]");
+                return 2;
+            };
+            let mut k = 3usize;
+            let mut i = 2usize;
+            while i < subargs.len() {
+                if subargs[i] == "--k" {
+                    let Some(val) = subargs.get(i + 1) else {
+                        eprintln!("ariadne skills replay: --k requires a positive integer");
+                        return 2;
+                    };
+                    match val.parse::<usize>() {
+                        Ok(n) if n > 0 => k = n,
+                        _ => {
+                            eprintln!("ariadne skills replay: invalid --k '{val}'");
+                            return 2;
+                        }
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            let content = match std::fs::read_to_string(file) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("ariadne skills replay: cannot read '{file}': {e}");
+                    return 1;
+                }
+            };
+            let priors = Ledger::load_readonly(&home.learn())
+                .map(|s| s.priors())
+                .unwrap_or_default();
+            let sum = replay_catalogue(&cat, &content, k, &priors);
+            println!(
+                "replay: total={} hit@1={} ({:.1}%) hit@{k}={} ({:.1}%) misses={}",
+                sum.total,
+                sum.hit_at_1,
+                sum.prec_at_1() * 100.0,
+                sum.hit_at_k,
+                sum.hit_rate() * 100.0,
+                sum.misses.len()
+            );
+            for m in &sum.misses {
+                println!("  MISS  {m}");
+            }
+            0
+        }
         other => {
-            eprintln!("ariadne skills: unknown subcommand '{other}' (use: list | search | route | view)");
+            eprintln!("ariadne skills: unknown subcommand '{other}' (use: list | search | route | view | replay)");
             2
         }
     }
