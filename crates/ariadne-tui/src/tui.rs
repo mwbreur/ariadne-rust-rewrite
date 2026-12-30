@@ -8014,6 +8014,7 @@ mod tests {
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
             deferred_tools: 0,
+            tripwire_rules: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -8115,6 +8116,7 @@ mod tests {
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
             deferred_tools: 0,
+            tripwire_rules: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -8257,6 +8259,7 @@ mod tests {
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
             deferred_tools: 0,
+            tripwire_rules: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -8355,6 +8358,7 @@ mod tests {
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
             deferred_tools: 0,
+            tripwire_rules: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -8401,6 +8405,7 @@ mod tests {
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
             deferred_tools: 0,
+            tripwire_rules: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -8465,6 +8470,7 @@ mod tests {
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
             deferred_tools: 0,
+            tripwire_rules: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -8530,6 +8536,7 @@ mod tests {
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
             deferred_tools: 0,
+            tripwire_rules: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -8674,6 +8681,7 @@ mod tests {
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
             deferred_tools: 0,
+            tripwire_rules: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -8796,6 +8804,7 @@ mod tests {
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
             deferred_tools: 0,
+            tripwire_rules: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -8909,6 +8918,7 @@ mod tests {
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
             deferred_tools: 0,
+            tripwire_rules: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -9024,6 +9034,7 @@ mod tests {
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
             deferred_tools: 0,
+            tripwire_rules: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),
@@ -9132,6 +9143,7 @@ mod tests {
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
             deferred_tools: 0,
+            tripwire_rules: 0,
         };
         let mut st = TuiState::new(
             "init-model".to_owned(),
@@ -9294,6 +9306,7 @@ mod tests {
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
             deferred_tools: 0,
+            tripwire_rules: 0,
         };
         let mut st = TuiState::new(
             "m".to_owned(),

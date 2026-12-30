@@ -3,11 +3,21 @@
 //! Ported conceptually from `ITERFORM/Ariadne` (`src/know/bm25.cpp`,
 //! `src/skills/registry.cpp`, `src/core/yaml.cpp`).
 
+pub mod engineering;
+pub mod trigger;
+pub mod tripwire;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+pub use engineering::{
+    CallRecord, EngineeringQuery, EvidenceUse, TurnStarted, engineering_failure, engineering_task,
+};
+pub use trigger::{TriggerConfig, TriggerDecision, TriggerKind, TurnTriggerTracker};
+pub use tripwire::{RuleAction, TripwireEngine, TripwireRule, load_rules_dir, parse_maze_rule_row};
 
 const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules"];
 const MAX_SKILL_BYTES: u64 = 512 * 1024;
@@ -148,12 +158,233 @@ struct DocIndex {
     len: f64,
 }
 
+/// Return a combined stopword set for the requested ISO language codes
+/// (`en`, `de`, `nl`, `fr`, `es`). Short technical tokens (`os`, `ci`, `var`,
+/// `id`, `io`, `fs`, `db`) are intentionally excluded.
+pub fn stopwords_for_languages(langs: &[String]) -> BTreeSet<&'static str> {
+    const EN: &[&str] = &[
+        "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "been",
+        "have", "has", "had", "not", "but", "you", "your", "can", "will", "into", "about",
+        "what", "when", "where", "which", "who", "how", "why", "all", "any", "our", "out",
+        "use", "used", "using", "just", "more", "some", "than", "then", "them", "they", "their",
+        "there", "here", "does", "did", "done", "also", "very", "too", "its", "one", "two",
+        "may", "might", "should", "would", "could", "over", "under", "again", "each", "both",
+    ];
+    const DE: &[&str] = &[
+        "der", "die", "das", "und", "für", "mit", "eine", "einen", "einem", "einer", "nicht",
+        "ist", "sind", "war", "werden", "wird", "auch", "noch", "nur", "schon", "wie", "was",
+        "oder", "aber", "bei", "nach", "über", "unter", "durch", "zum", "zur", "vom", "auf",
+        "aus", "dem", "den", "des", "sich", "ich", "wir", "ihr", "sie", "kann", "soll", "muss",
+    ];
+    const NL: &[&str] = &[
+        "het", "een", "van", "voor", "met", "dat", "die", "dit", "zijn", "was", "waren", "niet",
+        "maar", "ook", "nog", "wel", "als", "wat", "wie", "hoe", "waar", "aan", "bij", "uit",
+        "door", "over", "onder", "naar", "kan", "zal", "moet", "zou", "ons", "onze", "hun",
+        "heb", "heeft", "hebben", "wordt", "worden", "deze", "meer", "geen", "dan", "toch",
+    ];
+    const FR: &[&str] = &[
+        "les", "des", "une", "pour", "par", "avec", "dans", "sur", "sous", "que", "qui", "quoi",
+        "est", "sont", "était", "pas", "plus", "mais", "donc", "car", "nous", "vous", "ils",
+        "elles", "son", "ses", "leur", "leurs", "tout", "tous", "cette", "ces", "aux", "peut",
+        "faire", "comme", "même", "aussi", "très", "être", "avoir", "sans", "vers", "chez",
+    ];
+    const ES: &[&str] = &[
+        "los", "las", "una", "uno", "para", "por", "con", "sin", "que", "como", "pero", "mas",
+        "más", "del", "sus", "este", "esta", "estos", "estas", "ese", "esa", "son", "era",
+        "fue", "ser", "estar", "hay", "muy", "también", "todo", "todos", "donde", "cuando",
+        "sobre", "entre", "hasta", "desde", "puede", "hacer", "aquí", "alli", "allí", "solo",
+    ];
+
+    let mut set = BTreeSet::new();
+    for lang in langs {
+        let words: &[&str] = match lang.trim().to_ascii_lowercase().as_str() {
+            "en" | "english" => EN,
+            "de" | "german" => DE,
+            "nl" | "dutch" => NL,
+            "fr" | "french" => FR,
+            "es" | "spanish" => ES,
+            _ => continue,
+        };
+        set.extend(words.iter().copied());
+    }
+    set
+}
+
+/// Tokenize `text` and drop any token present in `stopwords`.
+pub fn tokenize_with_stopwords(text: &str, stopwords: &BTreeSet<&'static str>) -> Vec<String> {
+    tokenize(text)
+        .into_iter()
+        .filter(|t| !stopwords.contains(t.as_str()))
+        .collect()
+}
+
+/// Configuration for automatic suppression of repeatedly ignored skills.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RefusalConfig {
+    pub enabled: bool,
+    pub offers: usize,
+    pub floor: f64,
+    pub probe_turns: usize,
+}
+
+impl Default for RefusalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            offers: 8,
+            floor: 0.15,
+            probe_turns: 12,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct RefusalStat {
+    offers: usize,
+    opens: usize,
+    turns_since_probe: usize,
+}
+
+/// Suppresses skills whose open rate falls below `floor` after `offers`, while
+/// periodically re-probing them every `probe_turns`.
+#[derive(Debug, Clone)]
+pub struct RefusalTracker {
+    cfg: RefusalConfig,
+    stats: BTreeMap<String, RefusalStat>,
+}
+
+impl RefusalTracker {
+    pub fn new(cfg: RefusalConfig) -> Self {
+        Self {
+            cfg,
+            stats: BTreeMap::new(),
+        }
+    }
+
+    pub fn record_offer(&mut self, skill: &str) {
+        let st = self.stats.entry(skill.to_owned()).or_default();
+        st.offers += 1;
+    }
+
+    pub fn record_open(&mut self, skill: &str) {
+        let st = self.stats.entry(skill.to_owned()).or_default();
+        st.opens += 1;
+        st.turns_since_probe = 0;
+    }
+
+    /// Return `true` if `skill` should be skipped on this turn.
+    pub fn is_refused(&mut self, skill: &str) -> bool {
+        if !self.cfg.enabled {
+            return false;
+        }
+        let Some(st) = self.stats.get_mut(skill) else {
+            return false;
+        };
+        if st.offers < self.cfg.offers {
+            return false;
+        }
+        let rate = st.opens as f64 / st.offers.max(1) as f64;
+        if rate >= self.cfg.floor {
+            return false;
+        }
+        st.turns_since_probe += 1;
+        if self.cfg.probe_turns > 0 && st.turns_since_probe >= self.cfg.probe_turns {
+            st.turns_since_probe = 0;
+            return false;
+        }
+        true
+    }
+}
+
+/// Aggregate accuracy metrics from `replay_catalogue`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplaySummary {
+    pub total: usize,
+    pub hit_at_1: usize,
+    pub hit_at_k: usize,
+    pub misses: Vec<String>,
+}
+
+impl ReplaySummary {
+    pub fn prec_at_1(&self) -> f64 {
+        if self.total == 0 {
+            0.0
+        } else {
+            self.hit_at_1 as f64 / self.total as f64
+        }
+    }
+
+    pub fn hit_rate(&self) -> f64 {
+        if self.total == 0 {
+            0.0
+        } else {
+            self.hit_at_k as f64 / self.total as f64
+        }
+    }
+}
+
+/// Replay a fixture of routing cases against `cat`.
+///
+/// Each non-empty, non-comment line may be either JSON
+/// (`{"query":"...","expected":"..."}` or `{"prompt":"...","skill":"..."}`)
+/// or tab-separated `query<TAB>expected`.
+pub fn replay_catalogue(
+    cat: &Catalogue,
+    content: &str,
+    k: usize,
+    priors: &BTreeMap<String, f64>,
+) -> ReplaySummary {
+    let limit = k.max(1);
+    let mut summary = ReplaySummary::default();
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parsed = if line.starts_with('{') {
+            serde_json::from_str::<serde_json::Value>(line).ok().and_then(|v| {
+                let q = v
+                    .get("query")
+                    .or_else(|| v.get("prompt"))
+                    .and_then(|x| x.as_str())?;
+                let exp = v
+                    .get("expected")
+                    .or_else(|| v.get("skill"))
+                    .and_then(|x| x.as_str())?;
+                Some((q.trim().to_owned(), exp.trim().to_owned()))
+            })
+        } else {
+            line.split_once('\t')
+                .map(|(q, exp)| (q.trim().to_owned(), exp.trim().to_owned()))
+        };
+        let Some((query, expected)) = parsed else {
+            continue;
+        };
+        if query.is_empty() || expected.is_empty() {
+            continue;
+        }
+        summary.total += 1;
+        let hits = cat.route(&query, limit, priors);
+        if hits.first().is_some_and(|h| h.name == expected) {
+            summary.hit_at_1 += 1;
+            summary.hit_at_k += 1;
+        } else if hits.iter().any(|h| h.name == expected) {
+            summary.hit_at_k += 1;
+        } else {
+            summary.misses.push(format!("{expected} <- {query}"));
+        }
+    }
+    summary
+}
+
 #[derive(Default)]
 pub struct Catalogue {
     cards: Vec<SkillCard>,
     docs: Vec<DocIndex>,
     df: BTreeMap<String, usize>,
     avg_len: f64,
+    stopwords: BTreeSet<&'static str>,
 }
 
 impl Catalogue {
@@ -161,11 +392,10 @@ impl Catalogue {
         Self::default()
     }
 
-    /// Recursively scan `root` for `SKILL.md` files (skipping symlinks and noisy dirs).
-    pub fn load_dir(root: &Path) -> Self {
+    fn scan_dir_cards(root: &Path) -> Vec<SkillCard> {
         let mut cards = Vec::new();
         if !root.is_dir() {
-            return Self::default();
+            return cards;
         }
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
@@ -234,10 +464,47 @@ impl Catalogue {
             }
         }
         cards.sort_by(|a, b| a.name.cmp(&b.name));
-        Self::from_cards(cards)
+        cards
+    }
+
+    /// Recursively scan `root` for `SKILL.md` files (skipping symlinks and noisy dirs).
+    pub fn load_dir(root: &Path) -> Self {
+        Self::from_cards(Self::scan_dir_cards(root))
+    }
+
+    /// Load skills across multiple roots with first-root-wins deduplication,
+    /// `disabled` filtering, and multilingual stopword removal.
+    pub fn load_dirs(
+        roots: &[PathBuf],
+        disabled: &[String],
+        stopword_languages: &[String],
+    ) -> Self {
+        let disabled_set: BTreeSet<&str> = disabled.iter().map(|s| s.trim()).collect();
+        let mut seen = BTreeSet::new();
+        let mut cards = Vec::new();
+        for root in roots {
+            for card in Self::scan_dir_cards(root) {
+                if disabled_set.contains(card.name.as_str()) {
+                    continue;
+                }
+                if seen.insert(card.name.clone()) {
+                    cards.push(card);
+                }
+            }
+        }
+        cards.sort_by(|a, b| a.name.cmp(&b.name));
+        let stopwords = stopwords_for_languages(stopword_languages);
+        Self::from_cards_with_stopwords(cards, stopwords)
     }
 
     pub fn from_cards(cards: Vec<SkillCard>) -> Self {
+        Self::from_cards_with_stopwords(cards, BTreeSet::new())
+    }
+
+    fn from_cards_with_stopwords(
+        cards: Vec<SkillCard>,
+        stopwords: BTreeSet<&'static str>,
+    ) -> Self {
         let mut docs = Vec::with_capacity(cards.len());
         let mut df: BTreeMap<String, usize> = BTreeMap::new();
         let mut total_len = 0.0;
@@ -251,7 +518,7 @@ impl Catalogue {
                 (card.description.as_str(), W_DESC),
                 (card.body.as_str(), W_BODY),
             ] {
-                for tok in tokenize(text) {
+                for tok in tokenize_with_stopwords(text, &stopwords) {
                     *tf.entry(tok).or_insert(0.0) += weight;
                     len += weight;
                 }
@@ -273,6 +540,7 @@ impl Catalogue {
             docs,
             df,
             avg_len,
+            stopwords,
         }
     }
 
@@ -305,7 +573,9 @@ impl Catalogue {
         limit: usize,
         priors: &BTreeMap<String, f64>,
     ) -> Vec<SearchHit> {
-        let q_terms: BTreeSet<String> = tokenize(query).into_iter().collect();
+        let q_terms: BTreeSet<String> = tokenize_with_stopwords(query, &self.stopwords)
+            .into_iter()
+            .collect();
         if q_terms.is_empty() || self.cards.is_empty() || limit == 0 {
             return Vec::new();
         }
@@ -563,5 +833,106 @@ mod tests {
         let hits = cat.route("please restart desktopd podman", 5, &BTreeMap::new());
         assert_eq!(hits[0].name, "desktop-ops");
         assert!(hits[0].score > hits[1].score);
+    }
+
+    #[test]
+    fn stopwords_filter_noise_while_keeping_short_tech_tokens() {
+        let sw = stopwords_for_languages(&["en".to_owned(), "nl".to_owned()]);
+        assert!(sw.contains("the"));
+        assert!(sw.contains("het"));
+        for tech in ["os", "ci", "var", "id", "io", "fs", "db"] {
+            assert!(!sw.contains(tech), "must not strip tech token {tech}");
+        }
+        let toks = tokenize_with_stopwords("the os ci db var id io fs het", &sw);
+        assert_eq!(toks, vec!["os", "ci", "db", "var", "id", "io", "fs"]);
+    }
+
+    #[test]
+    fn load_dirs_dedups_first_root_and_skips_disabled() {
+        let primary = temp_dir("primary");
+        let extra = temp_dir("extra");
+        for (root, name, desc) in [
+            (&primary, "shared-skill", "primary copy"),
+            (&extra, "shared-skill", "extra copy"),
+            (&extra, "extra-skill", "only in extra"),
+            (&extra, "muted-skill", "should be skipped"),
+        ] {
+            let d = root.join(name);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(
+                d.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {desc}\n---\nbody\n"),
+            )
+            .unwrap();
+        }
+        let cat = Catalogue::load_dirs(
+            &[primary.clone(), extra.clone()],
+            &["muted-skill".to_owned()],
+            &["en".to_owned()],
+        );
+        assert_eq!(cat.len(), 2);
+        assert_eq!(cat.find("shared-skill").unwrap().description, "primary copy");
+        assert!(cat.find("extra-skill").is_some());
+        assert!(cat.find("muted-skill").is_none());
+        let _ = fs::remove_dir_all(&primary);
+        let _ = fs::remove_dir_all(&extra);
+    }
+
+    #[test]
+    fn refusal_tracker_suppresses_ignored_skills_and_probes_periodically() {
+        let mut tr = RefusalTracker::new(RefusalConfig {
+            enabled: true,
+            offers: 4,
+            floor: 0.25,
+            probe_turns: 3,
+        });
+        for _ in 0..4 {
+            tr.record_offer("noisy");
+        }
+        assert!(tr.is_refused("noisy"));
+        assert!(tr.is_refused("noisy"));
+        // 3rd check probes again.
+        assert!(!tr.is_refused("noisy"));
+        // Opening resets refusal.
+        tr.record_open("noisy");
+        assert!(!tr.is_refused("noisy"));
+    }
+
+    #[test]
+    fn replay_catalogue_scores_jsonl_and_tsv_fixtures() {
+        let cards = vec![
+            SkillCard {
+                name: "rust-build".to_owned(),
+                description: "Compile and test cargo crates".to_owned(),
+                tags: vec!["cargo".to_owned(), "clippy".to_owned()],
+                triggers: vec![],
+                dir: PathBuf::from("."),
+                skill_md: PathBuf::from("SKILL.md"),
+                body: "cargo test".to_owned(),
+            },
+            SkillCard {
+                name: "desktop-ops".to_owned(),
+                description: "Isolated GUI automation".to_owned(),
+                tags: vec!["desktopd".to_owned()],
+                triggers: vec!["click button".to_owned()],
+                dir: PathBuf::from("."),
+                skill_md: PathBuf::from("SKILL.md"),
+                body: "desktop_snapshot".to_owned(),
+            },
+        ];
+        let cat = Catalogue::from_cards(cards);
+        let fixture = "\
+# comment
+{\"query\":\"run cargo clippy\",\"expected\":\"rust-build\"}
+click button now\tdesktop-ops
+{\"query\":\"something unknown\",\"expected\":\"missing-skill\"}
+";
+        let sum = replay_catalogue(&cat, fixture, 3, &BTreeMap::new());
+        assert_eq!(sum.total, 3);
+        assert_eq!(sum.hit_at_1, 2);
+        assert_eq!(sum.hit_at_k, 2);
+        assert_eq!(sum.misses.len(), 1);
+        assert!((sum.prec_at_1() - 2.0 / 3.0).abs() < 1e-6);
+        assert!((sum.hit_rate() - 2.0 / 3.0).abs() < 1e-6);
     }
 }

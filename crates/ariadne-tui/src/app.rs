@@ -13,7 +13,7 @@ use ariadne_agent::{
 use ariadne_core::{AriadneHome, Config};
 use ariadne_cron::JobStore;
 use ariadne_desktop::{DesktopClient, TcpProxyClient};
-use ariadne_know::Catalogue;
+use ariadne_know::{Catalogue, EngineeringQuery, RuleAction, TripwireEngine, engineering_task};
 use ariadne_tools::{
     DeferredConfig, DesktopActionBudget, MazeClient, McpClient, ToolEntry, ToolGate, ToolRegistry,
     WebsitePolicy, desktop_tool_entries_with_budget, fs_tool_entries, maze_tool_entries,
@@ -256,6 +256,7 @@ pub struct RuntimeInfo {
     pub maze_ready: bool,
     pub maze_client: Option<Arc<MazeClient>>,
     pub catalogue: Arc<Catalogue>,
+    pub tripwire_rules: usize,
     pub mcp_tools: usize,
     pub deferred_tools: usize,
     pub cron_jobs: usize,
@@ -1037,7 +1038,27 @@ pub fn build_registry_with_interrupt(
         reg.register(entry);
     }
 
-    let catalogue = Arc::new(Catalogue::load_dir(&home.skills()));
+    let catalogue = if cfg.skills.enabled {
+        let mut roots = vec![home.skills()];
+        for ext in &cfg.skills.external_dirs {
+            let trimmed = ext.trim();
+            if !trimmed.is_empty() {
+                roots.push(ariadne_core::expand_tilde(trimmed));
+            }
+        }
+        Arc::new(Catalogue::load_dirs(
+            &roots,
+            &cfg.skills.disabled,
+            &cfg.knowledge.stopword_languages,
+        ))
+    } else {
+        Arc::new(Catalogue::empty())
+    };
+    let tripwire_rules = if cfg.knowledge.rules {
+        TripwireEngine::from_dirs(&[home.root().join("rules"), PathBuf::from("rules")]).len()
+    } else {
+        0
+    };
     let learn_ledger = if cfg.learn.enabled {
         ariadne_learn::Ledger::open_shared(home.learn()).ok()
     } else {
@@ -1136,6 +1157,7 @@ pub fn build_registry_with_interrupt(
         maze_ready,
         maze_client,
         catalogue,
+        tripwire_rules,
         mcp_tools,
         deferred_tools,
         cron_jobs,
@@ -1154,10 +1176,62 @@ pub fn build_agent(home: &AriadneHome, cfg: &Config) -> Result<(Agent, RuntimeIn
     let (child_registry, mut info) =
         build_registry_with_interrupt(home, cfg, Arc::clone(&interrupt));
 
+    let tripwire = if cfg.knowledge.rules {
+        let eng = TripwireEngine::from_dirs(&[home.root().join("rules"), PathBuf::from("rules")]);
+        info.tripwire_rules = eng.len();
+        (!eng.is_empty()).then(|| Arc::new(Mutex::new(eng)))
+    } else {
+        info.tripwire_rules = 0;
+        None
+    };
+
     // Parent gets delegate_task; children get child_registry (no nesting).
     let mut parent_reg = ToolRegistry::new();
     for entry in child_registry.all() {
-        parent_reg.register(entry.clone());
+        let mut wrapped = entry.clone();
+        if let Some(ref tw) = tripwire
+            && let Some(orig) = wrapped.handler.take()
+        {
+            let tw_c = Arc::clone(tw);
+            let tool_name = wrapped.name.clone();
+            wrapped.handler = Some(Arc::new(move |args: &Value| {
+                let args_json = args.to_string();
+                let mut warnings = Vec::new();
+                let mut veto: Option<String> = None;
+                if let Ok(mut guard) = tw_c.lock() {
+                    for rule in guard.check_once(&tool_name, &args_json) {
+                        match rule.action {
+                            RuleAction::Veto => {
+                                veto = Some(format!("tripwire veto [{}]: {}", rule.id, rule.message));
+                                break;
+                            }
+                            RuleAction::Warn => {
+                                warnings.push(format!("[tripwire warn: {}] {}", rule.id, rule.message));
+                            }
+                        }
+                    }
+                }
+                if let Some(msg) = veto {
+                    return Err(msg);
+                }
+                let mut res = orig(args);
+                if !warnings.is_empty() {
+                    let note = warnings.join("\n");
+                    match &mut res {
+                        Ok(out) => {
+                            out.push('\n');
+                            out.push_str(&note);
+                        }
+                        Err(err) => {
+                            err.push('\n');
+                            err.push_str(&note);
+                        }
+                    }
+                }
+                res
+            }));
+        }
+        parent_reg.register(wrapped);
     }
     parent_reg.register(make_delegate_tool(
         cfg.clone(),
@@ -1220,12 +1294,25 @@ pub fn build_agent(home: &AriadneHome, cfg: &Config) -> Result<(Agent, RuntimeIn
         && let Some(ref client) = info.maze_client
     {
         let c = Arc::clone(client);
+        let cwd_str = std::env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
         agent.set_recall_hook(Box::new(move |prompt: &str| {
             let trimmed = prompt.trim();
             if trimmed.chars().count() < 12 {
                 return None;
             }
-            match c.call_tool("mazemaker_recall", json!({ "query": trimmed, "limit": 5 })) {
+            let query = if engineering_task(trimmed) {
+                let eq = EngineeringQuery::from_turn(trimmed, &cwd_str).render(600);
+                if eq.is_empty() {
+                    trimmed.to_owned()
+                } else {
+                    format!("{trimmed}\n{eq}")
+                }
+            } else {
+                trimmed.to_owned()
+            };
+            match c.call_tool("mazemaker_recall", json!({ "query": query, "limit": 5 })) {
                 Ok(text) if !text.trim().is_empty() && !text.contains("\"count\":0") => Some(text),
                 _ => None,
             }
