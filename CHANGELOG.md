@@ -5,6 +5,13 @@ All notable changes to `ariadne-rust-rewrite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.1] - 2026-12-30
+
+### Fixed (Wave 8.1 — issues #39, #40; post-v1.7.0 exec hardening follow-ups)
+- **Sandbox-aware ordinary shell execution** (#39): `run_terminal` — foreground *and* background jobs — now launches through a `SandboxLauncher` derived from the same validated capability grants and configured profile (`execution.fabric.process_profile`) that the coordinator uses. Full/disabled keeps the documented passthrough; restricted profiles refuse per command, fail-closed with an explicit reason, never silently falling back to an unsandboxed child. Every result carries a `sandbox` key reporting what the kernel actually enforced (including honest `REFUSED by sandbox` reports); background job polling is non-blocking and reports enforcement once the child has exec'd. The kernel wiring was refactored into a reusable `attach_sandbox` so the coordinator path (`spawn_sandboxed`) and the launcher path share one verified implementation. New integration suite `crates/ariadne-exec/tests/shell_launcher.rs` (5 tests) drives the real registered handlers end to end, including fail-closed refusals on both paths.
+- **Configurable commit-gate adapters** (#40): `execution.fabric.commit_gate_adapters` — `build`/`test`/`invariant` entries are validated at config load (unknown kinds, build/test without a command, and pathless invariants are rejected with a clear reason instead of being silently ignored) and mapped to the exec verifier's adapters, so mutating nodes verify through configured commands. An empty list means the gate verifies nothing — stated explicitly rather than implied.
+- **`ariadne doctor` execution-fabric visibility**: reports fabric enabled/disabled, the effective process profile, this host's actual sandbox capability lines (`sandbox_capability_summary`), and the commit-gate adapter roster (or the explicit "mutating nodes are NOT verified" line when none are configured).
+
 ## [1.7.0] - 2026-12-31
 
 ### Added (Wave 8 — issue #32)

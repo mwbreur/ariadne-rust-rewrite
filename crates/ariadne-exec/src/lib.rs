@@ -26,7 +26,8 @@ pub use journal::{
     RecoveryStatus, scan_records, new_task_id,
 };
 pub use sandbox::{
-    SandboxEnforcement, SandboxError, SandboxPolicy, SandboxedProcess, sandbox_policy_from_grants,
+    SandboxEnforcement, SandboxError, SandboxPolicy, SandboxedProcess, ShellSandboxLauncher,
+    platform_refusal_reason, sandbox_capability_summary, sandbox_policy_from_grants,
     spawn_sandboxed,
 };
 pub use scheduler::{ScheduleResult, Scheduler, SchedulerOptions, partition_waves};
@@ -38,6 +39,7 @@ pub use validate::{
 };
 pub use verifier::{
     CommitGateResult, GateCheckReport, GateContext, GateState, VerifyAdapter, commit_gate,
+    gate_adapters_from_config,
 };
 
 use thiserror::Error;

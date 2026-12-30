@@ -719,6 +719,53 @@ pub struct FabricGrantConfig {
     pub expires_unix: u64,
 }
 
+/// One commit-gate verification adapter entry (issue #40). Plain data mirroring
+/// `ariadne_exec::VerifyAdapter` — core cannot depend on ariadne-exec, so the
+/// application maps validated entries at wiring time.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FabricGateAdapterConfig {
+    /// `"build"`, `"test"`, or `"invariant"` — validated at load ([`Self::validate`]).
+    pub kind: String,
+    /// Shell command run in the workspace (required for build/test kinds).
+    pub command: String,
+    /// Real-time budget in seconds; `0` uses the adapter default. Clamped by exec.
+    pub timeout_secs: u64,
+    /// Per-stream output cap in bytes; `0` uses the adapter default. Clamped by exec.
+    pub max_output_bytes: u64,
+    /// Filesystem paths that must exist for an invariant gate to pass.
+    pub must_exist: Vec<String>,
+    /// Filesystem paths that must NOT exist for an invariant gate to pass.
+    pub must_not_exist: Vec<String>,
+}
+
+impl FabricGateAdapterConfig {
+    /// Validate one entry at config load (issue #40): unknown kinds, build/test
+    /// without a command, and pathless invariants are rejected with a clear
+    /// reason instead of being silently ignored.
+    pub fn validate(&self) -> Result<(), String> {
+        match self.kind.trim() {
+            "build" | "test" => {
+                if self.command.trim().is_empty() {
+                    Err(format!("kind '{}' requires a non-empty 'command'", self.kind.trim()))
+                } else {
+                    Ok(())
+                }
+            }
+            "invariant" => {
+                if self.must_exist.is_empty() && self.must_not_exist.is_empty() {
+                    Err("kind 'invariant' requires at least one of 'must_exist' / 'must_not_exist'".to_owned())
+                } else {
+                    Ok(())
+                }
+            }
+            other => Err(format!(
+                "unknown kind '{other}' (expected 'build', 'test', or 'invariant')"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExecutionFabricConfig {
@@ -729,6 +776,11 @@ pub struct ExecutionFabricConfig {
     pub process_profile: String,
     #[serde(default)]
     pub grants: Vec<FabricGrantConfig>,
+    /// Commit-gate verify adapters (issue #40). Empty = the gate is configured
+    /// off; `ariadne doctor` states that explicitly instead of implying that
+    /// mutating nodes are verified when they are not.
+    #[serde(default)]
+    pub commit_gate_adapters: Vec<FabricGateAdapterConfig>,
 }
 
 impl Default for ExecutionFabricConfig {
@@ -740,6 +792,7 @@ impl Default for ExecutionFabricConfig {
             artifact_dir: String::new(),
             process_profile: "full".to_owned(),
             grants: Vec::new(),
+            commit_gate_adapters: Vec::new(),
         }
     }
 }
@@ -788,6 +841,13 @@ impl Config {
         }
         if cfg.desktop.transport.timeout_ms > 0 {
             cfg.desktop.timeout_ms = cfg.desktop.transport.timeout_ms;
+        }
+        for (i, adapter) in cfg.execution.fabric.commit_gate_adapters.iter().enumerate() {
+            adapter.validate().map_err(|reason| {
+                ConfigError::Validation(format!(
+                    "execution.fabric.commit_gate_adapters[{i}]: {reason}"
+                ))
+            })?;
         }
         Ok(cfg)
     }
@@ -955,6 +1015,43 @@ pub fn expand_tilde(raw: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_and_validates_commit_gate_adapters() {
+        let text = "execution:\n  fabric:\n    enabled: true\n    commit_gate_adapters:\n      - kind: build\n        command: cargo build\n      - kind: invariant\n        must_exist:\n          - out.txt\n";
+        let cfg = Config::from_yaml_str(text).unwrap();
+        let a = &cfg.execution.fabric.commit_gate_adapters;
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0].kind, "build");
+        assert_eq!(a[0].command, "cargo build");
+        assert_eq!(a[1].must_exist, vec!["out.txt".to_owned()]);
+
+        let bad_kind = "execution:\n  fabric:\n    commit_gate_adapters:\n      - kind: lint\n        command: cargo clippy\n";
+        let err = Config::from_yaml_str(bad_kind).unwrap_err();
+        assert!(
+            format!("{err}").contains("unknown kind 'lint'"),
+            "unexpected error: {err}"
+        );
+
+        let no_cmd = "execution:\n  fabric:\n    commit_gate_adapters:\n      - kind: test\n";
+        let err2 = Config::from_yaml_str(no_cmd).unwrap_err();
+        assert!(
+            format!("{err2}").contains("requires a non-empty 'command'"),
+            "unexpected error: {err2}"
+        );
+
+        let no_paths = "execution:\n  fabric:\n    commit_gate_adapters:\n      - kind: invariant\n";
+        let err3 = Config::from_yaml_str(no_paths).unwrap_err();
+        assert!(
+            format!("{err3}").contains("must_exist"),
+            "unexpected error: {err3}"
+        );
+
+        // Serialization round-trip preserves every field.
+        let yaml = serde_yaml_ng::to_string(&cfg.execution.fabric.commit_gate_adapters).unwrap();
+        let back: Vec<FabricGateAdapterConfig> = serde_yaml_ng::from_str(&yaml).unwrap();
+        assert_eq!(back, cfg.execution.fabric.commit_gate_adapters);
+    }
 
     #[test]
     fn parses_partial_yaml_with_defaults() {

@@ -892,9 +892,51 @@ fn run_doctor(home: &AriadneHome, cfg: &Config) -> i32 {
     {
         println!("  config    WARNING unknown top-level key(s): {}", unknown.join(", "));
     }
+
+    // 5. Execution fabric, sandbox profile and commit gate (issues #39/#40). The
+    // gate line states the truth either way: with no configured adapters, mutating
+    // nodes are NOT verified — never implied otherwise.
+    let fab = &cfg.execution.fabric;
+    if !fab.enabled {
+        println!(
+            "  fabric    disabled — exec journal inactive; run_terminal runs without kernel isolation by configuration"
+        );
+    } else {
+        let profile = fab.process_profile.trim();
+        println!(
+            "  fabric    enabled (profile: {})",
+            if profile.is_empty() { "full" } else { profile }
+        );
+        for line in ariadne_exec::sandbox_capability_summary() {
+            println!("  sandbox   {line}");
+        }
+        let adapters = &fab.commit_gate_adapters;
+        if adapters.is_empty() {
+            println!(
+                "  gate      no commit-gate adapters configured — mutating nodes are NOT verified (opt in via execution.fabric.commit_gate_adapters)"
+            );
+        } else {
+            let described: Vec<String> = adapters
+                .iter()
+                .map(|a| {
+                    let kind = a.kind.trim();
+                    match kind {
+                        "build" | "test" => {
+                            let cmd: String = a.command.chars().take(48).collect();
+                            format!("{kind}({cmd})")
+                        }
+                        other => format!(
+                            "{other}({} path rule(s))",
+                            a.must_exist.len() + a.must_not_exist.len()
+                        ),
+                    }
+                })
+                .collect();
+            println!("  gate      {} adapter(s): {}", adapters.len(), described.join(", "));
+        }
+    }
     0
 }
-
 fn print_sessions(home: &AriadneHome) -> i32 {
     let dir = home.sessions();
     let list = list_sessions(&dir);
