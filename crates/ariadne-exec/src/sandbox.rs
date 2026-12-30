@@ -848,6 +848,7 @@ mod tests {
                 Ok(_) => panic!("non-linux must refuse isolation profiles closed"),
                 Err(other) => panic!("expected Unsupported refusal, got {other}"),
             }
+        }
 
         // Full keeps working exactly as before.
         let (program, args): (&str, Vec<String>) = if cfg!(target_os = "windows") {
