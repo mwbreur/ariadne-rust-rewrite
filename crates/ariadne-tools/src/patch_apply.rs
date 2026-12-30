@@ -226,6 +226,7 @@ enum ReplaceFailure {
     /// Windows two-step replacement moved `dest` to `backup_path`, failed to
     /// install `staged`, AND failed to move `backup_path` back to `dest`.
     /// `backup_path` is left on disk as recovery material.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     BackupRestoreFailed {
         dest: PathBuf,
         backup_path: PathBuf,
