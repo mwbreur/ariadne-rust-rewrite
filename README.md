@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <code>Rust 2024</code> · <code>Cargo Workspace (9 crates)</code> · <code>ratatui</code> · <code>reqwest + rustls</code> · <code>OpenAI-compatible /v1</code> · <code>Windows &amp; Linux</code>
+  <code>Rust 2024</code> · <code>Cargo Workspace (12 crates)</code> · <code>ratatui</code> · <code>reqwest + rustls</code> · <code>OpenAI-compatible /v1</code> · <code>Windows &amp; Linux</code>
 </p>
 
 ---
@@ -26,6 +26,7 @@
 It combines:
 
 - A shared native agent execution loop across the TUI, headless CLI, and HTTP server.
+- An execution fabric for typed tool contracts, capability-grant validation, conflict-aware scheduling, durable journaling, optional verification, and OS sandbox integration.
 - Live OpenAI-compatible `/v1` SSE streaming with `/props` probing, reasoning effort ladder, OpenRouter attribution headers, `model.extra` passthrough, and `Retry-After` total-budget handling.
 - Runtime-discovered Model Context Protocol (MCP) tools and native coding, patch, shell, vision, web, skills, cron, MazeMaker, and `desktopd` tools.
 - An append-oriented `TapeWindow` designed for inference-prefix reuse, explicit epochs, KV watermarks, and `/rebase`.
