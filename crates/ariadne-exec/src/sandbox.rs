@@ -830,4 +830,42 @@ mod tests {
         let online = super::linux::escape_syscalls(true);
         assert!(!online.contains(&41u32));
     }
+
+    // Issue #31 verification: fail-closed refusal must hold on every non-linux
+    // target. The windows/macos CI jobs run `cargo test --workspace`, so this
+    // exercises the platform_refusal path for real instead of assuming it.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn non_linux_refuses_isolation_profiles_and_keeps_full_working() {
+        let cwd = std::env::temp_dir();
+        for profile in [ExecutionProfile::Restricted, ExecutionProfile::Sandboxed] {
+            let policy = SandboxPolicy {
+                profile,
+                ..Default::default()
+            };
+            match spawn_sandboxed("true", &[], &cwd, &policy) {
+                Err(SandboxError::Unsupported { .. }) => {}
+                Ok(_) => panic!("non-linux must refuse isolation profiles closed"),
+                Err(other) => panic!("expected Unsupported refusal, got {other}"),
+            }
+
+        // Full keeps working exactly as before.
+        let (program, args): (&str, Vec<String>) = if cfg!(target_os = "windows") {
+            ("cmd", vec!["/C".into(), "exit".into(), "0".into()])
+        } else {
+            ("true", Vec::new())
+        };
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut sandboxed = spawn_sandboxed(
+            program,
+            &arg_refs,
+            &cwd,
+            &SandboxPolicy {
+                profile: ExecutionProfile::Full,
+                ..Default::default()
+            },
+        )
+        .expect("Full profile must keep working on non-linux");
+        assert!(sandboxed.child.wait().unwrap().success());
+    }
 }
