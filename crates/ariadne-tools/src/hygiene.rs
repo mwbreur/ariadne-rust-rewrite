@@ -53,7 +53,11 @@ pub fn terminal_failure_hint(cmd: &str, exit_code: i32, stderr: &str) -> Option<
     }
     let err = stderr.to_ascii_lowercase();
     let _c = cmd.to_ascii_lowercase();
-    if err.contains("command not found") || err.contains("is not recognized as") {
+    if exit_code == 127
+        || err.contains("command not found")
+        || err.contains(": not found")
+        || err.contains("is not recognized as")
+    {
         return Some("Command not found: verify the binary is installed and on PATH.");
     }
     if err.contains("permission denied") || err.contains("access is denied") {
