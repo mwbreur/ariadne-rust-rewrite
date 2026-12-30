@@ -334,7 +334,10 @@ mod sys {
         (exit_code(&status), reader.join().unwrap_or_default())
     }
 
-    /// The state letter from /proc/<pid>/stat ('R','S','D','T','Z',...), "" when unknown.
+    /// The state letter from /proc/<pid>/stat on Linux ('R','S','D','T','Z',...), or via
+    /// `ps -o state= -p <pid>` on non-Linux Unix (macOS/BSD where /proc does not exist);
+    /// "" when unknown.
+    #[cfg(target_os = "linux")]
     pub fn proc_state(pid: i32) -> String {
         let raw = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(r) => r,
@@ -343,6 +346,24 @@ mod sys {
         // The comm field is parenthesised and may contain spaces: cut after the LAST ')'.
         let Some(close) = raw.rfind(')') else { return String::new() };
         raw[close + 1..]
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_string()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn proc_state(pid: i32) -> String {
+        let Ok(out) = std::process::Command::new("ps")
+            .args(["-o", "state=", "-p", &pid.to_string()])
+            .output()
+        else {
+            return String::new();
+        };
+        if !out.status.success() {
+            return String::new();
+        }
+        String::from_utf8_lossy(&out.stdout)
             .split_whitespace()
             .next()
             .unwrap_or("")
@@ -508,5 +529,13 @@ noperiod 5\n";
         v.insert("A3B_THREADS".to_string(), "6".to_string());
         let c2 = crate::stack_conf::StackConf::new(v);
         assert_eq!(a3b_threads(&c2, 64), 6); // explicit wins
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proc_state_reports_current_process_alive() {
+        let st = proc_state(std::process::id() as i32);
+        assert!(!st.is_empty(), "expected non-empty process state for self");
+        assert!(!st.starts_with('Z'), "current process must not be a zombie: {st}");
     }
 }

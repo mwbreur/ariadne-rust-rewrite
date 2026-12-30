@@ -1,6 +1,6 @@
 # AGENTS.md — ariadne-rust-rewrite
 
-Cross-platform instructions for coding agents working in `ariadne-rust-rewrite` (Rust rewrite of `ITERFORM/Ariadne@23b7bf6`, binary name: `ariadne`).
+Cross-platform instructions for coding agents working in `ariadne-rust-rewrite` (Rust rewrite of `ITERFORM/Ariadne@RC-0.3.0`, binary name: `ariadne`).
 
 ## Scope & Architecture
 - **Target platforms:** Windows and Linux are primary; macOS builds live in a separate non-blocking workflow (`.github/workflows/macos.yml`).
@@ -9,6 +9,9 @@ Cross-platform instructions for coding agents working in `ariadne-rust-rewrite` 
 - **Workspace crates:**
   - `ariadne-core`: config schema (`config.yaml` + `DD_*` env overrides), paths (`AriadneHome`), session storage, logbook.
   - `ariadne-agent`: agent loop, prefix-stable context tape/epochs/watermarks, OpenAI-compatible SSE client + retries, secret redaction.
+  - `ariadne-exec`: execution graph and tool contracts, capability-grant validation, conflict-aware scheduler, durable WAL/artifacts, commit-gate verifier, and Linux sandbox launcher primitives.
+  - `ariadne-lab`: evolution laboratory for isolated candidate evaluation in Git worktrees, scoring, gated promotion, and rollback.
+  - `ariadne-limbo`: native local inference stack manager for supervising model servers and routing configurations.
   - `ariadne-tools`: fs/edit/`apply_patch`, `run_terminal`, `web_fetch` (SSRF guard), `view_image`, MazeMaker + MCP clients.
   - `ariadne-desktop`: `desktopd` v1 wire client (Unix socket / TCP proxy).
   - `ariadne-learn`: `fs2`-locked CRC32C journal (`seg-*.jnl`) compatible with C++ v1 binary frames.

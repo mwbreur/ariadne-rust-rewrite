@@ -5,10 +5,27 @@ All notable changes to `ariadne-rust-rewrite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.7.4] - 2026-12-30
+
+### Fixed
+- **macOS `ariadne-limbo` executable check (#55)**: converted `&str` paths via `std::ffi::CString::new` (rejecting embedded NULs) before calling `libc::access(..., libc::X_OK)` in `crates/ariadne-limbo/src/stack.rs`, fixing undefined behavior that caused `/bin/true` checks to fail on macOS.
+- **macOS `ariadne-limbo` test & `proc_state` portability**: switched `strata_config_join_and_profile_model_gate` in `crates/ariadne-limbo/tests/model_resolution.rs` from `/bin/true` to POSIX-guaranteed `/bin/sh`; added a `ps -o state= -p <pid>` fallback for `proc_state()` on non-Linux Unix targets (macOS/BSD) where `/proc/<pid>/stat` does not exist, with a unit test verifying `proc_state(self)`.
+
+### Docs
+- **Workspace & changelog cleanup (#50)**: refreshed `README.md`, `AGENTS.md`, and `docs/PARITY_MATRIX.md` to reflect all 12 workspace crates, the `HISTORY` tab (`F1`–`F5` / `F12` help), BOM-free Win32 `CF_UNICODETEXT` clipboard copy/paste, and Android release artifacts; backfilled missing `[1.3.20]`–`[1.7.3]` entries in `CHANGELOG.md`.
+
+## [1.7.3] - 2026-12-30
+
+### Fixed
+- **RC-0.3.0 columned `HISTORY` tab & Replay Step Inspector (#54)**: aligned Mode 0 Session List (`SESSION`, `STARTED`/`TIME`, `MODEL`, `STATS`, `PREVIEW`, 4-row detail strip, clickable `history_hits`) and Mode 1 Replay (`◂ SESSIONS` back badge, `[ALL|TURNS|TOOLS|ERRORS]` filter badge, aligned timeline columns, lower rounded **Step Inspector** box, `Right` to enter replay, `d`/`Enter` to toggle raw JSON) with `ITERFORM/Ariadne@RC-0.3.0`.
+
+## [1.7.2] - 2026-12-30
+
+### Fixed
+- **`HISTORY` tab layout, session merging & navigation (#53)**: rendered `Tab::History` inside `main_inner` so the top tab bar stays visible, added `load_session_history_with_sessions()` merging `harness.jsonl` (+ `.1`) with saved `state/sessions/*.json`, added unified `switch_tab()`, compact tab labels when narrow, `Ctrl+←`/`Ctrl+→` cycling, `F` key pass-through, and mouse-wheel scrolling on `HISTORY`.
 
 ### Docs (issue #51)
-- **Execution fabric setup guide**: new `docs/SETUP.md` §6 documents the fabric end-to-end — verified defaults (`enabled: false`, `full` profile, no grants, no verification adapters), the full/restricted/sandboxed ladder with per-platform and per-architecture fail-closed behaviour (the seccomp syscall table is x86_64-linux only; aarch64/Windows/macOS refuse hardened profiles with explicit reasons, never silently downgrading), grant semantics (`fs.read`/`fs.write`/`net.read`, workspace-vs-literal scopes, budget/expiry, private network namespace + socket-kill without a live `net.read` grant), commit-gate adapters (load-time validation, timeout/output caps) and the honest gate-vs-rollback limit. Troubleshooting renumbered to §7 with a sandbox-refusal entry.
+- **Execution fabric setup guide (#52)**: new `docs/SETUP.md` §6 documents the fabric end-to-end — verified defaults (`enabled: false`, `full` profile, no grants, no verification adapters), the full/restricted/sandboxed ladder with per-platform and per-architecture fail-closed behaviour (the seccomp syscall table is x86_64-linux only; aarch64/Windows/macOS refuse hardened profiles with explicit reasons, never silently downgrading), grant semantics (`fs.read`/`fs.write`/`net.read`, workspace-vs-literal scopes, budget/expiry, private network namespace + socket-kill without a live `net.read` grant), commit-gate adapters (load-time validation, timeout/output caps) and the honest gate-vs-rollback limit. Troubleshooting renumbered to §7 with a sandbox-refusal entry.
 - **Checked-in example configs**: `examples/config-fabric-starter.yaml` (`restricted`, any Linux arch) and `examples/config-fabric-restrictive.yaml` (`sandboxed`, x86_64-linux), loaded and validated through the real config loader by new `ariadne-core` tests on every run, so the docs cannot drift from the schema.
 
 ## [1.7.1] - 2026-12-30
@@ -29,6 +46,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Independent commit-gate verifier** (`crates/ariadne-exec/src/verifier.rs`): mutating nodes transit `Verifying → Verified → Committed` (or `NodeFailed`) through registered verify adapters (build/test/invariant), with journal records for every transition; read-only and plan nodes bypass the gate.
 - **Native Linux OS sandbox** (`crates/ariadne-exec/src/sandbox.rs`): post-fork child launcher with rlimits, user+mount namespace isolation (uid/gid mapped to the caller, `MS_PRIVATE|MS_REC`), `no_new_privs`, Landlock filesystem allow-list, seccomp-bpf syscall filter, environment strip, fail-closed flag pipe; Windows/Android refuse unenforceable policies instead of deceptively downgrading. *(Post-release correction: this entry originally claimed user/**net**/mount isolation — network-namespace isolation was never implemented in Wave 7 and is corrected ahead of the next release; see issue #44.)*
 - **Adversarial test suite** (`crates/ariadne-exec/tests/adversarial.rs`): real-child crash probes leave the WAL in `NeedsRecovery` with task-prefixed pending nodes, torn-tail detection, sandbox-escape denials (Landlock write denial, seccomp SIGKILL on socket syscalls), fail-closed policy refusal, and 200-way concurrent WAL append stress.
+
+## [1.6.0] - 2026-12-30
+
+### Added (Wave 6 — issues #30, #37)
+- **Execution Fabric core** (`crates/ariadne-exec`): added `ToolContract` (`Effect`/`Retry`/`Parallel`), `ResourceScope` conflict detection, JSON-Schema `validate_arguments` at `ToolRegistry::execute`, `FabricGrantConfig`, DAG scheduler/coordinator, durable WAL/artifacts, and narrowed child grants for `delegate_task`.
+
+## [1.5.0] - 2026-12-30
+
+### Added (Wave 5 — issues #29, #36)
+- **Learn skill authoring & lifecycle** (`crates/ariadne-learn`, `crates/ariadne-know`): added `RuleCredit`, episode detectors, `TemplateAuthor`, `Reviewer`, `SkillSink` (`learn.author`), probation/active/dormant/retired lifecycle (`.retired/`), human-always-overrides-learned precedence, and aligned `ariadne learn` / `/learn` / Web Mission Control inspect & reversible `forget`.
+
+## [1.4.3] - 2026-12-30
+
+### Added (Wave 4 — issues #28, #35)
+- **Knowledge router, engineering preflight & tripwires** (`crates/ariadne-know`): added multilingual stopwords, `Catalogue::load_dirs`, `RefusalTracker`, `replay_catalogue`, W1 §14 prompt discipline in `ariadne-agent`, tripwire handler wrapping & engineering preflight in `ariadne-tui`, and `ariadne skills replay`.
+
+## [1.4.2] - 2026-12-30
+
+### Added (Wave 3 — issues #27, #34)
+- **Interactive `HISTORY` tab & step-by-step replay** (`ariadne-core`, `ariadne-tui`): added `harness.jsonl` history loader and interactive session/replay tab.
+
+## [1.4.1] - 2026-12-30
+
+### Added (Wave 2 — issues #26, #33)
+- **Deferred tools & tool hygiene** (`ariadne-tools`, `ariadne-tui`): added deferred `tool_search`, background `job` tool, fuzzy `edit_file`, and tool-surface hygiene improvements.
+
+## [1.4.0] - 2026-12-30
+
+### Added (Wave 1 — issue #25)
+- **RC-0.3.0 config, desktop W18 & TUI parity**: aligned `ariadne-core`, `ariadne-desktop`, and `ariadne-tui` with upstream `ITERFORM/Ariadne@RC-0.3.0` contracts.
+
+## [1.3.20] - 2026-12-30
+
+### Fixed
+- **Windows `apply_patch` rollback hardening (#24)**: strengthened rollback safety and stale-target detection in `crates/ariadne-tools/src/patch_apply.rs`.
 
 ## [1.3.19] - 2026-12-30
 

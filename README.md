@@ -81,10 +81,10 @@ flowchart TB
 
 ## Highlights
 
-- **Upstream-faithful TUI (`ratatui`)**: `ARIADNE` / `C++` / `AGENTS` / `OPTIONS` tabs, gradient splash logo, 4-box telemetry sidebar (`gen`/`prefill` `t/s`, `ctx`, `reuse`, `tape · epoch N`, live MazeMaker `nodes · edges`), all **7 exact upstream skins** (`neural`, `sable`, `slate`, `amber`, `mint`, `graphite`, `paper`), dashed `◈ thought` boxes (`hide`/`tail`/`full`), boxed tool & `◈ mazemaker` recall cards, aligned Unicode Markdown tables, clickable `❐` copy icons on every card and code block, `turn N` dividers, bracketed paste, and instant `Esc` interrupt (≤50ms).
-- **Rich slash commands**: `/web [port]`, `/plan [show|clear|<text>]`, `/rebase [note]`, `/context`, `/effort [level]`, `/tab <name>`, `/compact`, `/confirm`, `/doctor`, `/status`, `/tools`, `/model [name]`, `/skills [q]`, `/cron [...]`, `/gateway [...]`, `/sessions`, `/resume <id>`, `/learn`, `/pin <note>`, `/maze <q>`, `/reasoning`, `/verbose`, `/skin [name]`, `/copy`, `/save <path>`, `/clear`, `/help` (`F5`).
+- **Upstream-faithful TUI (`ratatui`)**: `ARIADNE` / `C++` / `AGENTS` / `HISTORY` / `OPTIONS` tabs (`F1`–`F5`, `Ctrl+←/→`), gradient splash logo, 4-box telemetry sidebar (`gen`/`prefill` `t/s`, `ctx`, `reuse`, `tape · epoch N`, live MazeMaker `nodes · edges`), all **7 exact upstream skins** (`neural`, `sable`, `slate`, `amber`, `mint`, `graphite`, `paper`), dashed `◈ thought` boxes (`hide`/`tail`/`full`), boxed tool & `◈ mazemaker` recall cards, aligned Unicode Markdown tables, clickable `❐` copy icons on every card and code block, `turn N` dividers, bracketed paste, and instant `Esc` interrupt (≤50ms).
+- **Rich slash commands**: `/web [port]`, `/plan [show|clear|<text>]`, `/rebase [note]`, `/context`, `/effort [level]`, `/tab <name>`, `/history`, `/provider`, `/compact`, `/confirm`, `/doctor`, `/status`, `/tools`, `/model [name]`, `/skills [q]`, `/cron [...]`, `/gateway [...]`, `/sessions`, `/resume <id>`, `/learn`, `/pin <note>`, `/maze <q>`, `/reasoning`, `/verbose`, `/skin [name]`, `/copy`, `/save <path>`, `/clear`, `/help` (`F12`).
 - **One-step Web Mission Control**: launch via `ariadne web`, `/web` inside the TUI, or `ariadne --serve 127.0.0.1:8090 --open`. Includes streaming SSE chat, vision paste, Voice Mic, live Git diff viewer, model switcher, Doctor/Cron/Gateway/MazeMaker/Learn/Skills CRUD, collapsible **Live Desktop Preview** (`GET /api/desktop/snapshot`), and `X-Ariadne-Nonce` / `X-Ariadne-Timestamp` replay protection.
-- **Native Windows & Linux polish**: embedded Windows app icon (`assets/ariadne.ico` via `winresource`), UTF-16LE BOM clipboard copy, UTF-8 `cmd.exe` (`chcp 65001` + `PYTHONUTF8`), CRLF-preserving edits/patches, key repeat, transient rename retries, and `GetLocalTime` local timestamps.
+- **Native Windows & Linux polish**: embedded Windows app icon (`assets/ariadne.ico` via `winresource`), BOM-free Win32 `CF_UNICODETEXT` clipboard copy/paste, UTF-8 `cmd.exe` (`chcp 65001` + `PYTHONUTF8`), CRLF-preserving edits/patches, key repeat, transient rename retries, and `GetLocalTime` local timestamps.
 - **Security & reliability invariants**: tool-output secret redaction (PEM keys, `Bearer`, `sk-`, `ghp_`, `github_pat_`, `AKIA`, `xox*-`, `AIza`), canonicalized SSRF guard + `WebsitePolicy`, `ToolGate` (`--read-only` / `--confirm` / `tools.disabled`), constant-time Bearer token & device hash verification, and `NonceCache` replay defense.
 
 ## Quick Start
@@ -97,6 +97,7 @@ Download the latest binary from [GitHub Releases](https://github.com/mwbreur/ari
 
 - **Windows:** `ariadne-vX.Y.Z-windows-x86_64.exe` (with embedded Ariadne icon & version info)
 - **Linux:** `ariadne-vX.Y.Z-linux-x86_64` (`chmod +x ariadne-vX.Y.Z-linux-x86_64`)
+- **Android:** `ariadne-vX.Y.Z-android-arm64.apk` (one-tap APK) & `ariadne-vX.Y.Z-android-arm64` (Termux)
 - **macOS (best-effort):** `ariadne-vX.Y.Z-macos-aarch64`
 
 ### Build from Source
