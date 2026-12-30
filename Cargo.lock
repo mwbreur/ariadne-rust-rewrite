@@ -43,9 +43,10 @@ dependencies = [
 
 [[package]]
 name = "ariadne-agent"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "ariadne-core",
+ "ariadne-exec",
  "ariadne-tools",
  "reqwest",
  "serde_json",
@@ -54,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "ariadne-core"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -64,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "ariadne-cron"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "fs2",
  "serde",
@@ -74,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "ariadne-desktop"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -82,8 +83,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ariadne-exec"
+version = "1.6.0"
+dependencies = [
+ "ariadne-core",
+ "ariadne-tools",
+ "crc32c",
+ "fs2",
+ "getrandom 0.2.17",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "ariadne-gateway"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "fs2",
  "getrandom 0.2.17",
@@ -95,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "ariadne-know"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -103,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "ariadne-learn"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "crc32c",
  "fs2",
@@ -114,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "ariadne-tools"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "ariadne-desktop",
  "base64 0.22.1",
@@ -126,12 +142,13 @@ dependencies = [
 
 [[package]]
 name = "ariadne-tui"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "ariadne-agent",
  "ariadne-core",
  "ariadne-cron",
  "ariadne-desktop",
+ "ariadne-exec",
  "ariadne-gateway",
  "ariadne-know",
  "ariadne-learn",

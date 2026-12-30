@@ -710,6 +710,15 @@ impl Default for ApprovalsConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FabricGrantConfig {
+    pub capability: String,
+    pub scope: String,
+    pub budget: u64,
+    pub expires_unix: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExecutionFabricConfig {
@@ -718,6 +727,8 @@ pub struct ExecutionFabricConfig {
     pub journal_dir: String,
     pub artifact_dir: String,
     pub process_profile: String,
+    #[serde(default)]
+    pub grants: Vec<FabricGrantConfig>,
 }
 
 impl Default for ExecutionFabricConfig {
@@ -728,6 +739,7 @@ impl Default for ExecutionFabricConfig {
             journal_dir: String::new(),
             artifact_dir: String::new(),
             process_profile: "full".to_owned(),
+            grants: Vec::new(),
         }
     }
 }

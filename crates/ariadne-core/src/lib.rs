@@ -11,7 +11,7 @@ pub mod session;
 pub use config::{
     AgentConfig, ApprovalsConfig, Config, ConfigError, DesktopCaptureConfig, DesktopConfig,
     DesktopLimitsConfig, DesktopSecurityConfig, DesktopTransportConfig, DesktopViewerConfig,
-    ExecutionConfig, ExecutionFabricConfig, HighlightConfig, KnowledgeBudgetConfig,
+    ExecutionConfig, ExecutionFabricConfig, FabricGrantConfig, HighlightConfig, KnowledgeBudgetConfig,
     KnowledgeConfidenceConfig, KnowledgeConfig, KnowledgeMidTurnConfig, KnowledgeRankConfig,
     KnowledgeRefusalConfig, LearnConfig, McpConfig, McpServerConfig, McpToolOverride,
     MemoryConfig, MemorySoakConfig, ModelConfig, RetryConfig, SkillsConfig, ToolSearchConfig,

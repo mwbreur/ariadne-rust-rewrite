@@ -3,6 +3,7 @@
 //! Both the interactive TUI and headless mode build their toolsets from these
 //! factories, so tool schemas and handlers are never duplicated.
 
+pub mod contract;
 pub mod desktop_tools;
 pub mod fs_tools;
 pub mod hygiene;
@@ -20,6 +21,11 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+pub use contract::{
+    ArgError, Effect, Parallel, ResourceScope, Retry, ToolContract, builtin_contract,
+    format_arg_errors, is_builtin_tool, normalise_path, resolve_scope, scopes_conflict,
+    validate_arguments,
+};
 pub use desktop_tools::{
     DesktopActionBudget, call_desktop, call_desktop_with_cap, desktop_tool_entries,
     desktop_tool_entries_with_budget, desktop_tool_entries_with_client, is_desktop_action_method,
@@ -358,6 +364,10 @@ impl ToolRegistry {
         };
         if !args.is_object() {
             return failure(format!("arguments for '{name}' must be a JSON object"));
+        }
+        let arg_errs = contract::validate_arguments(&entry.parameters, &args);
+        if !arg_errs.is_empty() {
+            return failure(contract::format_arg_errors(name, &arg_errs));
         }
         match std::panic::catch_unwind(AssertUnwindSafe(|| handler(&args))) {
             Ok(Ok(output)) => ToolOutcome { ok: true, output },
