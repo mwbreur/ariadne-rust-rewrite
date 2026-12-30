@@ -248,12 +248,59 @@ impl Journal {
 
     /// Read-only verification of CRC32C frames, SHA-256 chain integrity, and pending barriers.
     pub fn verify_and_recover(dir: &Path) -> Result<JournalReport, ExecError> {
-        let segments = list_segments(dir);
-        let mut records = 0usize;
-        let mut torn_bytes = 0u64;
-        let mut expected_prev = GENESIS_HASH.to_owned();
+        let scan = scan_segments(dir)?;
         let mut pending: BTreeSet<String> = BTreeSet::new();
-        let mut blocked_reason: Option<String> = None;
+        for rec in &scan.records {
+            match &rec.kind {
+                JournalEntryKind::PreEffectBarrier { node_ids } => {
+                    for id in node_ids {
+                        pending.insert(format!("{}:{id}", rec.task_id));
+                    }
+                }
+                JournalEntryKind::NodeCompleted { node_id, .. } => {
+                    pending.remove(&format!("{}:{node_id}", rec.task_id));
+                }
+                _ => {}
+            }
+        }
+        let status = if let Some(reason) = scan.blocked_reason {
+            RecoveryStatus::BlockedForOperator { reason }
+        } else if scan.torn_bytes > 0 || !pending.is_empty() {
+            RecoveryStatus::NeedsRecovery {
+                pending_nodes: pending.into_iter().collect(),
+            }
+        } else {
+            RecoveryStatus::Clean
+        };
+
+        Ok(JournalReport {
+            records: scan.records.len(),
+            torn_bytes: scan.torn_bytes,
+            last_hash: scan.last_hash,
+            status,
+        })
+    }
+}
+
+/// One pass over the segment frames: the chain-valid records in order, how many trailing bytes
+/// were torn (last segment only), why a hard-corruption scan stopped early, and the chain head
+/// after the last decoded record.
+struct SegmentScan {
+    records: Vec<JournalRecord>,
+    torn_bytes: u64,
+    blocked_reason: Option<String>,
+    last_hash: String,
+}
+
+/// A single verified pass over every `seg-*.jnl` frame in `dir`: CRC32C per frame, the SHA-256
+/// chain from GENESIS_HASH, and frame JSON decoded into records. Shared by verify_and_recover
+/// and scan_records so both see byte-identical decode rules.
+fn scan_segments(dir: &Path) -> Result<SegmentScan, ExecError> {
+    let segments = list_segments(dir);
+    let mut records: Vec<JournalRecord> = Vec::new();
+    let mut torn_bytes = 0u64;
+    let mut expected_prev = GENESIS_HASH.to_owned();
+    let mut blocked_reason: Option<String> = None;
 
         'outer: for (seg_idx_pos, (_idx, seg_path)) in segments.iter().enumerate() {
             let is_last_seg = seg_idx_pos + 1 == segments.len();
@@ -303,13 +350,13 @@ impl Journal {
                     } else {
                         blocked_reason = Some(format!(
                             "CRC mismatch at record #{} (byte {pos})",
-                            records + 1
+                            records.len() + 1
                         ));
                     }
                     break 'outer;
                 }
                 let Ok(rec) = serde_json::from_slice::<JournalRecord>(payload) else {
-                    blocked_reason = Some(format!("malformed JSON at record #{}", records + 1));
+                    blocked_reason = Some(format!("malformed JSON at record #{}", records.len() + 1));
                     break 'outer;
                 };
                 if rec.prev_hash != expected_prev {
@@ -331,40 +378,37 @@ impl Journal {
                     blocked_reason = Some(format!("record hash mismatch at seq {}", rec.seq));
                     break 'outer;
                 }
-                match &rec.kind {
-                    JournalEntryKind::PreEffectBarrier { node_ids } => {
-                        for id in node_ids {
-                            pending.insert(format!("{}:{id}", rec.task_id));
-                        }
-                    }
-                    JournalEntryKind::NodeCompleted { node_id, .. } => {
-                        pending.remove(&format!("{}:{node_id}", rec.task_id));
-                    }
-                    _ => {}
-                }
-                expected_prev = rec.hash;
-                records += 1;
+                expected_prev = rec.hash.clone();
+                records.push(rec);
                 pos += HEADER_BYTES + len;
             }
         }
 
-        let status = if let Some(reason) = blocked_reason {
-            RecoveryStatus::BlockedForOperator { reason }
-        } else if torn_bytes > 0 || !pending.is_empty() {
-            RecoveryStatus::NeedsRecovery {
-                pending_nodes: pending.into_iter().collect(),
-            }
-        } else {
-            RecoveryStatus::Clean
-        };
-
-        Ok(JournalReport {
+        Ok(SegmentScan {
             records,
             torn_bytes,
+            blocked_reason,
             last_hash: expected_prev,
-            status,
         })
     }
+}
+
+/// Every journal record in `dir`, decoded and chain-verified — the lab scorecard's only input.
+/// Errs with `Integrity` when the scan hit hard corruption or a torn tail, so an Ok result is
+/// always a complete, verified ledger. A NeedsRecovery journal (pending barriers, no corruption)
+/// still decodes; recovery state stays verify_and_recover's business.
+pub fn scan_records(dir: &Path) -> Result<Vec<JournalRecord>, ExecError> {
+    let scan = scan_segments(dir)?;
+    if let Some(reason) = scan.blocked_reason {
+        return Err(ExecError::Integrity(format!("journal integrity: {reason}")));
+    }
+    if scan.torn_bytes > 0 {
+        return Err(ExecError::Integrity(format!(
+            "journal integrity: {} torn trailing bytes",
+            scan.torn_bytes
+        )));
+    }
+    Ok(scan.records)
 }
 
 fn chain_hash(seq: u64, prev_hash: &str, task_id: &str, ts_unix: u64, kind_json: &str) -> String {
