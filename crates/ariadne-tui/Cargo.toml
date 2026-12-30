@@ -18,6 +18,7 @@ ariadne-exec.workspace = true
 ariadne-gateway.workspace = true
 ariadne-know.workspace = true
 ariadne-learn.workspace = true
+ariadne-limbo.workspace = true
 ariadne-tools.workspace = true
 base64.workspace = true
 pulldown-cmark.workspace = true

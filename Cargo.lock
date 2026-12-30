@@ -162,6 +162,7 @@ dependencies = [
  "ariadne-gateway",
  "ariadne-know",
  "ariadne-learn",
+ "ariadne-limbo",
  "ariadne-tools",
  "base64 0.22.1",
  "pulldown-cmark",
