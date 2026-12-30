@@ -1064,7 +1064,9 @@ BAD LINE WITH NO EQUALS
         assert_eq!(model_path("", "/nonexistent/x.gguf", &paths), "");
         // Local models dir hit: <models>/<org>--<name>/<file>. A repo name no other test uses,
         // so a concurrently-set HF_HUB_CACHE (another test) cannot shadow it.
-        let local = dir.join("models/org--otherrepo/model.gguf");
+        // Component-wise joins on both sides: production joins models()/dir/file separately, and
+        // a single join("models/org--…") would keep forward slashes in its string form on Windows.
+        let local = dir.join("models").join("org--otherrepo").join("model.gguf");
         std::fs::create_dir_all(local.parent().unwrap()).unwrap();
         std::fs::write(&local, b"x").unwrap();
         assert_eq!(model_path("org/otherrepo", "model.gguf", &paths), local.to_str().unwrap());

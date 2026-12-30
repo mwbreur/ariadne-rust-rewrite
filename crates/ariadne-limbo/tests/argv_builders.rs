@@ -137,7 +137,9 @@ fn strata_picks_venv_python_when_present() {
     assert_eq!(argv, want);
     // Fixture B: no venv anywhere, STRATA_DIR unset — the cfg's parent decides the base and a
     // bare python3 leads.
-    let b_dir = home.home.join("strata-b/sub");
+    // Component-wise joins: production derives the base via Path::parent(), which recombines with
+    // native separators, so a fixture string keeping an internal '/' could never match on Windows.
+    let b_dir = home.home.join("strata-b").join("sub");
     std::fs::create_dir_all(&b_dir).expect("cfg dir");
     let cfg = b_dir.join("cfg.json");
     let c2 = home.write_conf(&[]);
