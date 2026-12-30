@@ -168,7 +168,13 @@ fn executable(p: &str) -> bool {
     if p.is_empty() {
         return false;
     }
-    unsafe { libc::access(p.as_ptr() as *const libc::c_char, libc::X_OK) == 0 }
+    // libc::access expects a NUL-terminated C string. Rust's str::as_ptr()
+    // only points to UTF-8 bytes and is not guaranteed to have a trailing NUL.
+    // Reject embedded NULs rather than passing an invalid path to libc.
+    let Ok(path) = std::ffi::CString::new(p) else {
+        return false;
+    };
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
 }
 
 /// The first quoted value after an "exe" key in JSON text (C++ regex `"exe"\s*:\s*"([^"]*)"`).
