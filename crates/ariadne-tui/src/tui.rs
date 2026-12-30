@@ -19,8 +19,8 @@ use ariadne_agent::{
 use ariadne_core::{
     AriadneHome, Config, HistoryIndex, HistoryLoadOptions, HistoryStep, LogLevel, Logbook, Message,
     ModelConfig, ProviderProfile, ProviderStore, Session, SessionHistory, builtin_provider_presets,
-    derive_title, list_sessions, load_session, load_session_history, new_session_id, now_unix,
-    save_session,
+    derive_title, list_sessions, load_session, load_session_history_with_sessions, new_session_id,
+    now_unix, save_session,
 };
 use ariadne_cron::JobStore;
 use ariadne_gateway::DeviceStore;
@@ -2916,7 +2916,7 @@ impl TuiState {
             .lock()
             .map(|v| v.iter().filter(|t| t.status == SubagentStatus::Running).count())
             .unwrap_or(0);
-        let tab_specs: [(Tab, String); 5] = [
+        let full_specs: [(Tab, String); 5] = [
             (Tab::Chat, "△ ARIADNE".to_owned()),
             (Tab::Cpp, "C++".to_owned()),
             (
@@ -2930,6 +2930,32 @@ impl TuiState {
             (Tab::History, "HISTORY".to_owned()),
             (Tab::Options, "OPTIONS".to_owned()),
         ];
+        let full_total: u16 = full_specs
+            .iter()
+            .enumerate()
+            .map(|(i, (_, l))| {
+                UnicodeWidthStr::width(l.as_str()) as u16 + 4 + u16::from(i + 1 < full_specs.len())
+            })
+            .sum();
+        let tab_specs: [(Tab, String); 5] =
+            if full_total <= transcript_area.width.saturating_sub(4) {
+                full_specs
+            } else {
+                [
+                    (Tab::Chat, "ARIADNE".to_owned()),
+                    (Tab::Cpp, "C++".to_owned()),
+                    (
+                        Tab::Agents,
+                        if delegates_running > 0 {
+                            format!("AG●{delegates_running}")
+                        } else {
+                            "AG".to_owned()
+                        },
+                    ),
+                    (Tab::History, "HIST".to_owned()),
+                    (Tab::Options, "OPT".to_owned()),
+                ]
+            };
         let b_st = Style::default().fg(th.border);
         let mut title_spans: Vec<Span<'static>> = Vec::new();
         self.tab_hits.clear();
@@ -3292,7 +3318,7 @@ impl TuiState {
                         ""
                     };
                     let header = format!(
-                        "{} session(s) · {} lines ({} malformed){status} · ↑↓ select · Enter replay · r resume · R reload",
+                        "{} session(s) · {} lines ({} malformed){status} · ↑↓ select · Enter replay · r resume · R reload · F1–F5 or Alt+1–5 switch tabs",
                         h.index.sessions.len(),
                         h.index.total_lines,
                         h.index.malformed_lines
@@ -3306,12 +3332,12 @@ impl TuiState {
                             if h.loading {
                                 "  loading harness.jsonl…"
                             } else {
-                                "  no recorded sessions in harness.jsonl yet."
+                                "  no recorded sessions in harness.jsonl or state/sessions yet."
                             },
                             Style::default().fg(th.dim),
                         )));
                     } else {
-                        let visible = area.height.saturating_sub(4).max(1) as usize;
+                        let visible = main_inner.height.saturating_sub(4).max(1) as usize;
                         let start = h
                             .session_sel
                             .saturating_sub(visible / 2)
@@ -3345,7 +3371,7 @@ impl TuiState {
                             lines.push(Line::from(Span::styled(row, st)));
                         }
                     }
-                    frame.render_widget(Paragraph::new(lines), area);
+                    frame.render_widget(Paragraph::new(lines), main_inner);
                 } else if let Some(sess) = h.selected_session() {
                     let filtered = h.filtered_steps();
                     let cache = sess
@@ -3364,12 +3390,12 @@ impl TuiState {
                         sess.duration_s(),
                         h.filter.label()
                     );
-                    let parts = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).split(area);
+                    let parts = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).split(main_inner);
                     frame.render_widget(
                         Paragraph::new(vec![
                             Line::from(Span::styled(summary, Style::default().fg(th.accent))),
                             Line::from(Span::styled(
-                                "─".repeat(area.width as usize),
+                                "─".repeat(main_inner.width as usize),
                                 Style::default().fg(th.dim),
                             )),
                         ]),
@@ -5898,8 +5924,32 @@ pub fn run_tui(
                         needs_redraw = true;
                     }
                     match m.kind {
-                    MouseEventKind::ScrollUp => state.scroll_up(3),
-                    MouseEventKind::ScrollDown => state.scroll_down(3),
+                    MouseEventKind::ScrollUp => {
+                        if state.tab == Tab::History {
+                            if state.history.in_replay {
+                                state.history.step_sel = state.history.step_sel.saturating_sub(1);
+                            } else {
+                                state.history.session_sel = state.history.session_sel.saturating_sub(1);
+                            }
+                        } else {
+                            state.scroll_up(3);
+                        }
+                    }
+                    MouseEventKind::ScrollDown => {
+                        if state.tab == Tab::History {
+                            if state.history.in_replay {
+                                let n = state.history.filtered_steps().len();
+                                if n > 0 {
+                                    state.history.step_sel = (state.history.step_sel + 1).min(n - 1);
+                                }
+                            } else if !state.history.index.sessions.is_empty() {
+                                state.history.session_sel = (state.history.session_sel + 1)
+                                    .min(state.history.index.sessions.len() - 1);
+                            }
+                        } else {
+                            state.scroll_down(3);
+                        }
+                    }
                     MouseEventKind::Down(MouseButton::Right) => paste_from_clipboard(&mut state),
                     MouseEventKind::Down(MouseButton::Left) if m.row == 0 => {
                         if let Some((_, _, tab)) = state
@@ -5908,7 +5958,7 @@ pub fn run_tui(
                             .copied()
                             .find(|(x0, x1, _)| m.column >= *x0 && m.column < *x1)
                         {
-                            state.tab = tab;
+                            switch_tab(&mut state, tab);
                         }
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
@@ -6122,29 +6172,27 @@ fn handle_key(
         KeyCode::Char('u') if ctrl => {
             state.input.clear();
         }
-        KeyCode::F(1) => state.tab = Tab::Chat,
-        KeyCode::F(2) => state.tab = Tab::Cpp,
-        KeyCode::F(3) => state.tab = Tab::Agents,
-        KeyCode::F(4) => {
-            state.tab = Tab::History;
-            if !state.history.loaded && !state.history.loading {
-                trigger_history_reload(state);
-            }
-        }
-        KeyCode::F(5) => state.tab = Tab::Options,
+        KeyCode::F(1) => switch_tab(state, Tab::Chat),
+        KeyCode::F(2) => switch_tab(state, Tab::Cpp),
+        KeyCode::F(3) => switch_tab(state, Tab::Agents),
+        KeyCode::F(4) => switch_tab(state, Tab::History),
+        KeyCode::F(5) => switch_tab(state, Tab::Options),
         KeyCode::F(12) => {
             state.show_help_modal = !state.show_help_modal;
         }
-        KeyCode::Char('1') if alt => state.tab = Tab::Chat,
-        KeyCode::Char('2') if alt => state.tab = Tab::Cpp,
-        KeyCode::Char('3') if alt => state.tab = Tab::Agents,
-        KeyCode::Char('4') if alt => {
-            state.tab = Tab::History;
-            if !state.history.loaded && !state.history.loading {
-                trigger_history_reload(state);
-            }
+        KeyCode::Char('1') if alt => switch_tab(state, Tab::Chat),
+        KeyCode::Char('2') if alt => switch_tab(state, Tab::Cpp),
+        KeyCode::Char('3') if alt => switch_tab(state, Tab::Agents),
+        KeyCode::Char('4') if alt => switch_tab(state, Tab::History),
+        KeyCode::Char('5') if alt => switch_tab(state, Tab::Options),
+        KeyCode::Right if ctrl && state.input.text.is_empty() => {
+            let next = cycle_tab(state.tab, 1);
+            switch_tab(state, next);
         }
-        KeyCode::Char('5') if alt => state.tab = Tab::Options,
+        KeyCode::Left if ctrl && state.input.text.is_empty() => {
+            let prev = cycle_tab(state.tab, -1);
+            switch_tab(state, prev);
+        }
         KeyCode::Esc => {
             if state.show_help_modal {
                 state.show_help_modal = false;
@@ -6283,10 +6331,7 @@ fn handle_key(
                             .to_owned(),
                     )),
                     SlashCmd::History(target) => {
-                        state.tab = Tab::History;
-                        if !state.history.loaded && !state.history.loading {
-                            trigger_history_reload(state);
-                        }
+                        switch_tab(state, Tab::History);
                         if let Some(want) = target
                             && let Some(pos) = state
                                 .history
@@ -6702,16 +6747,13 @@ fn handle_key(
                         )));
                     }
                     SlashCmd::Tab(arg) => match arg.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
-                        Some("chat") | Some("ariadne") | Some("1") => state.tab = Tab::Chat,
-                        Some("cpp") | Some("c++") | Some("2") => state.tab = Tab::Cpp,
-                        Some("agents") | Some("3") => state.tab = Tab::Agents,
+                        Some("chat") | Some("ariadne") | Some("1") => switch_tab(state, Tab::Chat),
+                        Some("cpp") | Some("c++") | Some("2") => switch_tab(state, Tab::Cpp),
+                        Some("agents") | Some("3") => switch_tab(state, Tab::Agents),
                         Some("history") | Some("sessions") | Some("4") => {
-                            state.tab = Tab::History;
-                            if !state.history.loaded && !state.history.loading {
-                                trigger_history_reload(state);
-                            }
+                            switch_tab(state, Tab::History);
                         }
-                        Some("options") | Some("opts") | Some("5") => state.tab = Tab::Options,
+                        Some("options") | Some("opts") | Some("5") => switch_tab(state, Tab::Options),
                         _ => state.entries.push(Entry::Error(
                             "usage: /tab <chat|cpp|agents|history|options>".to_owned(),
                         )),
@@ -7758,16 +7800,39 @@ fn clip_preview(s: &str, max_chars: usize) -> String {
     out
 }
 
+fn cycle_tab(cur: Tab, delta: isize) -> Tab {
+    const ORDER: [Tab; 5] = [Tab::Chat, Tab::Cpp, Tab::Agents, Tab::History, Tab::Options];
+    let idx = ORDER.iter().position(|&t| t == cur).unwrap_or(0) as isize;
+    let next = (idx + delta).rem_euclid(ORDER.len() as isize) as usize;
+    ORDER[next]
+}
+
+fn switch_tab(state: &mut TuiState, tab: Tab) {
+    state.tab = tab;
+    if tab == Tab::History && !state.history.loading {
+        trigger_history_reload(state);
+    }
+}
+
 fn trigger_history_reload(state: &mut TuiState) {
     let path = state.logbook.jsonl_path();
+    let sessions_dir = state.sessions_dir.clone();
     if let Some(tx) = state.history_tx.clone() {
         state.history.loading = true;
         thread::spawn(move || {
-            let idx = load_session_history(&path, &HistoryLoadOptions::default());
+            let idx = load_session_history_with_sessions(
+                &path,
+                &sessions_dir,
+                &HistoryLoadOptions::default(),
+            );
             let _ = tx.send(WorkerMsg::HistoryLoaded(idx));
         });
     } else {
-        state.history.index = load_session_history(&path, &HistoryLoadOptions::default());
+        state.history.index = load_session_history_with_sessions(
+            &path,
+            &sessions_dir,
+            &HistoryLoadOptions::default(),
+        );
         state.history.loaded = true;
         state.history.loading = false;
         state.history.clamp_selection();
@@ -7778,6 +7843,7 @@ fn handle_history_key(key: KeyEvent, state: &mut TuiState, cmd_tx: &mpsc::Sender
     if state.tab != Tab::History
         || !state.input.text.is_empty()
         || state.show_help_modal
+        || matches!(key.code, KeyCode::F(_))
         || key.modifiers.contains(KeyModifiers::CONTROL)
         || key.modifiers.contains(KeyModifiers::ALT)
     {
@@ -9432,6 +9498,40 @@ mod tests {
         assert!(st.history.raw_json);
         handle_key(press(KeyCode::Esc), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
         assert!(!st.history.in_replay);
+
+        // Rendering Tab::History keeps the top tab bar visible on row 0.
+        let backend = ratatui::backend::TestBackend::new(120, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| st.draw(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let row0: String = (0..120).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(row0.contains("ARIADNE"), "missing ARIADNE tab on row 0: {row0}");
+        assert!(row0.contains("HISTORY"), "missing HISTORY tab on row 0: {row0}");
+        assert!(row0.contains("OPTIONS"), "missing OPTIONS tab on row 0: {row0}");
+
+        // F5 switches directly from History to Options; Ctrl+Left/Right cycles tabs.
+        handle_key(press(KeyCode::F(5)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert_eq!(st.tab, Tab::Options);
+        handle_key(
+            KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL),
+            &mut st,
+            120,
+            &tx,
+            &interrupt,
+            &confirm,
+            &mut quit,
+        );
+        assert_eq!(st.tab, Tab::History);
+        handle_key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL),
+            &mut st,
+            120,
+            &tx,
+            &interrupt,
+            &confirm,
+            &mut quit,
+        );
+        assert_eq!(st.tab, Tab::Options);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

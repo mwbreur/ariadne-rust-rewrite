@@ -4,7 +4,7 @@
 //! Pure read-only parser, bounded memory, resilient to partial or malformed
 //! trailing lines while a live harness is still appending.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -461,6 +461,217 @@ pub fn load_session_history(log_path: &Path, opt: &HistoryLoadOptions) -> Histor
     index
 }
 
+/// Load `harness.jsonl` (and optional `.1`) and merge in any saved
+/// `state/sessions/*.json` transcripts whose session ID is not already present.
+pub fn load_session_history_with_sessions(
+    log_path: &Path,
+    sessions_dir: &Path,
+    opt: &HistoryLoadOptions,
+) -> HistoryIndex {
+    let mut index = load_session_history(log_path, opt);
+    let mut seen: BTreeSet<String> = index.sessions.iter().map(|s| s.id.clone()).collect();
+    let max_steps = opt.max_steps_per_session.max(1);
+
+    for summary in crate::session::list_sessions(sessions_dir) {
+        if !seen.insert(summary.id.clone()) {
+            continue;
+        }
+        let Ok(sess) = crate::session::load_session(sessions_dir, &summary.id) else {
+            continue;
+        };
+        let start_t = sess.created_unix as f64;
+        let end_t = sess.updated_unix.max(sess.created_unix) as f64;
+        let mut turn = 0usize;
+        let mut tool_calls = 0usize;
+        let mut errors = 0usize;
+        let mut steps: Vec<HistoryStep> = Vec::new();
+        let clock = fmt_clock(start_t);
+
+        for msg in &sess.messages {
+            if msg.role == "system" {
+                continue;
+            }
+            match msg.role.as_str() {
+                "user" => {
+                    turn += 1;
+                    let content = msg.content.trim();
+                    let raw_json = serde_json::json!({
+                        "session": sess.id,
+                        "role": "user",
+                        "prompt": content,
+                    })
+                    .to_string();
+                    steps.push(HistoryStep {
+                        seq: steps.len() + 1,
+                        turn,
+                        t: start_t,
+                        delta_ms: 0.0,
+                        clock: clock.clone(),
+                        lvl: "info".to_owned(),
+                        cat: "agent".to_owned(),
+                        ev: "turn.start".to_owned(),
+                        headline: clip_single_line(content, 72),
+                        ok: true,
+                        is_error: false,
+                        is_warn: false,
+                        ms: 0.0,
+                        in_tokens: 0,
+                        out_tokens: 0,
+                        cached_tokens: 0,
+                        fields: vec![HistoryField {
+                            key: "prompt".to_owned(),
+                            value: clip_single_line(content, 400),
+                        }],
+                        raw_json,
+                    });
+                }
+                "assistant" => {
+                    for tc in &msg.tool_calls {
+                        tool_calls += 1;
+                        let args_clip = clip_single_line(&tc.arguments, 200);
+                        let raw_json = serde_json::json!({
+                            "session": sess.id,
+                            "role": "assistant",
+                            "tool": tc.name,
+                            "args": args_clip,
+                        })
+                        .to_string();
+                        steps.push(HistoryStep {
+                            seq: steps.len() + 1,
+                            turn: turn.max(1),
+                            t: start_t,
+                            delta_ms: 0.0,
+                            clock: clock.clone(),
+                            lvl: "info".to_owned(),
+                            cat: "tool".to_owned(),
+                            ev: "call".to_owned(),
+                            headline: format!("{} {}", tc.name, clip_single_line(&tc.arguments, 48)),
+                            ok: true,
+                            is_error: false,
+                            is_warn: false,
+                            ms: 0.0,
+                            in_tokens: 0,
+                            out_tokens: 0,
+                            cached_tokens: 0,
+                            fields: vec![
+                                HistoryField {
+                                    key: "tool".to_owned(),
+                                    value: tc.name.clone(),
+                                },
+                                HistoryField {
+                                    key: "args".to_owned(),
+                                    value: args_clip,
+                                },
+                            ],
+                            raw_json,
+                        });
+                    }
+                    let content = msg.content.trim();
+                    if !content.is_empty() {
+                        let raw_json = serde_json::json!({
+                            "session": sess.id,
+                            "role": "assistant",
+                            "reply": content,
+                        })
+                        .to_string();
+                        steps.push(HistoryStep {
+                            seq: steps.len() + 1,
+                            turn: turn.max(1),
+                            t: end_t,
+                            delta_ms: 0.0,
+                            clock: fmt_clock(end_t),
+                            lvl: "info".to_owned(),
+                            cat: "agent".to_owned(),
+                            ev: "turn.end".to_owned(),
+                            headline: clip_single_line(content, 72),
+                            ok: true,
+                            is_error: false,
+                            is_warn: false,
+                            ms: 0.0,
+                            in_tokens: 0,
+                            out_tokens: 0,
+                            cached_tokens: 0,
+                            fields: vec![HistoryField {
+                                key: "reply".to_owned(),
+                                value: clip_single_line(content, 400),
+                            }],
+                            raw_json,
+                        });
+                    }
+                }
+                "tool" => {
+                    let ok = !msg.content.contains("\"error\"");
+                    if !ok {
+                        errors += 1;
+                    }
+                    let out_clip = clip_single_line(&msg.content, 400);
+                    let raw_json = serde_json::json!({
+                        "session": sess.id,
+                        "role": "tool",
+                        "ok": ok,
+                        "output": out_clip,
+                    })
+                    .to_string();
+                    steps.push(HistoryStep {
+                        seq: steps.len() + 1,
+                        turn: turn.max(1),
+                        t: start_t,
+                        delta_ms: 0.0,
+                        clock: clock.clone(),
+                        lvl: if ok { "info" } else { "error" }.to_owned(),
+                        cat: "tool".to_owned(),
+                        ev: "done".to_owned(),
+                        headline: clip_single_line(&msg.content, 72),
+                        ok,
+                        is_error: !ok,
+                        is_warn: false,
+                        ms: 0.0,
+                        in_tokens: 0,
+                        out_tokens: 0,
+                        cached_tokens: 0,
+                        fields: vec![HistoryField {
+                            key: "output".to_owned(),
+                            value: out_clip,
+                        }],
+                        raw_json,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        if steps.len() > max_steps {
+            let drop_n = steps.len() - max_steps;
+            steps.drain(0..drop_n);
+        }
+
+        index.sessions.push(SessionHistory {
+            id: sess.id,
+            model: sess.model,
+            start_t,
+            end_t,
+            started_at: fmt_datetime(start_t),
+            turns: turn,
+            llm_calls: 0,
+            tool_calls,
+            errors,
+            delegates: 0,
+            fabric_events: 0,
+            in_tokens: 0,
+            out_tokens: 0,
+            cached_tokens: 0,
+            preview: summary.title,
+            steps,
+        });
+    }
+
+    index
+        .sessions
+        .sort_by(|a, b| b.end_t.total_cmp(&a.end_t).then_with(|| b.id.cmp(&a.id)));
+    index.sessions.truncate(opt.max_sessions.max(1));
+    index
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -573,6 +784,61 @@ mod tests {
         assert_eq!(sa.steps.len(), 2);
         assert_eq!(sa.steps[0].headline, "p4");
         assert_eq!(sa.steps[1].headline, "p5");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merges_saved_sessions_without_duplicates_and_sorts_newest_first() {
+        let dir = temp_dir("sessions-merge");
+        let log = dir.join("harness.jsonl");
+        let sessions_dir = dir.join("sessions");
+        fs::write(
+            &log,
+            r#"{"t":1700000010.0,"lvl":"info","cat":"agent","ev":"turn.start","session":"s-dup","prompt":"from jsonl"}"#,
+        )
+        .unwrap();
+
+        let s_dup = crate::session::Session {
+            id: "s-dup".to_owned(),
+            title: "duplicate saved".to_owned(),
+            model: "m1".to_owned(),
+            created_unix: 1_700_000_010,
+            updated_unix: 1_700_000_010,
+            messages: vec![crate::message::Message::user("from saved")],
+        };
+        crate::session::save_session(&sessions_dir, &s_dup).unwrap();
+
+        let s_old = crate::session::Session {
+            id: "s-old".to_owned(),
+            title: "older saved session".to_owned(),
+            model: "m2".to_owned(),
+            created_unix: 1_700_000_001,
+            updated_unix: 1_700_000_002,
+            messages: vec![
+                crate::message::Message::user("hello saved"),
+                crate::message::Message::assistant("hi back"),
+            ],
+        };
+        crate::session::save_session(&sessions_dir, &s_old).unwrap();
+
+        let s_new = crate::session::Session {
+            id: "s-new".to_owned(),
+            title: "newest saved".to_owned(),
+            model: "m3".to_owned(),
+            created_unix: 1_700_000_020,
+            updated_unix: 1_700_000_025,
+            messages: vec![crate::message::Message::user("latest prompt")],
+        };
+        crate::session::save_session(&sessions_dir, &s_new).unwrap();
+
+        let idx = load_session_history_with_sessions(&log, &sessions_dir, &HistoryLoadOptions::default());
+        assert_eq!(idx.sessions.len(), 3);
+        assert_eq!(idx.sessions[0].id, "s-new");
+        assert_eq!(idx.sessions[1].id, "s-dup");
+        assert_eq!(idx.sessions[1].preview, "from jsonl");
+        assert_eq!(idx.sessions[2].id, "s-old");
+        assert_eq!(idx.sessions[2].steps.len(), 2);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
