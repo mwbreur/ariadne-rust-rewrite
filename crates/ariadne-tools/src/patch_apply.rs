@@ -890,7 +890,7 @@ mod tests {
         let dir = temp_dir("f8");
         let nested = dir.join("not-created").join("new.txt");
         let patch = format!(
-            "*** Begin Patch\\n*** Add File: {}\\n+new content\\n*** End Patch\\n",
+            "*** Begin Patch\n*** Add File: {}\n+new content\n*** End Patch\n",
             nested.display()
         );
         let err = apply_patch_text(&patch).unwrap_err();
