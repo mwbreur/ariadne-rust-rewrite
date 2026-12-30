@@ -6,10 +6,12 @@ pub mod artifact;
 pub mod coordinator;
 pub mod graph;
 pub mod journal;
+pub mod sandbox;
 pub mod scheduler;
 pub mod telemetry;
 pub mod trace;
 pub mod validate;
+pub mod verifier;
 
 pub use ariadne_tools::contract;
 pub use artifact::{ArtifactRef, ArtifactStore, DEFAULT_ARTIFACT_THRESHOLD_BYTES};
@@ -23,12 +25,19 @@ pub use journal::{
     Durability, GENESIS_HASH, Journal, JournalEntryKind, JournalRecord, JournalReport,
     RecoveryStatus, new_task_id,
 };
+pub use sandbox::{
+    SandboxEnforcement, SandboxError, SandboxPolicy, SandboxedProcess, sandbox_policy_from_grants,
+    spawn_sandboxed,
+};
 pub use scheduler::{ScheduleResult, Scheduler, SchedulerOptions, partition_waves};
 pub use telemetry::BatchTelemetry;
 pub use trace::{ExecutionTrace, TraceSpan};
 pub use validate::{
     TRUSTED_ISSUERS, ValidationError, required_capability, scope_contains_path, validate_grant,
     validate_graph,
+};
+pub use verifier::{
+    CommitGateResult, GateCheckReport, GateContext, GateState, VerifyAdapter, commit_gate,
 };
 
 use thiserror::Error;

@@ -1447,6 +1447,7 @@ fn build_coordinator(
             process_profile: parse_execution_profile(&cfg.execution.fabric.process_profile),
             grants,
             external_cancels: vec![interrupt],
+            verify_adapters: Vec::new(),
         },
     )))
 }
