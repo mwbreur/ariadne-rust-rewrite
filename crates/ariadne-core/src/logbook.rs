@@ -117,6 +117,72 @@ impl Logbook {
         &self.path
     }
 
+    pub fn jsonl_path(&self) -> PathBuf {
+        if self.path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            self.path.clone()
+        } else {
+            self.path.with_file_name("harness.jsonl")
+        }
+    }
+
+    /// Append one structured JSONL event to `harness.jsonl` (rotated to `.1` at `max_bytes`).
+    pub fn write_jsonl(
+        &self,
+        level: &str,
+        cat: &str,
+        ev: &str,
+        session: Option<&str>,
+        fields: serde_json::Map<String, serde_json::Value>,
+    ) {
+        let cur = self.level();
+        if cur == LogLevel::Off || cur < LogLevel::from_tag(level) {
+            return;
+        }
+        let jpath = self.jsonl_path();
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(parent) = jpath.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(meta) = fs::metadata(&jpath)
+            && meta.len() >= self.max_bytes
+        {
+            let backup = jpath.with_file_name(format!(
+                "{}.1",
+                jpath
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("harness.jsonl")
+            ));
+            let _ = fs::remove_file(&backup);
+            let _ = fs::rename(&jpath, &backup);
+        }
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let mut obj = serde_json::Map::new();
+        obj.insert("t".to_owned(), serde_json::json!(ts));
+        obj.insert("pid".to_owned(), serde_json::json!(std::process::id()));
+        obj.insert(
+            "lvl".to_owned(),
+            serde_json::json!(level.trim().to_ascii_lowercase()),
+        );
+        obj.insert("cat".to_owned(), serde_json::json!(cat));
+        obj.insert("ev".to_owned(), serde_json::json!(ev));
+        if let Some(s) = session.filter(|s| !s.is_empty()) {
+            obj.insert("session".to_owned(), serde_json::json!(s));
+        }
+        for (k, v) in fields {
+            obj.insert(k, v);
+        }
+        if let Ok(line) = serde_json::to_string(&serde_json::Value::Object(obj))
+            && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&jpath)
+            && writeln!(f, "{line}").is_ok()
+        {
+            self.written.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub fn set_level(&self, level: LogLevel) {
         self.level.store(level as u8, Ordering::Relaxed);
     }
@@ -302,6 +368,25 @@ mod tests {
         assert!(lines[0].contains("kept warn"));
         assert!(lines[1].contains("kept debug"));
         assert!(lines[2].contains("kept full"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_jsonl_produces_records_readable_by_history_parser() {
+        let dir = temp_dir("jsonl");
+        let lb = Logbook::default_at(&dir);
+        let mut f = serde_json::Map::new();
+        f.insert("prompt".to_owned(), serde_json::json!("test replay"));
+        lb.write_jsonl("INFO", "agent", "turn.start", Some("s-42"), f);
+
+        let idx = crate::history::load_session_history(
+            &lb.jsonl_path(),
+            &crate::history::HistoryLoadOptions::default(),
+        );
+        assert_eq!(idx.sessions.len(), 1);
+        assert_eq!(idx.sessions[0].id, "s-42");
+        assert_eq!(idx.sessions[0].preview, "test replay");
 
         let _ = fs::remove_dir_all(&dir);
     }

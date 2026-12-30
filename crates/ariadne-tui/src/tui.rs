@@ -17,9 +17,10 @@ use ariadne_agent::{
     fetch_model_context_length, fetch_models_list, probe_models_endpoint, probe_server_props,
 };
 use ariadne_core::{
-    AriadneHome, Config, LogLevel, Logbook, Message, ModelConfig, ProviderProfile, ProviderStore,
-    Session, builtin_provider_presets, derive_title, list_sessions, load_session, new_session_id,
-    now_unix, save_session,
+    AriadneHome, Config, HistoryIndex, HistoryLoadOptions, HistoryStep, LogLevel, Logbook, Message,
+    ModelConfig, ProviderProfile, ProviderStore, Session, SessionHistory, builtin_provider_presets,
+    derive_title, list_sessions, load_session, load_session_history, new_session_id, now_unix,
+    save_session,
 };
 use ariadne_cron::JobStore;
 use ariadne_gateway::DeviceStore;
@@ -89,6 +90,7 @@ const SLASH_COMMANDS: &[&str] = &[
     "/exit",
     "/gateway",
     "/help",
+    "/history",
     "/interrupt",
     "/learn",
     "/log",
@@ -187,7 +189,150 @@ enum Tab {
     Chat,
     Cpp,
     Agents,
+    History,
     Options,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryFilter {
+    All,
+    Errors,
+    Tools,
+    Wire,
+    Delegates,
+    Fabric,
+}
+
+impl HistoryFilter {
+    fn next(self) -> Self {
+        match self {
+            Self::All => Self::Errors,
+            Self::Errors => Self::Tools,
+            Self::Tools => Self::Wire,
+            Self::Wire => Self::Delegates,
+            Self::Delegates => Self::Fabric,
+            Self::Fabric => Self::All,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Errors => "errors",
+            Self::Tools => "tools",
+            Self::Wire => "wire",
+            Self::Delegates => "delegates",
+            Self::Fabric => "fabric",
+        }
+    }
+
+    fn matches(self, s: &HistoryStep) -> bool {
+        match self {
+            Self::All => true,
+            Self::Errors => s.is_error,
+            Self::Tools => s.cat == "tool",
+            Self::Wire => s.cat == "wire",
+            Self::Delegates => s.cat == "delegate",
+            Self::Fabric => s.cat == "execution",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HistoryBrowserState {
+    index: HistoryIndex,
+    loaded: bool,
+    loading: bool,
+    session_sel: usize,
+    in_replay: bool,
+    step_sel: usize,
+    filter: HistoryFilter,
+    raw_json: bool,
+}
+
+impl Default for HistoryBrowserState {
+    fn default() -> Self {
+        Self {
+            index: HistoryIndex::default(),
+            loaded: false,
+            loading: false,
+            session_sel: 0,
+            in_replay: false,
+            step_sel: 0,
+            filter: HistoryFilter::All,
+            raw_json: false,
+        }
+    }
+}
+
+impl HistoryBrowserState {
+    fn selected_session(&self) -> Option<&SessionHistory> {
+        self.index.sessions.get(self.session_sel)
+    }
+
+    fn filtered_steps(&self) -> Vec<usize> {
+        let Some(sess) = self.selected_session() else {
+            return Vec::new();
+        };
+        sess.steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| self.filter.matches(s))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn clamp_selection(&mut self) {
+        if self.index.sessions.is_empty() {
+            self.session_sel = 0;
+            self.in_replay = false;
+            self.step_sel = 0;
+            return;
+        }
+        if self.session_sel >= self.index.sessions.len() {
+            self.session_sel = self.index.sessions.len() - 1;
+        }
+        let n = self.filtered_steps().len();
+        if n == 0 {
+            self.step_sel = 0;
+        } else if self.step_sel >= n {
+            self.step_sel = n - 1;
+        }
+    }
+
+    fn jump_turn(&mut self, forward: bool) {
+        let idxs = self.filtered_steps();
+        let Some(sess) = self.selected_session() else {
+            return;
+        };
+        if idxs.is_empty() {
+            return;
+        }
+        let cur_pos = self.step_sel.min(idxs.len() - 1);
+        let cur_turn = sess.steps[idxs[cur_pos]].turn;
+        if forward {
+            if let Some(pos) = idxs
+                .iter()
+                .enumerate()
+                .skip(cur_pos + 1)
+                .find(|(_, si)| sess.steps[**si].turn > cur_turn)
+                .map(|(p, _)| p)
+            {
+                self.step_sel = pos;
+            }
+        } else if let Some(prev_turn) = idxs
+            .iter()
+            .take(cur_pos)
+            .rev()
+            .find(|si| sess.steps[**si].turn < cur_turn)
+            .map(|si| sess.steps[*si].turn)
+            && let Some(pos) = idxs
+                .iter()
+                .position(|si| sess.steps[*si].turn == prev_turn)
+        {
+            self.step_sel = pos;
+        }
+    }
 }
 
 struct PendingApproval {
@@ -316,6 +461,7 @@ enum WorkerMsg {
     Rebased { before: i64, after: i64, epoch: u64 },
     ApprovalRequest { name: String, args: String, reply: mpsc::Sender<bool> },
     MazeCounts(u64, u64),
+    HistoryLoaded(HistoryIndex),
     ProviderProbed {
         base_url: String,
         model: String,
@@ -616,6 +762,7 @@ enum SlashCmd {
     Turns(Option<String>),
     Skills(Option<String>),
     Sessions,
+    History(Option<String>),
     Resume(String),
     Copy,
     Save(String),
@@ -663,6 +810,7 @@ fn parse_slash(raw: &str) -> Option<SlashCmd> {
         "/turns" => Some(SlashCmd::Turns(arg.map(str::to_owned))),
         "/skills" => Some(SlashCmd::Skills(arg.map(str::to_owned))),
         "/sessions" => Some(SlashCmd::Sessions),
+        "/history" => Some(SlashCmd::History(arg.map(str::to_owned))),
         "/resume" => arg.map(|id| SlashCmd::Resume(id.to_owned())),
         "/copy" => Some(SlashCmd::Copy),
         "/save" => arg.map(|p| SlashCmd::Save(p.to_owned())),
@@ -1000,6 +1148,8 @@ struct TuiState {
     active_model: SharedModelConfig,
     available_models: Vec<String>,
     active_modal: Option<ActiveModal>,
+    history: HistoryBrowserState,
+    history_tx: Option<mpsc::Sender<WorkerMsg>>,
 }
 
 impl TuiState {
@@ -1163,6 +1313,8 @@ impl TuiState {
             active_model,
             available_models: Vec::new(),
             active_modal: None,
+            history: HistoryBrowserState::default(),
+            history_tx: None,
             sessions_dir,
             cron_dir,
             gateway_dir,
@@ -1298,6 +1450,11 @@ impl TuiState {
                 let safe_args = redact_desktop_args(&name, &arguments);
                 self.logbook
                     .debug("tool", &format!("call {name} args={}", clip_chars(&safe_args, 240)));
+                let mut f = serde_json::Map::new();
+                f.insert("tool".to_owned(), json!(name));
+                f.insert("args".to_owned(), json!(clip_preview(&safe_args, 240)));
+                self.logbook
+                    .write_jsonl("INFO", "tool", "call", Some(&self.session_id), f);
                 let summary = summarize_tool_args(&name, &safe_args);
                 self.entries.push(Entry::Tool {
                     name,
@@ -1327,6 +1484,13 @@ impl TuiState {
                         duration_ms: ms,
                     });
                 }
+                let mut f = serde_json::Map::new();
+                f.insert("tool".to_owned(), json!(name));
+                f.insert("ok".to_owned(), json!(ok));
+                f.insert("ms".to_owned(), json!(ms));
+                let lvl = if ok { "INFO" } else { "ERROR" };
+                self.logbook
+                    .write_jsonl(lvl, "tool", "done", Some(&self.session_id), f);
                 let summary = summarize_tool_result(&name, ok, &output);
                 if let Some(Entry::Tool { result, .. }) = self.entries.iter_mut().rev().find(|e| {
                     matches!(e, Entry::Tool { name: n, result: None, .. } if n == &name)
@@ -1353,6 +1517,13 @@ impl TuiState {
                         self.tps_hist.remove(0);
                     }
                 }
+                let mut f = serde_json::Map::new();
+                f.insert("in_tokens".to_owned(), json!(m.prompt_tokens));
+                f.insert("out_tokens".to_owned(), json!(m.completion_tokens));
+                f.insert("cached_tokens".to_owned(), json!(m.cached_tokens));
+                f.insert("ms".to_owned(), json!(m.latency_ms));
+                self.logbook
+                    .write_jsonl("INFO", "wire", "done", Some(&self.session_id), f);
                 self.last_metrics = m;
             }
             AgentEvent::MemoryRecalled { chars, summary } => {
@@ -1431,6 +1602,10 @@ impl TuiState {
                 self.status_note = "interrupted".to_owned();
             }
             AgentEvent::Error(msg) => {
+                let mut f = serde_json::Map::new();
+                f.insert("error".to_owned(), json!(clip_preview(&msg, 240)));
+                self.logbook
+                    .write_jsonl("ERROR", "agent", "error", Some(&self.session_id), f);
                 self.entries.push(Entry::Error(msg));
                 self.status_note = "error".to_owned();
             }
@@ -2741,7 +2916,7 @@ impl TuiState {
             .lock()
             .map(|v| v.iter().filter(|t| t.status == SubagentStatus::Running).count())
             .unwrap_or(0);
-        let tab_specs: [(Tab, String); 4] = [
+        let tab_specs: [(Tab, String); 5] = [
             (Tab::Chat, "△ ARIADNE".to_owned()),
             (Tab::Cpp, "C++".to_owned()),
             (
@@ -2752,6 +2927,7 @@ impl TuiState {
                     "AGENTS".to_owned()
                 },
             ),
+            (Tab::History, "HISTORY".to_owned()),
             (Tab::Options, "OPTIONS".to_owned()),
         ];
         let b_st = Style::default().fg(th.border);
@@ -3105,10 +3281,218 @@ impl TuiState {
                     }
                 }
             }
+            Tab::History => {
+                let h = &self.history;
+                if !h.in_replay {
+                    let status = if h.loading {
+                        " · loading…"
+                    } else if !h.loaded {
+                        " · press R to load"
+                    } else {
+                        ""
+                    };
+                    let header = format!(
+                        "{} session(s) · {} lines ({} malformed){status} · ↑↓ select · Enter replay · r resume · R reload",
+                        h.index.sessions.len(),
+                        h.index.total_lines,
+                        h.index.malformed_lines
+                    );
+                    let mut lines = vec![
+                        Line::from(Span::styled(header, Style::default().fg(th.muted))),
+                        Line::raw(""),
+                    ];
+                    if h.index.sessions.is_empty() {
+                        lines.push(Line::from(Span::styled(
+                            if h.loading {
+                                "  loading harness.jsonl…"
+                            } else {
+                                "  no recorded sessions in harness.jsonl yet."
+                            },
+                            Style::default().fg(th.dim),
+                        )));
+                    } else {
+                        let visible = area.height.saturating_sub(4).max(1) as usize;
+                        let start = h
+                            .session_sel
+                            .saturating_sub(visible / 2)
+                            .min(h.index.sessions.len().saturating_sub(visible));
+                        for (i, sess) in h.index.sessions.iter().enumerate().skip(start).take(visible) {
+                            let sel = i == h.session_sel;
+                            let cache = sess
+                                .cache_pct()
+                                .map(|p| format!("{p}%"))
+                                .unwrap_or_else(|| "-".to_owned());
+                            let row = format!(
+                                "{} {}  {}  t={} tool={} err={} kv={cache}  {}",
+                                if sel { "▸" } else { " " },
+                                sess.started_at,
+                                clip_chars(&sess.id, 18),
+                                sess.turns,
+                                sess.tool_calls,
+                                sess.errors,
+                                clip_chars(&sess.preview, 44)
+                            );
+                            let st = if sel {
+                                Style::default()
+                                    .fg(th.gold)
+                                    .bg(th.bar_bg)
+                                    .add_modifier(Modifier::BOLD)
+                            } else if sess.errors > 0 {
+                                Style::default().fg(th.err)
+                            } else {
+                                Style::default().fg(th.text)
+                            };
+                            lines.push(Line::from(Span::styled(row, st)));
+                        }
+                    }
+                    frame.render_widget(Paragraph::new(lines), area);
+                } else if let Some(sess) = h.selected_session() {
+                    let filtered = h.filtered_steps();
+                    let cache = sess
+                        .cache_pct()
+                        .map(|p| format!("{p}%"))
+                        .unwrap_or_else(|| "-".to_owned());
+                    let summary = format!(
+                        "{} · model={} · {}t {}tool {}err · in={} out={} kv={cache} · {:.1}s · filter={} · [ ] turn · f filter · J json · c copy · r resume · Esc list",
+                        sess.id,
+                        if sess.model.is_empty() { "?" } else { &sess.model },
+                        sess.turns,
+                        sess.tool_calls,
+                        sess.errors,
+                        sess.in_tokens,
+                        sess.out_tokens,
+                        sess.duration_s(),
+                        h.filter.label()
+                    );
+                    let parts = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).split(area);
+                    frame.render_widget(
+                        Paragraph::new(vec![
+                            Line::from(Span::styled(summary, Style::default().fg(th.accent))),
+                            Line::from(Span::styled(
+                                "─".repeat(area.width as usize),
+                                Style::default().fg(th.dim),
+                            )),
+                        ]),
+                        parts[0],
+                    );
+                    let panes = Layout::horizontal([
+                        Constraint::Percentage(50),
+                        Constraint::Percentage(50),
+                    ])
+                    .split(parts[1]);
+                    let tl_block = Block::default()
+                        .borders(Borders::RIGHT)
+                        .border_style(Style::default().fg(th.dim))
+                        .title(format!(" Timeline ({}/{}) ", filtered.len(), sess.steps.len()));
+                    let tl_inner = tl_block.inner(panes[0]);
+                    frame.render_widget(tl_block, panes[0]);
+
+                    let mut tl_lines = Vec::new();
+                    let sel_pos = h.step_sel.min(filtered.len().saturating_sub(1));
+                    if filtered.is_empty() {
+                        tl_lines.push(Line::from(Span::styled(
+                            "  no steps match active filter",
+                            Style::default().fg(th.dim),
+                        )));
+                    } else {
+                        let visible = tl_inner.height.max(1) as usize;
+                        let start = sel_pos
+                            .saturating_sub(visible / 2)
+                            .min(filtered.len().saturating_sub(visible));
+                        for (pos, si) in filtered.iter().enumerate().skip(start).take(visible) {
+                            let step = &sess.steps[*si];
+                            let is_sel = pos == sel_pos;
+                            let delta = if step.delta_ms > 0.0 {
+                                format!("+{:.0}ms", step.delta_ms)
+                            } else {
+                                "".to_owned()
+                            };
+                            let text = format!(
+                                "{} #{:<3} T{} {} {:>7} {}/{} {}",
+                                if is_sel { "▸" } else { " " },
+                                step.seq,
+                                step.turn,
+                                step.clock,
+                                delta,
+                                step.cat,
+                                step.ev,
+                                clip_chars(&step.headline, 36)
+                            );
+                            let st = if is_sel {
+                                Style::default()
+                                    .fg(th.gold)
+                                    .bg(th.bar_bg)
+                                    .add_modifier(Modifier::BOLD)
+                            } else if step.is_error {
+                                Style::default().fg(th.err)
+                            } else if step.is_warn {
+                                Style::default().fg(th.warn)
+                            } else {
+                                Style::default().fg(th.text)
+                            };
+                            tl_lines.push(Line::from(Span::styled(text, st)));
+                        }
+                    }
+                    frame.render_widget(Paragraph::new(tl_lines), tl_inner);
+
+                    let ins_title = if h.raw_json { " Inspector (raw JSON) " } else { " Inspector " };
+                    let ins_block = Block::default().title(ins_title);
+                    let ins_inner = ins_block.inner(panes[1]);
+                    frame.render_widget(ins_block, panes[1]);
+                    let mut ins_lines = Vec::new();
+                    if let Some(&si) = filtered.get(sel_pos) {
+                        let step = &sess.steps[si];
+                        if h.raw_json {
+                            let pretty = serde_json::from_str::<Value>(&step.raw_json)
+                                .ok()
+                                .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                                .unwrap_or_else(|| step.raw_json.clone());
+                            for line in pretty.lines() {
+                                ins_lines.push(Line::from(Span::styled(
+                                    line.to_owned(),
+                                    Style::default().fg(th.text),
+                                )));
+                            }
+                        } else {
+                            ins_lines.push(Line::from(vec![
+                                Span::styled("seq: ", Style::default().fg(th.muted)),
+                                Span::styled(
+                                    format!("#{}  turn={}  lvl={}  ok={}", step.seq, step.turn, step.lvl, step.ok),
+                                    Style::default().fg(if step.is_error { th.err } else { th.gold }),
+                                ),
+                            ]));
+                            ins_lines.push(Line::from(vec![
+                                Span::styled("event: ", Style::default().fg(th.muted)),
+                                Span::styled(format!("{}/{}", step.cat, step.ev), Style::default().fg(th.accent)),
+                            ]));
+                            if step.ms > 0.0 || step.in_tokens > 0 || step.out_tokens > 0 {
+                                ins_lines.push(Line::from(vec![
+                                    Span::styled("metrics: ", Style::default().fg(th.muted)),
+                                    Span::styled(
+                                        format!(
+                                            "ms={:.0} in={} out={} cached={}",
+                                            step.ms, step.in_tokens, step.out_tokens, step.cached_tokens
+                                        ),
+                                        Style::default().fg(th.text),
+                                    ),
+                                ]));
+                            }
+                            ins_lines.push(Line::raw(""));
+                            for fld in &step.fields {
+                                ins_lines.push(Line::from(vec![
+                                    Span::styled(format!("{}: ", fld.key), Style::default().fg(th.muted)),
+                                    Span::styled(fld.value.clone(), Style::default().fg(th.text)),
+                                ]));
+                            }
+                        }
+                    }
+                    frame.render_widget(Paragraph::new(ins_lines).wrap(Wrap { trim: false }), ins_inner);
+                }
+            }
             Tab::Options => {
                 let mut lines = vec![
                     Line::from(Span::styled(
-                        "↑↓ choose · ←→ or enter changes · F1–F4 or Alt+1–4 switch tabs",
+                        "↑↓ choose · ←→ or enter changes · F1–F5 or Alt+1–5 switch tabs",
                         Style::default().fg(th.muted),
                     )),
                     Line::raw(""),
@@ -3476,9 +3860,9 @@ impl TuiState {
                     "KEYBOARD SHORTCUTS",
                     Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
                 )),
-                Line::from("  F1–F4         Switch tabs (ARIADNE / C++ / AGENTS / OPTIONS)"),
-                Line::from("  Alt+1–4       Switch tabs directly"),
-                Line::from("  F5            Toggle this help overlay"),
+                Line::from("  F1–F5         Switch tabs (ARIADNE / C++ / AGENTS / HISTORY / OPTIONS)"),
+                Line::from("  Alt+1–5       Switch tabs directly"),
+                Line::from("  F12           Toggle this help overlay"),
                 Line::from("  Ctrl+L        Cycle skin (neural/sable/slate/amber/mint/graphite/paper)"),
                 Line::from("  Ctrl+B        Toggle live Inspector sidebar"),
                 Line::from("  Ctrl+R        Cycle reasoning view (hide/tail/full)"),
@@ -3500,7 +3884,7 @@ impl TuiState {
                 Line::from("  /web [port]  /retry  /interrupt  /turns [n]  /mcp  /clear  /quit"),
                 Line::raw(""),
                 Line::from(Span::styled(
-                    "Press F5 or Esc to close",
+                    "Press F12 or Esc to close",
                     Style::default().fg(th.muted).add_modifier(Modifier::ITALIC),
                 )),
             ];
@@ -5075,6 +5459,7 @@ pub fn run_tui(
     let worker_active_model = Arc::clone(&info.active_model);
     let worker_retry = cfg.agent.retry.clone();
     let worker_ev_tx = ev_tx.clone();
+    let history_tx = ev_tx.clone();
     let worker = thread::spawn(move || {
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
@@ -5262,6 +5647,7 @@ pub fn run_tui(
     );
     state.effort = cfg.model.reasoning_effort.clone();
     state.tool_specs = tool_specs;
+    state.history_tx = Some(history_tx);
     state.prompt_queue = Arc::clone(&prompt_queue);
     apply_window_chrome(&state.theme);
     let mut should_quit = false;
@@ -5276,6 +5662,29 @@ pub fn run_tui(
             match msg {
                 WorkerMsg::Event(ev) => state.apply_agent_event(ev),
                 WorkerMsg::Done(outcome, snapshot, est, epoch) => {
+                    let ms = state
+                        .busy_since
+                        .map(|t| t.elapsed().as_millis() as u64)
+                        .unwrap_or(0);
+                    let reply_preview = snapshot
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == "assistant" && !m.content.is_empty())
+                        .map(|m| clip_preview(&m.content, 240))
+                        .unwrap_or_default();
+                    let mut f = serde_json::Map::new();
+                    f.insert("outcome".to_owned(), json!(format!("{outcome:?}")));
+                    f.insert("ms".to_owned(), json!(ms));
+                    if !reply_preview.is_empty() {
+                        f.insert("reply".to_owned(), json!(reply_preview));
+                    }
+                    state.logbook.write_jsonl(
+                        "INFO",
+                        "agent",
+                        "turn.end",
+                        Some(&state.session_id),
+                        f,
+                    );
                     state.busy = false;
                     state.busy_since = None;
                     state.est_tokens = est;
@@ -5345,6 +5754,12 @@ pub fn run_tui(
                 }
                 WorkerMsg::MazeCounts(nodes, edges) => {
                     state.maze_counts = Some((nodes, edges));
+                }
+                WorkerMsg::HistoryLoaded(idx) => {
+                    state.history.index = idx;
+                    state.history.loaded = true;
+                    state.history.loading = false;
+                    state.history.clamp_selection();
                 }
                 WorkerMsg::ProviderProbed {
                     base_url,
@@ -5623,6 +6038,10 @@ fn handle_key(
         return;
     }
 
+    if handle_history_key(key, state, cmd_tx) {
+        return;
+    }
+
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -5706,14 +6125,26 @@ fn handle_key(
         KeyCode::F(1) => state.tab = Tab::Chat,
         KeyCode::F(2) => state.tab = Tab::Cpp,
         KeyCode::F(3) => state.tab = Tab::Agents,
-        KeyCode::F(4) => state.tab = Tab::Options,
-        KeyCode::F(5) => {
+        KeyCode::F(4) => {
+            state.tab = Tab::History;
+            if !state.history.loaded && !state.history.loading {
+                trigger_history_reload(state);
+            }
+        }
+        KeyCode::F(5) => state.tab = Tab::Options,
+        KeyCode::F(12) => {
             state.show_help_modal = !state.show_help_modal;
         }
         KeyCode::Char('1') if alt => state.tab = Tab::Chat,
         KeyCode::Char('2') if alt => state.tab = Tab::Cpp,
         KeyCode::Char('3') if alt => state.tab = Tab::Agents,
-        KeyCode::Char('4') if alt => state.tab = Tab::Options,
+        KeyCode::Char('4') if alt => {
+            state.tab = Tab::History;
+            if !state.history.loaded && !state.history.loading {
+                trigger_history_reload(state);
+            }
+        }
+        KeyCode::Char('5') if alt => state.tab = Tab::Options,
         KeyCode::Esc => {
             if state.show_help_modal {
                 state.show_help_modal = false;
@@ -5848,9 +6279,27 @@ fn handle_key(
             if let Some(sc) = parse_slash(trimmed) {
                 match sc {
                     SlashCmd::Help => state.entries.push(Entry::Notice(
-                        "Commands: /help (or F5), F1–F4 / Alt+1–4 / /tab <chat|cpp|agents|options>, /provider [list|add <name> <url> [model] [key|$ENV]|use <name|default>|remove <name>], /model [name], /web [port], /retry, /interrupt, /turns [n], /mcp, /<server> [tool] [--help], /desktop [status|watch|snapshot], /doctor, /status, /context, /tools [name], /effort [level], /confirm, /compact, /plan [show|clear|<text>], /rebase [note], /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|sable|slate|amber|mint|graphite|paper] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /verbose [off|normal|on], /log [off|error|warn|info|debug|full], /clear (/new), /quit"
+                        "Commands: /help (or F12), F1–F5 / Alt+1–5 / /tab <chat|cpp|agents|history|options>, /history [session], /provider [list|add <name> <url> [model] [key|$ENV]|use <name|default>|remove <name>], /model [name], /web [port], /retry, /interrupt, /turns [n], /mcp, /<server> [tool] [--help], /desktop [status|watch|snapshot], /doctor, /status, /context, /tools [name], /effort [level], /confirm, /compact, /plan [show|clear|<text>], /rebase [note], /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|sable|slate|amber|mint|graphite|paper] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /verbose [off|normal|on], /log [off|error|warn|info|debug|full], /clear (/new), /quit"
                             .to_owned(),
                     )),
+                    SlashCmd::History(target) => {
+                        state.tab = Tab::History;
+                        if !state.history.loaded && !state.history.loading {
+                            trigger_history_reload(state);
+                        }
+                        if let Some(want) = target
+                            && let Some(pos) = state
+                                .history
+                                .index
+                                .sessions
+                                .iter()
+                                .position(|s| s.id == want || s.id.starts_with(&want))
+                        {
+                            state.history.session_sel = pos;
+                            state.history.step_sel = 0;
+                            state.history.in_replay = true;
+                        }
+                    }
                     SlashCmd::Interrupt => {
                         if state.busy {
                             interrupt.store(true, Ordering::SeqCst);
@@ -6256,9 +6705,15 @@ fn handle_key(
                         Some("chat") | Some("ariadne") | Some("1") => state.tab = Tab::Chat,
                         Some("cpp") | Some("c++") | Some("2") => state.tab = Tab::Cpp,
                         Some("agents") | Some("3") => state.tab = Tab::Agents,
-                        Some("options") | Some("opts") | Some("4") => state.tab = Tab::Options,
+                        Some("history") | Some("sessions") | Some("4") => {
+                            state.tab = Tab::History;
+                            if !state.history.loaded && !state.history.loading {
+                                trigger_history_reload(state);
+                            }
+                        }
+                        Some("options") | Some("opts") | Some("5") => state.tab = Tab::Options,
                         _ => state.entries.push(Entry::Error(
-                            "usage: /tab <chat|cpp|agents|options>".to_owned(),
+                            "usage: /tab <chat|cpp|agents|history|options>".to_owned(),
                         )),
                     },
                     SlashCmd::Plan(arg) => match arg.as_deref().map(str::trim) {
@@ -7216,8 +7671,183 @@ fn handle_modal_key(
     true
 }
 
+fn clip_preview(s: &str, max_chars: usize) -> String {
+    let squashed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (i, ch) in squashed.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn trigger_history_reload(state: &mut TuiState) {
+    let path = state.logbook.jsonl_path();
+    if let Some(tx) = state.history_tx.clone() {
+        state.history.loading = true;
+        thread::spawn(move || {
+            let idx = load_session_history(&path, &HistoryLoadOptions::default());
+            let _ = tx.send(WorkerMsg::HistoryLoaded(idx));
+        });
+    } else {
+        state.history.index = load_session_history(&path, &HistoryLoadOptions::default());
+        state.history.loaded = true;
+        state.history.loading = false;
+        state.history.clamp_selection();
+    }
+}
+
+fn handle_history_key(key: KeyEvent, state: &mut TuiState, cmd_tx: &mpsc::Sender<UiCmd>) -> bool {
+    if state.tab != Tab::History
+        || !state.input.text.is_empty()
+        || state.show_help_modal
+        || key.modifiers.contains(KeyModifiers::CONTROL)
+        || key.modifiers.contains(KeyModifiers::ALT)
+    {
+        return false;
+    }
+    if !state.history.in_replay {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                state.history.session_sel = state.history.session_sel.saturating_sub(1);
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if !state.history.index.sessions.is_empty() {
+                    state.history.session_sel = (state.history.session_sel + 1)
+                        .min(state.history.index.sessions.len() - 1);
+                }
+                true
+            }
+            KeyCode::Enter => {
+                if state.history.selected_session().is_some() {
+                    state.history.in_replay = true;
+                    state.history.step_sel = 0;
+                    state.history.filter = HistoryFilter::All;
+                }
+                true
+            }
+            KeyCode::Char('r') => {
+                if let Some(sid) = state.history.selected_session().map(|s| s.id.clone()) {
+                    match load_session(&state.sessions_dir, &sid) {
+                        Ok(sess) => {
+                            state.session_id = sess.id.clone();
+                            state.session_created = sess.created_unix;
+                            state.msg_count = sess.messages.len();
+                            state.tab = Tab::Chat;
+                            state.entries.push(Entry::Notice(format!(
+                                "resumed session {} ({} messages)",
+                                sess.id,
+                                sess.messages.len()
+                            )));
+                            let _ = cmd_tx.send(UiCmd::Restore(sess.messages));
+                        }
+                        Err(_) => {
+                            state.status_note = format!("session '{sid}' not found in state/sessions");
+                        }
+                    }
+                }
+                true
+            }
+            KeyCode::Char('R') => {
+                trigger_history_reload(state);
+                true
+            }
+            _ => false,
+        }
+    } else {
+        match key.code {
+            KeyCode::Esc | KeyCode::Backspace => {
+                state.history.in_replay = false;
+                true
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                state.history.step_sel = state.history.step_sel.saturating_sub(1);
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let n = state.history.filtered_steps().len();
+                if n > 0 {
+                    state.history.step_sel = (state.history.step_sel + 1).min(n - 1);
+                }
+                true
+            }
+            KeyCode::Char('[') | KeyCode::Left => {
+                state.history.jump_turn(false);
+                true
+            }
+            KeyCode::Char(']') | KeyCode::Right => {
+                state.history.jump_turn(true);
+                true
+            }
+            KeyCode::Char('f') => {
+                state.history.filter = state.history.filter.next();
+                state.history.step_sel = 0;
+                true
+            }
+            KeyCode::Char('J') | KeyCode::Tab => {
+                state.history.raw_json = !state.history.raw_json;
+                true
+            }
+            KeyCode::Char('c') => {
+                let filtered = state.history.filtered_steps();
+                if let Some(sess) = state.history.selected_session()
+                    && let Some(&si) = filtered.get(state.history.step_sel)
+                {
+                    let raw = sess.steps[si].raw_json.clone();
+                    match copy_to_clipboard(&raw) {
+                        Ok(()) => state.status_note = format!("copied step JSON ({} B)", raw.len()),
+                        Err(_) => state.status_note = "copy failed".to_owned(),
+                    }
+                }
+                true
+            }
+            KeyCode::Char('r') => {
+                if let Some(sid) = state.history.selected_session().map(|s| s.id.clone()) {
+                    match load_session(&state.sessions_dir, &sid) {
+                        Ok(sess) => {
+                            state.session_id = sess.id.clone();
+                            state.session_created = sess.created_unix;
+                            state.msg_count = sess.messages.len();
+                            state.tab = Tab::Chat;
+                            state.entries.push(Entry::Notice(format!(
+                                "resumed session {} ({} messages)",
+                                sess.id,
+                                sess.messages.len()
+                            )));
+                            let _ = cmd_tx.send(UiCmd::Restore(sess.messages));
+                        }
+                        Err(_) => {
+                            state.status_note = format!("session '{sid}' not found in state/sessions");
+                        }
+                    }
+                }
+                true
+            }
+            KeyCode::Char('R') => {
+                trigger_history_reload(state);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 fn start_user_turn(state: &mut TuiState, prompt: String, cmd_tx: &mpsc::Sender<UiCmd>) {
     state.last_prompt = Some(prompt.clone());
+    let mut f = serde_json::Map::new();
+    f.insert("model".to_owned(), json!(state.model));
+    f.insert("prompt".to_owned(), json!(clip_preview(&prompt, 240)));
+    state.logbook.write_jsonl(
+        "INFO",
+        "agent",
+        "turn.start",
+        Some(&state.session_id),
+        f,
+    );
     state.entries.push(Entry::User {
         text: prompt.clone(),
         clock: clock_hhmmss(),
@@ -7514,6 +8144,8 @@ mod tests {
         handle_key(press(KeyCode::F(3)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
         assert_eq!(st.tab, Tab::Agents);
         handle_key(press(KeyCode::F(4)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert_eq!(st.tab, Tab::History);
+        handle_key(press(KeyCode::F(5)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
         assert_eq!(st.tab, Tab::Options);
         assert_eq!(st.verbosity, Verbosity::Normal);
         handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
@@ -8619,5 +9251,97 @@ mod tests {
         // Unix paths must never be intercepted as MCP commands.
         assert_eq!(parse_mcp_slash("/home/user/notes.md", &cfg), None);
         assert_eq!(parse_mcp_slash("/unknown foo", &cfg), None);
+    }
+
+    #[test]
+    fn history_tab_navigation_turn_jump_filter_and_raw_toggle() {
+        assert_eq!(parse_slash("/history"), Some(SlashCmd::History(None)));
+        assert_eq!(
+            parse_slash("/history s-1"),
+            Some(SlashCmd::History(Some("s-1".to_owned())))
+        );
+
+        let dir = std::env::temp_dir().join(format!("ariadne-tui-hist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let logs = dir.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("harness.jsonl"),
+            concat!(
+                r#"{"t":1700000000.0,"lvl":"info","cat":"agent","ev":"turn.start","session":"s-a","prompt":"turn one"}"#,
+                "\n",
+                r#"{"t":1700000001.0,"lvl":"info","cat":"tool","ev":"call","session":"s-a","tool":"read_file","args":"a.rs"}"#,
+                "\n",
+                r#"{"t":1700000002.0,"lvl":"info","cat":"agent","ev":"turn.start","session":"s-a","prompt":"turn two"}"#,
+                "\n",
+                r#"{"t":1700000003.0,"lvl":"error","cat":"tool","ev":"done","session":"s-a","tool":"read_file","ok":false,"error":"missing"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let info = RuntimeInfo {
+            desktop_ready: false,
+            maze_ready: false,
+            maze_client: None,
+            catalogue: Arc::new(Catalogue::empty()),
+            mcp_tools: 0,
+            cron_jobs: 0,
+            read_only: false,
+            subagents: new_subagent_store(),
+            todos: new_todo_store(),
+            agents_md: Vec::new(),
+            active_model: Arc::new(Mutex::new(ModelConfig::default())),
+            desktop_budget: None,
+            deferred_tools: 0,
+        };
+        let mut st = TuiState::new(
+            "m".to_owned(),
+            "http://x/v1".to_owned(),
+            String::new(),
+            info,
+            vec![],
+            None,
+            dir.join("sessions"),
+            dir.join("cron"),
+            dir.join("gateway"),
+            dir.join("history.txt"),
+            AriadneHome::new(dir.clone()),
+            Config::default(),
+            None,
+            false,
+            102_400,
+        );
+        let (tx, _rx) = mpsc::channel();
+        let interrupt = AtomicBool::new(false);
+        let confirm = AtomicBool::new(false);
+        let mut quit = false;
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // F4 loads synchronously when history_tx is None.
+        handle_key(press(KeyCode::F(4)), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert_eq!(st.tab, Tab::History);
+        assert_eq!(st.history.index.sessions.len(), 1);
+        assert!(!st.history.in_replay);
+
+        // Enter opens replay; ] jumps to turn 2; [ jumps back to turn 1.
+        handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert!(st.history.in_replay);
+        assert_eq!(st.history.step_sel, 0);
+        handle_key(press(KeyCode::Char(']')), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert_eq!(st.history.step_sel, 2);
+        handle_key(press(KeyCode::Char('[')), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert_eq!(st.history.step_sel, 0);
+
+        // f cycles filter to Errors (only 1 error step); J toggles raw JSON; Esc returns to list.
+        handle_key(press(KeyCode::Char('f')), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert_eq!(st.history.filter, HistoryFilter::Errors);
+        assert_eq!(st.history.filtered_steps().len(), 1);
+        handle_key(press(KeyCode::Char('J')), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert!(st.history.raw_json);
+        handle_key(press(KeyCode::Esc), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert!(!st.history.in_replay);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

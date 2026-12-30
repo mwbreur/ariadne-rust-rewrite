@@ -18,14 +18,25 @@ pub fn run_headless(home: &AriadneHome, cfg: &Config, prompt: &str) -> i32 {
         }
     };
     logbook.info("headless", &format!("start model={} prompt_bytes={}", cfg.model.name, prompt.len()));
+    let mut start_fields = serde_json::Map::new();
+    start_fields.insert("model".to_owned(), serde_json::json!(cfg.model.name));
+    start_fields.insert(
+        "prompt".to_owned(),
+        serde_json::json!(prompt.chars().take(240).collect::<String>()),
+    );
+    logbook.write_jsonl("INFO", "agent", "turn.start", None, start_fields);
 
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
     let mut wrote_content = false;
     let mut last_err: Option<String> = None;
+    let mut reply_buf = String::new();
 
     let outcome = agent.run(prompt, &mut |ev| match ev {
         AgentEvent::Content(chunk) => {
+            if reply_buf.len() < 480 {
+                reply_buf.push_str(&chunk);
+            }
             let _ = write!(stdout, "{chunk}");
             let _ = stdout.flush();
             wrote_content = true;
@@ -73,6 +84,17 @@ pub fn run_headless(home: &AriadneHome, cfg: &Config, prompt: &str) -> i32 {
             let _ = writeln!(stderr, "[error] {msg}");
         }
     });
+
+    let mut end_fields = serde_json::Map::new();
+    end_fields.insert("outcome".to_owned(), serde_json::json!(format!("{outcome:?}")));
+    let reply_preview: String = reply_buf.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect();
+    if !reply_preview.is_empty() {
+        end_fields.insert("reply".to_owned(), serde_json::json!(reply_preview));
+    }
+    if let Some(ref e) = last_err {
+        end_fields.insert("error".to_owned(), serde_json::json!(e.chars().take(240).collect::<String>()));
+    }
+    logbook.write_jsonl("INFO", "agent", "turn.end", None, end_fields);
 
     match outcome {
         RunOutcome::Finished => {

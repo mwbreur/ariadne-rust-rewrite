@@ -1,6 +1,7 @@
 //! Core wire types, config loader, and runtime home helpers for Ariadne.
 
 pub mod config;
+pub mod history;
 pub mod home;
 pub mod logbook;
 pub mod message;
@@ -15,6 +16,10 @@ pub use config::{
     KnowledgeRefusalConfig, LearnConfig, McpConfig, McpServerConfig, McpToolOverride,
     MemoryConfig, MemorySoakConfig, ModelConfig, RetryConfig, SkillsConfig, ToolSearchConfig,
     ToolsConfig, WebPolicyConfig, expand_tilde, is_loopback_host,
+};
+pub use history::{
+    HistoryField, HistoryIndex, HistoryLoadOptions, HistoryStep, SessionHistory,
+    load_session_history,
 };
 pub use home::AriadneHome;
 pub use logbook::{LogLevel, Logbook};
