@@ -144,6 +144,13 @@ impl TmpHome {
         }
         TmpHome { home, paths }
     }
+
+    /// Write stack.conf from KEY=VALUE lines and parse it back through the real load_conf —
+    /// fixtures go through the shipped parser, never a hand-built Values map.
+    pub fn write_conf(&self, lines: &[&str]) -> ariadne_limbo::stack_conf::StackConf {
+        std::fs::write(self.paths.conf(), format!("{}\n", lines.join("\n"))).expect("write stack.conf");
+        ariadne_limbo::stack_conf::load_conf(&self.paths, false).0
+    }
 }
 
 impl Drop for TmpHome {
