@@ -20,7 +20,7 @@ pub use config::{
 };
 pub use history::{
     HistoryField, HistoryIndex, HistoryLoadOptions, HistoryStep, SessionHistory,
-    load_session_history,
+    load_session_history, load_session_history_with_sessions,
 };
 pub use home::AriadneHome;
 pub use logbook::{LogLevel, Logbook};
