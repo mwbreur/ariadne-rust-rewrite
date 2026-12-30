@@ -400,13 +400,16 @@ pub fn local_model_file(repo: &str, file: &str, paths: &Paths) -> Option<PathBuf
     Some(paths.models().join(dir).join(file))
 }
 
-/// A GGUF on disk, or "": a plain path (/, ~, ./) as is; else inside the HF cache (snapshot
-/// entries are symlinks into blobs/, so the walk follows links), else under paths.models().
+/// A GGUF on disk, or "": a plain path (/, ~, ./, or any absolute path — e.g. C:\... on Windows)
+/// as is; else inside the HF cache (snapshot entries are symlinks into blobs/, so the walk follows
+/// links), else under paths.models().
 pub fn model_path(repo: &str, file: &str, paths: &Paths) -> String {
     if file.is_empty() {
         return String::new();
     }
-    if file.starts_with('/') || file.starts_with('~') || file.starts_with("./") {
+    if file.starts_with('/') || file.starts_with('~') || file.starts_with("./")
+        || Path::new(file).is_absolute()
+    {
         let p = expand(file, &Values::new());
         return if Path::new(&p).is_file() { p } else { String::new() };
     }
@@ -1086,6 +1089,11 @@ BAD LINE WITH NO EQUALS
         std::fs::write(blobs.join("blobfile"), b"weights").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(blobs.join("blobfile"), snap.join("model.gguf")).unwrap();
+        // Non-unix CI runners cannot create this symlink without privileges, so a plain file with
+        // the same name takes its place — the HF-cache walk and visited-set logic still get
+        // exercised; following symlinks is unix-only behaviour either way.
+        #[cfg(not(unix))]
+        std::fs::write(snap.join("model.gguf"), b"weights").unwrap();
         // SAFETY: edition 2024 marks set_var unsafe; this test is the only writer of
         // HF_HUB_CACHE in the crate and reads no other env-driven path concurrently.
         unsafe { std::env::set_var("HF_HUB_CACHE", &hub) };
