@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.19] - 2026-12-30
+
+### Fixed
+- **PocketPal `tools is not supported` auto-fallback**: detected HTTP 400/422 errors indicating unsupported `tools` (e.g. PocketPal's `unsupported_parameter`) in `Agent`, automatically retried without `tools`, remembered the capability until `set_llm` swaps providers, and added a unit test.
+- **SSE error & retry visibility in Web/Android Mission Control**: emitted `AgentEvent::Error` (also logged to the logbook) and `AgentEvent::Retry` over streaming `/v1/chat/completions` in `serve.rs`, rendered them directly in the chat bubble in `dashboard.html` instead of silent empty bubbles, showed `(empty response)` if no text arrived, and popped failed user turns from `chatHistory`.
+- **Single-model fallback & PocketPal preset**: resolved single-model `/v1/models` ID in `POST /v1/chat/completions` when `model.name` is empty, used effective provider config for session saves and non-streaming responses, and added a **PocketPal** preset button to the Web/Android Providers card.
+
 ## [1.3.18] - 2026-12-30
 
 ### Added

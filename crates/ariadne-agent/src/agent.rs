@@ -66,11 +66,24 @@ pub struct Agent {
     tools: Arc<ToolRegistry>,
     tape: TapeWindow,
     opts: AgentOptions,
+    tools_unsupported: bool,
     interrupt: Arc<AtomicBool>,
     recall_hook: Option<RecallHook>,
     steer_hook: Option<SteerHook>,
     soak_hook: Option<SoakHook>,
     approval_hook: Option<ApprovalHook>,
+}
+
+fn is_tools_unsupported_error(status: u16, body: &str) -> bool {
+    if status != 400 && status != 422 {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("tool")
+        && (lower.contains("not supported")
+            || lower.contains("unsupported_parameter")
+            || lower.contains("does not support")
+            || lower.contains("not support"))
 }
 
 fn is_secret_tok_char(b: u8) -> bool {
@@ -210,6 +223,7 @@ impl Agent {
             tools,
             tape,
             opts,
+            tools_unsupported: false,
             interrupt: Arc::new(AtomicBool::new(false)),
             recall_hook: None,
             steer_hook: None,
@@ -287,6 +301,7 @@ impl Agent {
     pub fn set_llm(&mut self, llm: Box<dyn LlmClient>, vision: bool) {
         self.llm = llm;
         self.opts.vision = vision;
+        self.tools_unsupported = false;
     }
 
     /// Update the outgoing `reasoning_effort` ladder level.
@@ -423,13 +438,21 @@ impl Agent {
                 if !self.opts.vision {
                     drop_image_parts(&mut payload);
                 }
+                let req_tools: &[serde_json::Value] = if self.tools_unsupported { &[] } else { &tools };
                 let res = {
                     let mut on_event = |ev: LlmEvent| sink(map_llm(ev));
-                    self.llm.chat(&payload, &tools, &self.interrupt, &mut on_event)
+                    self.llm.chat(&payload, req_tools, &self.interrupt, &mut on_event)
                 };
                 match res {
                     Ok(m) => break m,
                     Err(LlmError::Http { status, body }) => {
+                        if !self.tools_unsupported
+                            && !tools.is_empty()
+                            && is_tools_unsupported_error(status, &body)
+                        {
+                            self.tools_unsupported = true;
+                            continue;
+                        }
                         if self.tape.on_refusal(&body) {
                             if self.tape.adjust() {
                                 sink(AgentEvent::WindowAdjusted { window: self.tape.window() });
@@ -892,5 +915,59 @@ mod tests {
         assert_eq!(agent.transcript().len(), 5);
         assert_eq!(agent.transcript()[2].content, "from first provider");
         assert_eq!(agent.transcript()[4].content, "from second provider");
+    }
+
+    #[test]
+    fn falls_back_without_tools_when_server_rejects_tools_param() {
+        struct RejectToolsLlm {
+            seen_tool_counts: Arc<Mutex<Vec<usize>>>,
+        }
+        impl LlmClient for RejectToolsLlm {
+            fn chat(
+                &self,
+                _messages: &[Message],
+                tools: &[Value],
+                _interrupt: &AtomicBool,
+                on_event: &mut dyn FnMut(LlmEvent),
+            ) -> Result<Message, LlmError> {
+                self.seen_tool_counts.lock().unwrap().push(tools.len());
+                if !tools.is_empty() {
+                    return Err(LlmError::Http {
+                        status: 400,
+                        body: r#"{"error":{"message":"tools is not supported","type":"invalid_request_error","code":"unsupported_parameter"}}"#.to_owned(),
+                    });
+                }
+                let text = "hello without tools".to_owned();
+                on_event(LlmEvent::Content(text.clone()));
+                Ok(Message::assistant(text))
+            }
+            fn model(&self) -> &str {
+                "pocketpal"
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let llm = Box::new(RejectToolsLlm {
+            seen_tool_counts: Arc::clone(&seen),
+        });
+        let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
+
+        // Turn 1: tries with 1 tool, hits HTTP 400 unsupported_parameter, retries with 0 tools.
+        assert_eq!(agent.run("hi", &mut |_| {}), RunOutcome::Finished);
+        assert_eq!(*seen.lock().unwrap(), vec![1, 0]);
+        assert_eq!(agent.transcript().last().unwrap().content, "hello without tools");
+
+        // Turn 2: remembers tools are unsupported and goes straight to 0 tools.
+        assert_eq!(agent.run("again", &mut |_| {}), RunOutcome::Finished);
+        assert_eq!(*seen.lock().unwrap(), vec![1, 0, 0]);
+
+        // Switching provider via set_llm resets tools_unsupported so tools are retried.
+        let seen2 = Arc::new(Mutex::new(Vec::new()));
+        let llm2 = Box::new(RejectToolsLlm {
+            seen_tool_counts: Arc::clone(&seen2),
+        });
+        agent.set_llm(llm2, false);
+        assert_eq!(agent.run("new provider", &mut |_| {}), RunOutcome::Finished);
+        assert_eq!(*seen2.lock().unwrap(), vec![1, 0]);
     }
 }

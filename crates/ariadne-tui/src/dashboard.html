@@ -436,6 +436,7 @@
         <button id="btn-prov-default" class="mini" type="button">Use Default</button>
       </h2>
       <div class="chips" style="margin-bottom:8px">
+        <button class="mini prov-preset" type="button" data-name="pocketpal" data-url="http://127.0.0.1:8080/v1" data-model="">PocketPal</button>
         <button class="mini prov-preset" type="button" data-name="openrouter" data-url="https://openrouter.ai/api/v1" data-model="">OpenRouter</button>
         <button class="mini prov-preset" type="button" data-name="limbo" data-url="http://192.168.1.8:8080/v1" data-model="">Limbo / LAN</button>
         <button class="mini prov-preset" type="button" data-name="ollama" data-url="http://127.0.0.1:11434/v1" data-model="">Ollama</button>
@@ -1204,6 +1205,7 @@ $('chat-form').addEventListener('submit', async (e) => {
   chatHistory.push({ role: 'user', content: msgContent });
   let rawText = '';
   let rawThink = '';
+  let hadError = false;
   const activePills = {};
   const chosenModel = $('model-select').value || 'ariadne';
   try {
@@ -1261,6 +1263,13 @@ $('chat-form').addEventListener('submit', async (e) => {
               rawThink += ev.text;
               thinkDetails.style.display = 'block';
               thinkPre.textContent = rawThink;
+            } else if (ev.type === 'retry') {
+              $('chat-state').textContent = 'retrying #' + ev.attempt + '…';
+            } else if (ev.type === 'error') {
+              hadError = true;
+              aDiv.className = 'msg assistant err';
+              bodyDiv.textContent = ev.message || 'Unknown error';
+              $('chat-state').textContent = 'error';
             }
             chatLog.scrollTop = chatLog.scrollHeight;
           }
@@ -1272,8 +1281,16 @@ $('chat-form').addEventListener('submit', async (e) => {
         } catch {}
       }
     }
-    if (rawText) chatHistory.push({ role: 'assistant', content: rawText });
-    $('chat-state').textContent = 'done';
+    if (hadError) {
+      chatHistory.pop();
+    } else {
+      if (rawText) {
+        chatHistory.push({ role: 'assistant', content: rawText });
+      } else {
+        bodyDiv.innerHTML = '<span class="muted">(empty response)</span>';
+      }
+      $('chat-state').textContent = 'done';
+    }
     refresh();
   } catch (err) {
     if (err.name === 'AbortError') {

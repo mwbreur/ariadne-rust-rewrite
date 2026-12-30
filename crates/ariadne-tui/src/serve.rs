@@ -1072,6 +1072,17 @@ fn handle_conn(
             let active_model = if let Some(m) = req_model {
                 agent.set_model(m.to_owned());
                 m.to_owned()
+            } else if !eff.model.name.trim().is_empty() {
+                eff.model.name.clone()
+            } else if let Ok(ms) = fetch_models_list(
+                &eff.model.base_url,
+                &eff.model.api_key,
+                Duration::from_secs(2),
+            ) && ms.len() == 1
+            {
+                let first = ms[0].clone();
+                agent.set_model(first.clone());
+                first
             } else {
                 eff.model.name.clone()
             };
@@ -1134,10 +1145,34 @@ fn handle_conn(
                         let _ = stream.write_all(line.as_bytes());
                         let _ = stream.flush();
                     }
+                    AgentEvent::Retry { attempt, wait_ms, reason } => {
+                        let line = format_sse_event(
+                            &req_id,
+                            &active_model,
+                            json!({
+                                "type": "retry",
+                                "attempt": attempt,
+                                "wait_ms": wait_ms,
+                                "reason": reason,
+                            }),
+                        );
+                        let _ = stream.write_all(line.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    AgentEvent::Error(e) => {
+                        logbook.error("serve", &e);
+                        let line = format_sse_event(
+                            &req_id,
+                            &active_model,
+                            json!({ "type": "error", "message": e }),
+                        );
+                        let _ = stream.write_all(line.as_bytes());
+                        let _ = stream.flush();
+                    }
                     _ => {}
                 });
                 if save_flag {
-                    maybe_save_session(&home, &cfg, &body, agent.transcript());
+                    maybe_save_session(&home, &eff, &body, agent.transcript());
                 }
                 let fr = if outcome == RunOutcome::Finished { "stop" } else { "length" };
                 let end_chunk = format_sse_chunk(&req_id, &active_model, None, Some(fr));
@@ -1155,7 +1190,7 @@ fn handle_conn(
                 _ => {}
             });
             if save_flag {
-                maybe_save_session(&home, &cfg, &body, agent.transcript());
+                maybe_save_session(&home, &eff, &body, agent.transcript());
             }
             if matches!(outcome, RunOutcome::Failed) {
                 write_json(
@@ -1172,7 +1207,7 @@ fn handle_conn(
                     "id": req_id,
                     "object": "chat.completion",
                     "created": now,
-                    "model": cfg.model.name,
+                    "model": active_model,
                     "choices": [{
                         "index": 0,
                         "message": { "role": "assistant", "content": reply },
@@ -2027,6 +2062,108 @@ mod tests {
         assert!(removed.starts_with("HTTP/1.1 200 OK"), "{removed}");
 
         server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&home_dir);
+    }
+
+    #[test]
+    fn streaming_chat_emits_sse_error_event_on_upstream_failure() {
+        let mock_llm = TcpListener::bind("127.0.0.1:0").unwrap();
+        let llm_addr = mock_llm.local_addr().unwrap();
+        let llm_srv = thread::spawn(move || {
+            let _ = mock_llm.set_nonblocking(false);
+            for _ in 0..8 {
+                let Ok((mut s, _)) = mock_llm.accept() else { break };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut need_total: Option<usize> = None;
+                while let Ok(n) = s.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if need_total.is_none()
+                        && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let head = String::from_utf8_lossy(&req_buf[..pos]);
+                        let cl = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim().eq_ignore_ascii_case("content-length").then_some(v.trim())
+                            })
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        need_total = Some(pos + 4 + cl);
+                    }
+                    if need_total.is_some_and(|t| req_buf.len() >= t) {
+                        break;
+                    }
+                }
+                let head_line = String::from_utf8_lossy(&req_buf)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                if head_line.contains("/chat/completions") {
+                    let err_body = r#"{"error":{"message":"No local model is loaded in PocketPal","type":"server_error","code":"no_model"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                        err_body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                    break;
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let mut cfg = Config::default();
+        cfg.model.base_url = format!("http://{llm_addr}/v1");
+        cfg.model.name = "test-model".to_owned();
+        cfg.agent.retry.attempts = 1;
+        cfg.memory.mazemaker_url.clear();
+        cfg.desktop.enabled = false;
+
+        let home_dir = std::env::temp_dir().join(format!(
+            "ariadne-serve-sse-err-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home_dir);
+        let home = Arc::new(AriadneHome::new(&home_dir));
+        let cfg = Arc::new(cfg);
+        let key = Arc::new("tok".to_owned());
+        let devices = Arc::new(DeviceStore::new(home.gateway()));
+        let nonces = Arc::new(NonceCache::new());
+        let logbook = Arc::new(Logbook::default_at(&home.logs()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            handle_conn(s, home, cfg, key, devices, nonces, logbook);
+        });
+
+        let req_body = r#"{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        let resp = send_raw(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{req_body}",
+                req_body.len()
+            ),
+        );
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        assert!(resp.contains("\"type\":\"error\""), "missing SSE error event: {resp}");
+        assert!(
+            resp.contains("No local model is loaded in PocketPal"),
+            "missing upstream error message: {resp}"
+        );
+
+        server.join().unwrap();
+        llm_srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&home_dir);
     }
 }
