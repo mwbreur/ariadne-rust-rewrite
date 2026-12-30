@@ -6,7 +6,12 @@
 //! ignored `record()` failures in `merge_into_main()` and stale published stats
 //! after `catch_up()`).
 
-use std::collections::BTreeMap;
+pub mod author;
+pub mod credit;
+pub mod episode;
+pub mod inspect;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -101,6 +106,30 @@ pub enum RecordKind {
     Pin {
         note: String,
     },
+    SkillCredit {
+        skill: String,
+        outcome: String,
+        trigger: String,
+        #[serde(default)]
+        terms: Vec<String>,
+        weight_milli: u32,
+    },
+    SkillState {
+        skill: String,
+        from: String,
+        to: String,
+        why: String,
+    },
+    SkillForget {
+        skill: String,
+        ts_unix: u64,
+    },
+    DraftAuthored {
+        skill: String,
+        category: String,
+        kind: String,
+        day_key: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +157,21 @@ pub struct ToolStats {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardStats {
+    pub offers: u64,
+    pub opens: u64,
+    pub helped: u64,
+    pub failed: u64,
+    pub ignored: u64,
+    pub last_used_unix: u64,
+    pub last_fail_unix: u64,
+    #[serde(default)]
+    pub terms: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub triggers: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stats {
     pub records: u64,
     pub turns: u64,
@@ -137,6 +181,12 @@ pub struct Stats {
     pub pins: u64,
     pub torn_bytes: u64,
     pub by_tool: BTreeMap<String, ToolStats>,
+    #[serde(default)]
+    pub by_skill: BTreeMap<String, CardStats>,
+    #[serde(default)]
+    pub forgotten: BTreeSet<String>,
+    #[serde(default)]
+    pub drafts_by_day: BTreeMap<u64, usize>,
 }
 
 impl Stats {
@@ -168,6 +218,52 @@ impl Stats {
             RecordKind::Pin { .. } => {
                 self.pins += 1;
             }
+            RecordKind::SkillCredit {
+                skill,
+                outcome,
+                trigger,
+                terms,
+                weight_milli: _,
+            } => {
+                let cs = self.by_skill.entry(skill.clone()).or_default();
+                cs.offers += 1;
+                cs.last_used_unix = cs.last_used_unix.max(r.ts_unix);
+                match outcome.as_str() {
+                    "helped" => {
+                        cs.opens += 1;
+                        cs.helped += 1;
+                    }
+                    "failed" => {
+                        cs.opens += 1;
+                        cs.failed += 1;
+                        cs.last_fail_unix = cs.last_fail_unix.max(r.ts_unix);
+                    }
+                    "ignored" => {
+                        cs.ignored += 1;
+                    }
+                    _ => {}
+                }
+                for term in terms {
+                    let t = term.trim().to_ascii_lowercase();
+                    if !t.is_empty() {
+                        *cs.terms.entry(t).or_insert(0) += 1;
+                    }
+                }
+                let trig = trigger.trim();
+                if !trig.is_empty()
+                    && !cs.triggers.iter().any(|existing| existing == trig)
+                    && cs.triggers.len() < 8
+                {
+                    cs.triggers.push(trig.to_owned());
+                }
+            }
+            RecordKind::SkillState { .. } => {}
+            RecordKind::SkillForget { skill, .. } => {
+                self.forgotten.insert(skill.clone());
+            }
+            RecordKind::DraftAuthored { day_key, .. } => {
+                *self.drafts_by_day.entry(*day_key).or_insert(0) += 1;
+            }
         }
     }
 
@@ -178,17 +274,43 @@ impl Stats {
         Some(((self.tool_ok * 100) / self.tool_calls) as u32)
     }
 
-    /// Bayesian-shrunk per-tool priors mapped to `[-1.0, 1.0]` using Beta(1, 1) smoothing.
+    /// Beta-smoothed efficacy prior for a skill clamped to `[-0.5, 0.5]`.
+    /// Returns `0.0` when the skill has no evidence or is forgotten.
+    pub fn skill_prior(&self, skill: &str) -> f64 {
+        if self.forgotten.contains(skill) {
+            return 0.0;
+        }
+        let Some(cs) = self.by_skill.get(skill) else {
+            return 0.0;
+        };
+        let evidence = cs.helped + cs.failed;
+        if evidence == 0 {
+            return 0.0;
+        }
+        let p = (cs.helped as f64 + 1.0) / (evidence as f64 + 2.0);
+        ((p - 0.5) * 2.0).clamp(-0.5, 0.5)
+    }
+
+    /// Bayesian-shrunk priors mapped to `[-1.0, 1.0]` using Beta(1, 1) smoothing.
     ///
-    /// `0/0 -> 0.0`, `all ok -> approaches +1.0`, `all fail -> approaches -1.0`.
+    /// Includes tool priors (`by_tool`) plus non-forgotten skill priors (`by_skill`,
+    /// clamped to `[-0.5, 0.5]`) without overriding existing `by_tool` keys.
     pub fn priors(&self) -> BTreeMap<String, f64> {
-        self.by_tool
+        let mut out: BTreeMap<String, f64> = self
+            .by_tool
             .iter()
             .map(|(name, ts)| {
                 let p = (ts.ok as f64 + 1.0) / (ts.calls as f64 + 2.0);
                 (name.clone(), (p - 0.5) * 2.0)
             })
-            .collect()
+            .collect();
+        for skill in self.by_skill.keys() {
+            if !self.forgotten.contains(skill) {
+                out.entry(skill.clone())
+                    .or_insert_with(|| self.skill_prior(skill));
+            }
+        }
+        out
     }
 }
 
@@ -496,6 +618,11 @@ impl Ledger {
         }
         Self::catch_up_inner(dir, &mut st)?;
         Ok(st.stats)
+    }
+
+    /// Read-only replay of all valid journal records in `dir`.
+    pub fn replay_all_readonly(dir: &Path) -> Result<Vec<Record>, LearnError> {
+        Ok(replay_dir(dir, 0)?.records)
     }
 
     /// Replay all records from `self.dir` into `main_dir`.

@@ -273,6 +273,8 @@ fn know_cron_gateway_and_logbook_end_to_end_parity() {
             description: "Ship services".to_owned(),
             tags: vec![],
             triggers: vec!["ship prod".to_owned()],
+            origin: String::new(),
+            state: String::new(),
             dir: skill_dir.clone(),
             skill_md: skill_dir.join("SKILL.md"),
             body: "Deploy body.".to_owned(),

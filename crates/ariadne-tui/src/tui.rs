@@ -750,7 +750,7 @@ enum SlashCmd {
     Tools(Option<String>),
     Status,
     Sidebar,
-    Learn,
+    Learn(Option<String>),
     Log(Option<String>),
     Desktop(Option<String>),
     Mcp,
@@ -798,7 +798,7 @@ fn parse_slash(raw: &str) -> Option<SlashCmd> {
         "/tools" => Some(SlashCmd::Tools(arg.map(str::to_owned))),
         "/status" => Some(SlashCmd::Status),
         "/sidebar" => Some(SlashCmd::Sidebar),
-        "/learn" => Some(SlashCmd::Learn),
+        "/learn" => Some(SlashCmd::Learn(arg.map(str::to_owned))),
         "/log" => Some(SlashCmd::Log(arg.map(str::to_owned))),
         "/desktop" => Some(SlashCmd::Desktop(arg.map(str::to_owned))),
         "/mcp" => Some(SlashCmd::Mcp),
@@ -6892,21 +6892,95 @@ fn handle_key(
                             }
                         }
                     }
-                    SlashCmd::Learn => match &state.ledger {
-                        Some(l) => {
-                            let _ = l.catch_up();
-                            let st = l.stats();
-                            let pct = st
-                                .tool_success_pct()
-                                .map(|p| format!("{p}%"))
-                                .unwrap_or_else(|| "n/a".to_owned());
-                            state.entries.push(Entry::Notice(format!(
-                                "learn ledger: {} records | turns {}/{} ok | tools {}/{} ok ({pct}) | pins {} | torn {} B",
-                                st.records, st.turns_ok, st.turns, st.tool_ok, st.tool_calls, st.pins, st.torn_bytes
-                            )));
+                    SlashCmd::Learn(arg) => {
+                        let paths = ariadne_learn::inspect::InspectPaths {
+                            learn_dir: state.home.learn(),
+                            skills_root: state.home.skills(),
+                        };
+                        let raw = arg.as_deref().unwrap_or("status").trim();
+                        let mut parts = raw.splitn(2, char::is_whitespace);
+                        let sub = parts.next().unwrap_or("status");
+                        let rest = parts.next().map(str::trim).unwrap_or("");
+                        match sub {
+                            "status" | "" => {
+                                let res = ariadne_learn::inspect::status(&paths);
+                                if res.ok {
+                                    state.entries.push(Entry::Notice(res.text.trim_end().to_owned()));
+                                } else {
+                                    state.entries.push(Entry::Error(res.text));
+                                }
+                            }
+                            "why" => {
+                                if rest.is_empty() {
+                                    state.entries.push(Entry::Notice("usage: /learn why <skill>".to_owned()));
+                                } else {
+                                    let res = ariadne_learn::inspect::why(&paths, rest);
+                                    if res.ok {
+                                        state.entries.push(Entry::Notice(res.text.trim_end().to_owned()));
+                                    } else {
+                                        state.entries.push(Entry::Error(res.text));
+                                    }
+                                }
+                            }
+                            "report" => {
+                                let res = ariadne_learn::inspect::report(&paths);
+                                if res.ok {
+                                    state.entries.push(Entry::Notice(res.text.trim_end().to_owned()));
+                                } else {
+                                    state.entries.push(Entry::Error(res.text));
+                                }
+                            }
+                            "forget" => {
+                                if state.read_only {
+                                    state.entries.push(Entry::Error("read-only mode is enabled".to_owned()));
+                                } else if rest.is_empty() {
+                                    state.entries.push(Entry::Notice("usage: /learn forget <skill>".to_owned()));
+                                } else {
+                                    let res = ariadne_learn::inspect::forget(&paths, rest, ariadne_core::now_unix());
+                                    if res.ok {
+                                        state.entries.push(Entry::Notice(res.text));
+                                    } else {
+                                        state.entries.push(Entry::Error(res.text));
+                                    }
+                                }
+                            }
+                            "export" => {
+                                let res = ariadne_learn::inspect::export_jsonl(&paths);
+                                if res.ok {
+                                    let count = res.text.lines().filter(|l| !l.trim().is_empty()).count();
+                                    let preview: String = res.text.chars().take(1200).collect();
+                                    let msg = if preview.len() < res.text.len() {
+                                        format!("learn export ({count} lines, truncated):\n{preview}…")
+                                    } else {
+                                        format!("learn export ({count} lines):\n{}", res.text.trim_end())
+                                    };
+                                    state.entries.push(Entry::Notice(msg));
+                                } else {
+                                    state.entries.push(Entry::Error(res.text));
+                                }
+                            }
+                            "compact" => {
+                                if state.read_only {
+                                    state.entries.push(Entry::Error("read-only mode is enabled".to_owned()));
+                                } else {
+                                    match &state.ledger {
+                                        Some(l) => match l.compact_snapshot() {
+                                            Ok(seq) => state.entries.push(Entry::Notice(format!(
+                                                "learn snapshot compacted at seq={seq}"
+                                            ))),
+                                            Err(e) => state.entries.push(Entry::Error(e.to_string())),
+                                        },
+                                        None => state.entries.push(Entry::Notice("learn ledger is disabled".to_owned())),
+                                    }
+                                }
+                            }
+                            _ => {
+                                state.entries.push(Entry::Notice(
+                                    "usage: /learn [status | why <skill> | report | forget <skill> | export | compact]".to_owned(),
+                                ));
+                            }
                         }
-                        None => state.entries.push(Entry::Notice("learn ledger is disabled".to_owned())),
-                    },
+                    }
                     SlashCmd::Pin(note) => match &state.ledger {
                         Some(l) => match l.record(RecordKind::Pin { note: note.clone() }) {
                             Ok(seq) => state.entries.push(Entry::Notice(format!(
@@ -7920,7 +7994,11 @@ mod tests {
         assert_eq!(parse_slash("/help"), Some(SlashCmd::Help));
         assert_eq!(parse_slash("/status"), Some(SlashCmd::Status));
         assert_eq!(parse_slash("/sidebar"), Some(SlashCmd::Sidebar));
-        assert_eq!(parse_slash("/learn"), Some(SlashCmd::Learn));
+        assert_eq!(parse_slash("/learn"), Some(SlashCmd::Learn(None)));
+        assert_eq!(parse_slash("/learn why foo"), Some(SlashCmd::Learn(Some("why foo".to_owned()))));
+        assert_eq!(parse_slash("/learn report"), Some(SlashCmd::Learn(Some("report".to_owned()))));
+        assert_eq!(parse_slash("/learn forget foo"), Some(SlashCmd::Learn(Some("forget foo".to_owned()))));
+        assert_eq!(parse_slash("/learn export"), Some(SlashCmd::Learn(Some("export".to_owned()))));
         assert_eq!(parse_slash("/pin ship it"), Some(SlashCmd::Pin("ship it".to_owned())));
         assert_eq!(parse_slash("/pin"), None);
         assert_eq!(parse_slash("/skills"), Some(SlashCmd::Skills(None)));

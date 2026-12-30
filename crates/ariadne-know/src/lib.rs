@@ -19,7 +19,7 @@ pub use engineering::{
 pub use trigger::{TriggerConfig, TriggerDecision, TriggerKind, TurnTriggerTracker};
 pub use tripwire::{RuleAction, TripwireEngine, TripwireRule, load_rules_dir, parse_maze_rule_row};
 
-const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules"];
+const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".retired"];
 const MAX_SKILL_BYTES: u64 = 512 * 1024;
 
 // BM25F parameters and field weights.
@@ -37,9 +37,23 @@ pub struct SkillCard {
     pub tags: Vec<String>,
     #[serde(default)]
     pub triggers: Vec<String>,
+    #[serde(default)]
+    pub origin: String,
+    #[serde(default)]
+    pub state: String,
     pub dir: PathBuf,
     pub skill_md: PathBuf,
     pub body: String,
+}
+
+impl SkillCard {
+    pub fn is_learned(&self) -> bool {
+        self.origin.eq_ignore_ascii_case("learned")
+    }
+
+    pub fn is_probation(&self) -> bool {
+        self.is_learned() && self.state.eq_ignore_ascii_case("probation")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -451,11 +465,15 @@ impl Catalogue {
                     };
                     let tags = parse_list("tags");
                     let triggers = parse_list("triggers");
+                    let origin = fm.get("origin").cloned().unwrap_or_default();
+                    let state = fm.get("state").cloned().unwrap_or_default();
                     cards.push(SkillCard {
                         name,
                         description,
                         tags,
                         triggers,
+                        origin,
+                        state,
                         dir: dir.clone(),
                         skill_md: path,
                         body: body.trim().to_owned(),
@@ -463,8 +481,18 @@ impl Catalogue {
                 }
             }
         }
-        cards.sort_by(|a, b| a.name.cmp(&b.name));
-        cards
+        // Human skills always override learned skills on name collision.
+        let mut by_name: BTreeMap<String, SkillCard> = BTreeMap::new();
+        for card in cards {
+            match by_name.get(&card.name) {
+                Some(existing) if !existing.is_learned() => {}
+                Some(existing) if existing.is_learned() && card.is_learned() => {}
+                _ => {
+                    by_name.insert(card.name.clone(), card);
+                }
+            }
+        }
+        by_name.into_values().collect()
     }
 
     /// Recursively scan `root` for `SKILL.md` files (skipping symlinks and noisy dirs).
@@ -480,19 +508,25 @@ impl Catalogue {
         stopword_languages: &[String],
     ) -> Self {
         let disabled_set: BTreeSet<&str> = disabled.iter().map(|s| s.trim()).collect();
-        let mut seen = BTreeSet::new();
-        let mut cards = Vec::new();
+        let mut by_name: BTreeMap<String, SkillCard> = BTreeMap::new();
         for root in roots {
             for card in Self::scan_dir_cards(root) {
                 if disabled_set.contains(card.name.as_str()) {
                     continue;
                 }
-                if seen.insert(card.name.clone()) {
-                    cards.push(card);
+                match by_name.get(&card.name) {
+                    // Human skills always override learned skills regardless of root order.
+                    Some(existing) if existing.is_learned() && !card.is_learned() => {
+                        by_name.insert(card.name.clone(), card);
+                    }
+                    Some(_) => {}
+                    None => {
+                        by_name.insert(card.name.clone(), card);
+                    }
                 }
             }
         }
-        cards.sort_by(|a, b| a.name.cmp(&b.name));
+        let cards: Vec<SkillCard> = by_name.into_values().collect();
         let stopwords = stopwords_for_languages(stopword_languages);
         Self::from_cards_with_stopwords(cards, stopwords)
     }
@@ -596,7 +630,8 @@ impl Catalogue {
             if score > 0.0 {
                 let c = &self.cards[i];
                 if let Some(&prior) = priors.get(&c.name) {
-                    score *= 1.0 + prior.clamp(-0.5, 2.0);
+                    let max_prior = if c.is_probation() { 0.0 } else { 2.0 };
+                    score *= 1.0 + prior.clamp(-0.5, max_prior);
                 }
                 hits.push(SearchHit {
                     name: c.name.clone(),
@@ -638,9 +673,10 @@ impl Catalogue {
                 }
             }
             if bonus > 0.0 {
+                let max_prior = if card.is_probation() { 0.0 } else { 2.0 };
                 let scale = priors
                     .get(&card.name)
-                    .map_or(1.0, |&p| 1.0 + p.clamp(-0.5, 2.0));
+                    .map_or(1.0, |&p| 1.0 + p.clamp(-0.5, max_prior));
                 *scores.entry(card.name.clone()).or_insert(0.0) += bonus * scale;
             }
         }
@@ -732,6 +768,8 @@ mod tests {
                 description: "notes".to_owned(),
                 tags: vec![],
                 triggers: vec![],
+                origin: String::new(),
+                state: String::new(),
                 dir: PathBuf::from("."),
                 skill_md: PathBuf::from("SKILL.md"),
                 body: "mentions docker once in body".to_owned(),
@@ -741,6 +779,8 @@ mod tests {
                 description: "Deploy containers".to_owned(),
                 tags: vec!["docker".to_owned(), "podman".to_owned()],
                 triggers: vec![],
+                origin: String::new(),
+                state: String::new(),
                 dir: PathBuf::from("."),
                 skill_md: PathBuf::from("SKILL.md"),
                 body: "Steps for containers.".to_owned(),
@@ -761,6 +801,8 @@ mod tests {
                 description: "rust helper".to_owned(),
                 tags: vec![],
                 triggers: vec![],
+                origin: String::new(),
+                state: String::new(),
                 dir: PathBuf::from("."),
                 skill_md: PathBuf::from("SKILL.md"),
                 body: "rust tips".to_owned(),
@@ -770,6 +812,8 @@ mod tests {
                 description: "rust helper".to_owned(),
                 tags: vec![],
                 triggers: vec![],
+                origin: String::new(),
+                state: String::new(),
                 dir: PathBuf::from("."),
                 skill_md: PathBuf::from("SKILL.md"),
                 body: "rust tips".to_owned(),
@@ -815,6 +859,8 @@ mod tests {
                 description: "podman podman notes".to_owned(),
                 tags: vec!["podman".to_owned()],
                 triggers: vec![],
+                origin: String::new(),
+                state: String::new(),
                 dir: PathBuf::from("."),
                 skill_md: PathBuf::from("SKILL.md"),
                 body: "podman guide".to_owned(),
@@ -824,6 +870,8 @@ mod tests {
                 description: "Control isolated GUI".to_owned(),
                 tags: vec![],
                 triggers: vec!["restart desktopd".to_owned()],
+                origin: String::new(),
+                state: String::new(),
                 dir: PathBuf::from("."),
                 skill_md: PathBuf::from("SKILL.md"),
                 body: "Use podman to restart.".to_owned(),
@@ -906,6 +954,8 @@ mod tests {
                 description: "Compile and test cargo crates".to_owned(),
                 tags: vec!["cargo".to_owned(), "clippy".to_owned()],
                 triggers: vec![],
+                origin: String::new(),
+                state: String::new(),
                 dir: PathBuf::from("."),
                 skill_md: PathBuf::from("SKILL.md"),
                 body: "cargo test".to_owned(),
@@ -915,6 +965,8 @@ mod tests {
                 description: "Isolated GUI automation".to_owned(),
                 tags: vec!["desktopd".to_owned()],
                 triggers: vec!["click button".to_owned()],
+                origin: String::new(),
+                state: String::new(),
                 dir: PathBuf::from("."),
                 skill_md: PathBuf::from("SKILL.md"),
                 body: "desktop_snapshot".to_owned(),
@@ -934,5 +986,83 @@ click button now\tdesktop-ops
         assert_eq!(sum.misses.len(), 1);
         assert!((sum.prec_at_1() - 2.0 / 3.0).abs() < 1e-6);
         assert!((sum.hit_rate() - 2.0 / 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn skips_retired_dir_and_human_overrides_learned_regardless_of_order() {
+        let learned_root = temp_dir("learned-root");
+        let human_root = temp_dir("human-root");
+
+        // Learned copy in first root.
+        let l_dir = learned_root.join("ops/deploy");
+        fs::create_dir_all(&l_dir).unwrap();
+        fs::write(
+            l_dir.join("SKILL.md"),
+            "---\nname: deploy\ndescription: learned copy\norigin: learned\nstate: probation\n---\nbody\n",
+        )
+        .unwrap();
+
+        // Retired copy should be skipped entirely.
+        let r_dir = learned_root.join(".retired/ops/old-skill");
+        fs::create_dir_all(&r_dir).unwrap();
+        fs::write(
+            r_dir.join("SKILL.md"),
+            "---\nname: old-skill\ndescription: retired\norigin: learned\nstate: retired\n---\nbody\n",
+        )
+        .unwrap();
+
+        // Human copy in second root must override learned copy in first root.
+        let h_dir = human_root.join("deploy");
+        fs::create_dir_all(&h_dir).unwrap();
+        fs::write(
+            h_dir.join("SKILL.md"),
+            "---\nname: deploy\ndescription: human copy\n---\nbody\n",
+        )
+        .unwrap();
+
+        let cat = Catalogue::load_dirs(&[learned_root.clone(), human_root.clone()], &[], &[]);
+        assert_eq!(cat.len(), 1);
+        let card = cat.find("deploy").unwrap();
+        assert_eq!(card.description, "human copy");
+        assert!(!card.is_learned());
+        assert!(cat.find("old-skill").is_none());
+
+        let _ = fs::remove_dir_all(&learned_root);
+        let _ = fs::remove_dir_all(&human_root);
+    }
+
+    #[test]
+    fn probation_skill_caps_positive_prior_at_baseline() {
+        let cards = vec![
+            SkillCard {
+                name: "human-s".to_owned(),
+                description: "podman helper".to_owned(),
+                tags: vec![],
+                triggers: vec!["deploy podman".to_owned()],
+                origin: String::new(),
+                state: String::new(),
+                dir: PathBuf::from("."),
+                skill_md: PathBuf::from("SKILL.md"),
+                body: "podman".to_owned(),
+            },
+            SkillCard {
+                name: "probation-s".to_owned(),
+                description: "podman helper".to_owned(),
+                tags: vec![],
+                triggers: vec!["deploy podman".to_owned()],
+                origin: "learned".to_owned(),
+                state: "probation".to_owned(),
+                dir: PathBuf::from("."),
+                skill_md: PathBuf::from("SKILL.md"),
+                body: "podman".to_owned(),
+            },
+        ];
+        let cat = Catalogue::from_cards(cards);
+        let mut priors = BTreeMap::new();
+        priors.insert("probation-s".to_owned(), 1.5);
+        priors.insert("human-s".to_owned(), 1.0);
+        let hits = cat.route("deploy podman", 5, &priors);
+        assert_eq!(hits[0].name, "human-s");
+        assert!(hits[0].score > hits[1].score);
     }
 }
