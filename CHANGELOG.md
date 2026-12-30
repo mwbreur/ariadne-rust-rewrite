@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added (Wave 7 — issue #31)
 - **Independent commit-gate verifier** (`crates/ariadne-exec/src/verifier.rs`): mutating nodes transit `Verifying → Verified → Committed` (or `NodeFailed`) through registered verify adapters (build/test/invariant), with journal records for every transition; read-only and plan nodes bypass the gate.
-- **Native Linux OS sandbox** (`crates/ariadne-exec/src/sandbox.rs`): post-fork child launcher with rlimits, user/net/mount namespace isolation, `no_new_privs`, Landlock filesystem allow-list, seccomp-bpf syscall filter, environment strip, fail-closed flag pipe; Windows/Android refuse unenforceable policies instead of deceptively downgrading.
+- **Native Linux OS sandbox** (`crates/ariadne-exec/src/sandbox.rs`): post-fork child launcher with rlimits, user and mount namespaces, `no_new_privs`, Landlock filesystem allow-list, seccomp-bpf syscall filtering (including socket-syscall denial when network is disallowed), environment strip, fail-closed flag pipe; Windows/Android refuse unenforceable policies instead of deceptively downgrading.
 - **Adversarial test suite** (`crates/ariadne-exec/tests/adversarial.rs`): real-child crash probes leave the WAL in `NeedsRecovery` with task-prefixed pending nodes, torn-tail detection, sandbox-escape denials (Landlock write denial, seccomp SIGKILL on socket syscalls), fail-closed policy refusal, and 200-way concurrent WAL append stress.
 
 ## [1.3.19] - 2026-12-30
