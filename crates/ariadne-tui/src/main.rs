@@ -60,6 +60,7 @@ enum Command {
     Gateway(Vec<String>),
     Provider(Vec<String>),
     Limbo(Vec<String>),
+    Lab(Vec<String>),
     Sessions,
     DesktopHealth,
 }
@@ -87,6 +88,7 @@ fn print_help() {
          \tgateway [...]   devices | pair <name> | revoke <id>\n\
          \tprovider [...]  list | add <name> <url> [model] [key|$ENV] | use <name|default> | remove <name> | presets | test [name]\n\
          \tlimbo [...]     local inference stack: start|stop|status|restart|setup|command|logs|conf|report|bench|tune|afe|watch\n\
+         \tlab [...]      evolution laboratory: list | run <corpus.json> | score | promote | rollback | show\n\
          \tsessions        List saved sessions (newest first)\n\
          \tdesktop-health  Ping the configured desktopd pod (Unix socket or tcp_addr)\n\
          \thelp            Show this help message\n\
@@ -198,6 +200,9 @@ fn parse_args() -> (CliOverrides, Command) {
             }
             "limbo" if cmd.is_none() => {
                 return (ov, Command::Limbo(args.collect()));
+            }
+            "lab" if cmd.is_none() => {
+                return (ov, Command::Lab(args.collect()));
             }
             "sessions" if cmd.is_none() => cmd = Some(Command::Sessions),
             "desktop-health" if cmd.is_none() => cmd = Some(Command::DesktopHealth),
@@ -1148,6 +1153,7 @@ fn main() {
             print_provider(&home, &cfg, subargs)
         }
         Command::Limbo(ref subargs) => ariadne_limbo::run_limbo(subargs, home.root()),
+        Command::Lab(ref subargs) => ariadne_lab::run_lab(subargs, home.root()),
         Command::Sessions => print_sessions(&home),
         Command::DesktopHealth => {
             let cfg = load_config(&home, &ov);

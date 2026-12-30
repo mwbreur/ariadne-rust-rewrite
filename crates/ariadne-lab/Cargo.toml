@@ -1,0 +1,19 @@
+# crates/ariadne-lab — the Evolution Laboratory (issue #32, Wave 8): candidate commands run in
+# detached git worktrees, every effect is journaled through ariadne-exec's WAL, scorecards are
+# folded purely over journal bytes, and promotion is gated on evidence with rollback.
+[package]
+name = "ariadne-lab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "`ariadne lab`: corpus experiments in detached worktrees, journal-scored, promoted on evidence"
+
+[dependencies]
+ariadne-exec.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+ariadne-exec.workspace = true

@@ -10,12 +10,13 @@ members = [
     "crates/ariadne-know",
     "crates/ariadne-cron",
     "crates/ariadne-gateway",
+    "crates/ariadne-lab",
     "crates/ariadne-limbo",
     "crates/ariadne-tui",
 ]
 
 [workspace.package]
-version = "1.6.1"
+version = "1.7.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 authors = ["ITERFORM"]
@@ -46,6 +47,7 @@ ariadne-learn = { path = "crates/ariadne-learn" }
 ariadne-know = { path = "crates/ariadne-know" }
 ariadne-cron = { path = "crates/ariadne-cron" }
 ariadne-gateway = { path = "crates/ariadne-gateway" }
+ariadne-lab = { path = "crates/ariadne-lab" }
 ariadne-limbo = { path = "crates/ariadne-limbo" }
 
 [profile.release]

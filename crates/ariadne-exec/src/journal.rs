@@ -302,95 +302,90 @@ fn scan_segments(dir: &Path) -> Result<SegmentScan, ExecError> {
     let mut expected_prev = GENESIS_HASH.to_owned();
     let mut blocked_reason: Option<String> = None;
 
-        'outer: for (seg_idx_pos, (_idx, seg_path)) in segments.iter().enumerate() {
-            let is_last_seg = seg_idx_pos + 1 == segments.len();
-            let mut bytes = Vec::new();
-            File::open(seg_path)
-                .and_then(|mut f| f.read_to_end(&mut bytes))
-                .map_err(|source| ExecError::Io {
-                    path: seg_path.display().to_string(),
-                    source,
-                })?;
+    'outer: for (seg_idx_pos, (_idx, seg_path)) in segments.iter().enumerate() {
+        let is_last_seg = seg_idx_pos + 1 == segments.len();
+        let mut bytes = Vec::new();
+        File::open(seg_path)
+            .and_then(|mut f| f.read_to_end(&mut bytes))
+            .map_err(|source| ExecError::Io {
+                path: seg_path.display().to_string(),
+                source,
+            })?;
 
-            let mut pos = 0usize;
-            while pos < bytes.len() {
-                if bytes.len() - pos < HEADER_BYTES {
-                    if is_last_seg {
-                        torn_bytes += (bytes.len() - pos) as u64;
-                    } else {
-                        blocked_reason = Some("truncated frame in non-tail segment".to_owned());
-                    }
-                    break 'outer;
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            if bytes.len() - pos < HEADER_BYTES {
+                if is_last_seg {
+                    torn_bytes += (bytes.len() - pos) as u64;
+                } else {
+                    blocked_reason = Some("truncated frame in non-tail segment".to_owned());
                 }
-                let len = u32::from_le_bytes([
-                    bytes[pos],
-                    bytes[pos + 1],
-                    bytes[pos + 2],
-                    bytes[pos + 3],
-                ]) as usize;
-                let expected_crc = u32::from_le_bytes([
-                    bytes[pos + 4],
-                    bytes[pos + 5],
-                    bytes[pos + 6],
-                    bytes[pos + 7],
-                ]);
-                if len > MAX_FRAME_BYTES || bytes.len() - pos - HEADER_BYTES < len {
-                    if is_last_seg {
-                        torn_bytes += (bytes.len() - pos) as u64;
-                    } else {
-                        blocked_reason =
-                            Some("corrupt frame length in non-tail segment".to_owned());
-                    }
-                    break 'outer;
-                }
-                let payload = &bytes[pos + HEADER_BYTES..pos + HEADER_BYTES + len];
-                if crc32c::crc32c(payload) != expected_crc {
-                    if is_last_seg && pos + HEADER_BYTES + len == bytes.len() {
-                        torn_bytes += (bytes.len() - pos) as u64;
-                    } else {
-                        blocked_reason = Some(format!(
-                            "CRC mismatch at record #{} (byte {pos})",
-                            records.len() + 1
-                        ));
-                    }
-                    break 'outer;
-                }
-                let Ok(rec) = serde_json::from_slice::<JournalRecord>(payload) else {
-                    blocked_reason = Some(format!("malformed JSON at record #{}", records.len() + 1));
-                    break 'outer;
-                };
-                if rec.prev_hash != expected_prev {
-                    blocked_reason = Some(format!(
-                        "broken hash chain at seq {}: expected {expected_prev}, got {}",
-                        rec.seq, rec.prev_hash
-                    ));
-                    break 'outer;
-                }
-                let kind_json = serde_json::to_string(&rec.kind)?;
-                let recomputed = chain_hash(
-                    rec.seq,
-                    &rec.prev_hash,
-                    &rec.task_id,
-                    rec.ts_unix,
-                    &kind_json,
-                );
-                if rec.hash != recomputed {
-                    blocked_reason = Some(format!("record hash mismatch at seq {}", rec.seq));
-                    break 'outer;
-                }
-                expected_prev = rec.hash.clone();
-                records.push(rec);
-                pos += HEADER_BYTES + len;
+                break 'outer;
             }
+            let len =
+                u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                    as usize;
+            let expected_crc = u32::from_le_bytes([
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ]);
+            if len > MAX_FRAME_BYTES || bytes.len() - pos - HEADER_BYTES < len {
+                if is_last_seg {
+                    torn_bytes += (bytes.len() - pos) as u64;
+                } else {
+                    blocked_reason = Some("corrupt frame length in non-tail segment".to_owned());
+                }
+                break 'outer;
+            }
+            let payload = &bytes[pos + HEADER_BYTES..pos + HEADER_BYTES + len];
+            if crc32c::crc32c(payload) != expected_crc {
+                if is_last_seg && pos + HEADER_BYTES + len == bytes.len() {
+                    torn_bytes += (bytes.len() - pos) as u64;
+                } else {
+                    blocked_reason = Some(format!(
+                        "CRC mismatch at record #{} (byte {pos})",
+                        records.len() + 1
+                    ));
+                }
+                break 'outer;
+            }
+            let Ok(rec) = serde_json::from_slice::<JournalRecord>(payload) else {
+                blocked_reason = Some(format!("malformed JSON at record #{}", records.len() + 1));
+                break 'outer;
+            };
+            if rec.prev_hash != expected_prev {
+                blocked_reason = Some(format!(
+                    "broken hash chain at seq {}: expected {expected_prev}, got {}",
+                    rec.seq, rec.prev_hash
+                ));
+                break 'outer;
+            }
+            let kind_json = serde_json::to_string(&rec.kind)?;
+            let recomputed = chain_hash(
+                rec.seq,
+                &rec.prev_hash,
+                &rec.task_id,
+                rec.ts_unix,
+                &kind_json,
+            );
+            if rec.hash != recomputed {
+                blocked_reason = Some(format!("record hash mismatch at seq {}", rec.seq));
+                break 'outer;
+            }
+            expected_prev = rec.hash.clone();
+            records.push(rec);
+            pos += HEADER_BYTES + len;
         }
-
-        Ok(SegmentScan {
-            records,
-            torn_bytes,
-            blocked_reason,
-            last_hash: expected_prev,
-        })
     }
+
+    Ok(SegmentScan {
+        records,
+        torn_bytes,
+        blocked_reason,
+        last_hash: expected_prev,
+    })
 }
 
 /// Every journal record in `dir`, decoded and chain-verified — the lab scorecard's only input.
@@ -569,5 +564,131 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_records_returns_the_whole_verified_ledger() {
+        let dir = temp_dir("scan-ok");
+        let task_id = new_task_id();
+        {
+            let mut j = Journal::open(&dir).unwrap();
+            j.append(
+                &task_id,
+                JournalEntryKind::BatchStarted {
+                    node_count: 1,
+                    source_revision: "abc123".into(),
+                },
+                Durability::Sync,
+            )
+            .unwrap();
+            j.append(
+                &task_id,
+                JournalEntryKind::PreEffectBarrier {
+                    node_ids: vec!["n0".to_string()],
+                },
+                Durability::Sync,
+            )
+            .unwrap();
+            j.append(
+                &task_id,
+                JournalEntryKind::NodeCompleted {
+                    node_id: "n0".into(),
+                    tool: "lab".into(),
+                    status: "succeeded".into(),
+                    duration_ms: 5,
+                    artifact_hash: None,
+                },
+                Durability::Sync,
+            )
+            .unwrap();
+            j.append(
+                &task_id,
+                JournalEntryKind::BatchFinished {
+                    succeeded: 1,
+                    failed: 0,
+                    cancelled: 0,
+                    total_ms: 5,
+                },
+                Durability::Sync,
+            )
+            .unwrap();
+        }
+
+        let recs = scan_records(&dir).unwrap();
+        assert_eq!(recs.len(), 4);
+        assert!(matches!(
+            &recs[2].kind,
+            JournalEntryKind::NodeCompleted { node_id, status, .. }
+                if node_id == "n0" && status == "succeeded"
+        ));
+
+        // scan and verify agree: same record count, same chain head, clean verdict.
+        let rep = Journal::verify_and_recover(&dir).unwrap();
+        assert_eq!(rep.records, 4);
+        assert!(matches!(rep.status, RecoveryStatus::Clean));
+        assert_eq!(recs.last().unwrap().hash, rep.last_hash);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_records_refuses_torn_and_blocked_journals() {
+        // Torn tail: a frame header promising payload that never arrived.
+        let dir = temp_dir("scan-torn");
+        {
+            let mut j = Journal::open(&dir).unwrap();
+            j.append(
+                &new_task_id(),
+                JournalEntryKind::BatchStarted {
+                    node_count: 0,
+                    source_revision: "abc".into(),
+                },
+                Durability::Sync,
+            )
+            .unwrap();
+        }
+        let seg = dir.join("seg-00000001.jnl");
+        let mut f = OpenOptions::new().append(true).open(&seg).unwrap();
+        // Header claiming a 7-byte payload; no payload follows.
+        f.write_all(&[7, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        drop(f);
+
+        assert!(scan_records(&dir).is_err());
+        let rep = Journal::verify_and_recover(&dir).unwrap();
+        assert!(matches!(rep.status, RecoveryStatus::NeedsRecovery { .. }));
+        assert!(rep.torn_bytes > 0);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Blocked: a tampered mid-chain payload must refuse both readers.
+        let dir2 = temp_dir("scan-blocked");
+        {
+            let mut j = Journal::open(&dir2).unwrap();
+            for i in 0..3 {
+                j.append(
+                    &format!("task-{i}"),
+                    JournalEntryKind::NodeCompleted {
+                        node_id: format!("n{i}"),
+                        tool: "lab".into(),
+                        status: "succeeded".into(),
+                        duration_ms: 1,
+                        artifact_hash: None,
+                    },
+                    Durability::Sync,
+                )
+                .unwrap();
+            }
+        }
+        let seg2 = dir2.join("seg-00000001.jnl");
+        let mut data = fs::read(&seg2).unwrap();
+        data[20] ^= 0xFF;
+        fs::write(&seg2, data).unwrap();
+
+        assert!(matches!(
+            scan_records(&dir2).unwrap_err(),
+            ExecError::Integrity(_)
+        ));
+        let rep = Journal::verify_and_recover(&dir2).unwrap();
+        assert!(!matches!(rep.status, RecoveryStatus::Clean));
+        let _ = fs::remove_dir_all(&dir2);
     }
 }
