@@ -52,6 +52,27 @@ pub enum JournalEntryKind {
         duration_ms: u64,
         artifact_hash: Option<String>,
     },
+    /// Commit gate opened verification for this node (issue #31). A durable
+    /// barrier plus this record means "effects happened, verdict pending".
+    NodeVerifying {
+        node_id: String,
+    },
+    /// An independent adapter verified the node's effects; commit is allowed.
+    NodeVerified {
+        node_id: String,
+        adapters_passed: usize,
+        duration_ms: u64,
+    },
+    /// The node's results are durable and acknowledged.
+    NodeCommitted {
+        node_id: String,
+    },
+    /// An adapter rejected the node's effects; the node failed its gate.
+    NodeCheckFailed {
+        node_id: String,
+        adapter: String,
+        reason: String,
+    },
     BatchFinished {
         succeeded: usize,
         failed: usize,
@@ -270,7 +291,8 @@ impl Journal {
                     if is_last_seg {
                         torn_bytes += (bytes.len() - pos) as u64;
                     } else {
-                        blocked_reason = Some("corrupt frame length in non-tail segment".to_owned());
+                        blocked_reason =
+                            Some("corrupt frame length in non-tail segment".to_owned());
                     }
                     break 'outer;
                 }
@@ -298,8 +320,13 @@ impl Journal {
                     break 'outer;
                 }
                 let kind_json = serde_json::to_string(&rec.kind)?;
-                let recomputed =
-                    chain_hash(rec.seq, &rec.prev_hash, &rec.task_id, rec.ts_unix, &kind_json);
+                let recomputed = chain_hash(
+                    rec.seq,
+                    &rec.prev_hash,
+                    &rec.task_id,
+                    rec.ts_unix,
+                    &kind_json,
+                );
                 if rec.hash != recomputed {
                     blocked_reason = Some(format!("record hash mismatch at seq {}", rec.seq));
                     break 'outer;
@@ -362,7 +389,9 @@ fn list_segments(dir: &Path) -> Vec<(u64, PathBuf)> {
     let mut out = Vec::new();
     for entry in rd.flatten() {
         if let Some(name) = entry.file_name().to_str()
-            && let Some(rest) = name.strip_prefix("seg-").and_then(|s| s.strip_suffix(".jnl"))
+            && let Some(rest) = name
+                .strip_prefix("seg-")
+                .and_then(|s| s.strip_suffix(".jnl"))
             && rest.len() == 8
             && rest.bytes().all(|b| b.is_ascii_digit())
             && let Ok(idx) = rest.parse::<u64>()
@@ -446,7 +475,10 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(Journal::verify_and_recover(&dir).unwrap().status, RecoveryStatus::Clean);
+        assert_eq!(
+            Journal::verify_and_recover(&dir).unwrap().status,
+            RecoveryStatus::Clean
+        );
 
         // Append torn tail bytes -> NeedsRecovery.
         let seg = dir.join("seg-00000001.jnl");
@@ -487,7 +519,10 @@ mod tests {
         fs::write(&seg, &data).unwrap();
 
         let rep = Journal::verify_and_recover(&dir).unwrap();
-        assert!(matches!(rep.status, RecoveryStatus::BlockedForOperator { .. }));
+        assert!(matches!(
+            rep.status,
+            RecoveryStatus::BlockedForOperator { .. }
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

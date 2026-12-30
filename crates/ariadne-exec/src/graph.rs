@@ -167,7 +167,10 @@ pub fn resolve_git_revision(workspace: &Path) -> String {
 }
 
 /// Convert operator-configured `FabricGrantConfig` entries into trusted `CapabilityGrant`s.
-pub fn grants_from_config(cfg_grants: &[FabricGrantConfig], workspace: &Path) -> Vec<CapabilityGrant> {
+pub fn grants_from_config(
+    cfg_grants: &[FabricGrantConfig],
+    workspace: &Path,
+) -> Vec<CapabilityGrant> {
     let ws = normalise_path(&workspace.display().to_string());
     let mut out = Vec::new();
     for g in cfg_grants {
@@ -240,7 +243,8 @@ pub fn narrow_child_grants(
         if remaining == 0 {
             continue;
         }
-        let is_mut = cap == "fs.write" || cap == "process.spawn" || cap.starts_with("process.spawn:");
+        let is_mut =
+            cap == "fs.write" || cap == "process.spawn" || cap.starts_with("process.spawn:");
         let scope = if is_mut && g.scope.trim() == "*" && !ws.is_empty() {
             ws.clone()
         } else {
@@ -285,7 +289,11 @@ mod tests {
         assert_eq!(resolve_git_revision(&dir), "deadbeefcafebabe");
 
         fs::remove_file(git.join("refs/heads/main")).unwrap();
-        fs::write(git.join("packed-refs"), "# pack-refs\n1122334455667788 refs/heads/main\n").unwrap();
+        fs::write(
+            git.join("packed-refs"),
+            "# pack-refs\n1122334455667788 refs/heads/main\n",
+        )
+        .unwrap();
         assert_eq!(resolve_git_revision(&dir), "1122334455667788");
 
         let _ = fs::remove_dir_all(&dir);

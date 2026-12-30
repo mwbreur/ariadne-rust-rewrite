@@ -6,14 +6,16 @@ use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ariadne_core::ToolCall;
-use ariadne_tools::contract::{builtin_contract, format_arg_errors, resolve_scope, validate_arguments};
+use ariadne_tools::contract::{
+    builtin_contract, format_arg_errors, resolve_scope, validate_arguments,
+};
 use ariadne_tools::{ToolOutcome, ToolRegistry};
 use serde_json::{Value, json};
 
 use crate::artifact::{ArtifactStore, DEFAULT_ARTIFACT_THRESHOLD_BYTES};
 use crate::graph::{
-    CapabilityGrant, ExecutionGraph, ExecutionNode, ExecutionProfile, OperationStatus, ResourceGate,
-    resolve_git_revision,
+    CapabilityGrant, ExecutionGraph, ExecutionNode, ExecutionProfile, OperationStatus,
+    ResourceGate, resolve_git_revision,
 };
 use crate::journal::{Durability, Journal, JournalEntryKind, new_task_id};
 use crate::scheduler::{Scheduler, SchedulerOptions};
@@ -32,6 +34,8 @@ pub struct CoordinatorOptions {
     pub process_profile: ExecutionProfile,
     pub grants: Vec<CapabilityGrant>,
     pub external_cancels: Vec<Arc<AtomicBool>>,
+    /// Wave 7 commit gate adapters (issue #31), passed through to the scheduler.
+    pub verify_adapters: Vec<crate::verifier::VerifyAdapter>,
 }
 
 impl Default for CoordinatorOptions {
@@ -46,6 +50,7 @@ impl Default for CoordinatorOptions {
             process_profile: ExecutionProfile::Full,
             grants: Vec::new(),
             external_cancels: Vec::new(),
+            verify_adapters: Vec::new(),
         }
     }
 }
@@ -74,7 +79,8 @@ impl CoordinationResult {
 
     fn refused(count: usize, reason: impl Into<String>) -> Self {
         let msg = reason.into();
-        let err_json = json!({ "error": format!("execution fabric refused batch: {msg}") }).to_string();
+        let err_json =
+            json!({ "error": format!("execution fabric refused batch: {msg}") }).to_string();
         Self {
             handled: true,
             refused: true,
@@ -222,6 +228,7 @@ impl ExecutionCoordinator {
             },
             artifact_threshold_bytes: self.opts.artifact_threshold_bytes,
             external_cancels: self.opts.external_cancels.clone(),
+            verify_adapters: self.opts.verify_adapters.clone(),
         };
 
         match Scheduler::run_graph(
@@ -303,7 +310,11 @@ mod tests {
         let reg = Arc::new(reg);
 
         let disabled = ExecutionCoordinator::new(Arc::clone(&reg), CoordinatorOptions::default());
-        assert!(!disabled.run(&[call("1", "read_file", r#"{"path":"a"}"#)]).handled);
+        assert!(
+            !disabled
+                .run(&[call("1", "read_file", r#"{"path":"a"}"#)])
+                .handled
+        );
 
         let enabled = ExecutionCoordinator::new(
             reg,

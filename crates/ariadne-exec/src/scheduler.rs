@@ -1,5 +1,6 @@
 //! Conflict-aware parallel wave scheduler with durable pre-effect barriers and cancellation.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -22,6 +23,10 @@ pub struct SchedulerOptions {
     pub gate: ResourceGate,
     pub artifact_threshold_bytes: usize,
     pub external_cancels: Vec<Arc<AtomicBool>>,
+    /// Wave 7 commit gate (issue #31): independent adapters that must verify
+    /// every successful mutating node before its results are committed.
+    /// Empty disables the gate entirely (current behaviour).
+    pub verify_adapters: Vec<crate::verifier::VerifyAdapter>,
 }
 
 impl Default for SchedulerOptions {
@@ -31,6 +36,7 @@ impl Default for SchedulerOptions {
             gate: ResourceGate::default(),
             artifact_threshold_bytes: DEFAULT_ARTIFACT_THRESHOLD_BYTES,
             external_cancels: Vec::new(),
+            verify_adapters: Vec::new(),
         }
     }
 }
@@ -122,7 +128,8 @@ impl Scheduler {
                         node_id: node.id.clone(),
                         tool: node.tool.clone(),
                         status: OperationStatus::Cancelled,
-                        output: serde_json::json!({ "error": "cancelled before execution" }).to_string(),
+                        output: serde_json::json!({ "error": "cancelled before execution" })
+                            .to_string(),
                         duration_ms: 0,
                         artifact_hash: None,
                         contract: node.contract,
@@ -158,7 +165,10 @@ impl Scheduler {
 
             let has_mut = wave.iter().any(|&idx| graph.nodes[idx].contract.mutates());
             if has_mut && let Some(j) = journal.as_deref_mut() {
-                let ids: Vec<String> = wave.iter().map(|&idx| graph.nodes[idx].id.clone()).collect();
+                let ids: Vec<String> = wave
+                    .iter()
+                    .map(|&idx| graph.nodes[idx].id.clone())
+                    .collect();
                 j.append(
                     &graph.task_id,
                     JournalEntryKind::PreEffectBarrier { node_ids: ids },
@@ -169,7 +179,10 @@ impl Scheduler {
             let wave_results: Vec<(usize, OperationOutcome)> = if wave.len() == 1 {
                 let idx = wave[0];
                 let node = &graph.nodes[idx];
-                vec![(idx, run_one_node(registry, node, artifacts, opts.artifact_threshold_bytes))]
+                vec![(
+                    idx,
+                    run_one_node(registry, node, artifacts, opts.artifact_threshold_bytes),
+                )]
             } else {
                 std::thread::scope(|s| {
                     let handles: Vec<_> = wave
@@ -187,8 +200,37 @@ impl Scheduler {
                 })
             };
 
-            for (idx, outcome) in wave_results {
+            for (idx, mut outcome) in wave_results {
                 let node = &graph.nodes[idx];
+                // Wave 7 commit gate: the tool's own success is never trusted.
+                // Independent adapters must verify the effects before commit;
+                // a rejected node becomes Failed with the reason surfaced.
+                if !opts.verify_adapters.is_empty()
+                    && node.contract.mutates()
+                    && outcome.status == OperationStatus::Succeeded
+                {
+                    let gate = {
+                        let ctx = crate::verifier::GateContext {
+                            workspace: Path::new(&graph.workspace),
+                            node,
+                            outcome: &outcome,
+                        };
+                        crate::verifier::commit_gate(
+                            &opts.verify_adapters,
+                            &ctx,
+                            journal.as_deref_mut(),
+                            &graph.task_id,
+                        )
+                    };
+                    if gate.state == crate::verifier::GateState::NodeFailed {
+                        let reason = gate.failure_reason().unwrap_or("check failed").to_owned();
+                        outcome.output = format!(
+                            "[commit-gate] {reason}\n--- tool output ---\n{}",
+                            outcome.output
+                        );
+                        outcome.status = OperationStatus::Failed;
+                    }
+                }
                 let status_str = match outcome.status {
                     OperationStatus::Succeeded => {
                         succeeded += 1;
@@ -236,7 +278,8 @@ impl Scheduler {
         }
 
         indexed_outcomes.sort_by_key(|(call_idx, _)| *call_idx);
-        let outcomes: Vec<OperationOutcome> = indexed_outcomes.into_iter().map(|(_, o)| o).collect();
+        let outcomes: Vec<OperationOutcome> =
+            indexed_outcomes.into_iter().map(|(_, o)| o).collect();
         let total_ms = batch_start.elapsed().as_millis() as u64;
 
         if let Some(j) = journal {
