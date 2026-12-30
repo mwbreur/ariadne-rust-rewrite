@@ -379,16 +379,14 @@ impl Paths {
 
 /// HF_HUB_CACHE, else HF_HOME/hub, else ~/.cache/huggingface/hub.
 pub fn hf_hub_dir() -> PathBuf {
-    if let Ok(c) = std::env::var("HF_HUB_CACHE") {
-        if !c.is_empty() {
+    if let Ok(c) = std::env::var("HF_HUB_CACHE")
+        && !c.is_empty() {
             return PathBuf::from(c);
         }
-    }
-    if let Ok(h) = std::env::var("HF_HOME") {
-        if !h.is_empty() {
+    if let Ok(h) = std::env::var("HF_HOME")
+        && !h.is_empty() {
             return PathBuf::from(h).join("hub");
         }
-    }
     PathBuf::from(home_dir()).join(".cache/huggingface/hub")
 }
 
@@ -447,11 +445,10 @@ fn walk_for_file(root: &Path, file: &str, seen: &mut BTreeSet<PathBuf>) -> Optio
         if name_ok && path.metadata().map(|m| m.is_file()).unwrap_or(false) {
             return Some(path.to_string_lossy().into_owned());
         }
-        if path.metadata().map(|m| m.is_dir()).unwrap_or(false) {
-            if let Some(hit) = walk_for_file(&path, file, seen) {
+        if path.metadata().map(|m| m.is_dir()).unwrap_or(false)
+            && let Some(hit) = walk_for_file(&path, file, seen) {
                 return Some(hit);
             }
-        }
     }
     None
 }
@@ -471,11 +468,10 @@ pub fn load_conf(paths: &Paths, create: bool) -> (StackConf, Option<String>) {
             return (StackConf::new(parse_conf(old.as_deref().unwrap_or(DEFAULT_CONF), &vars)), None);
         }
         let old = read_file(&legacy);
-        if let Some(old) = old {
-            if write_file(&target, &old) {
+        if let Some(old) = old
+            && write_file(&target, &old) {
                 note = Some(format!("stack.conf imported from {}", legacy.display()));
             }
-        }
         if note.is_none() && write_file(&target, DEFAULT_CONF) {
             note = Some("stack.conf created with defaults".into());
         }
@@ -493,11 +489,10 @@ fn read_file(p: &Path) -> Option<String> {
 }
 
 fn write_file(p: &Path, text: &str) -> bool {
-    if let Some(parent) = p.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
+    if let Some(parent) = p.parent()
+        && std::fs::create_dir_all(parent).is_err() {
             return false;
         }
-    }
     std::fs::write(p, text).is_ok()
 }
 
@@ -850,12 +845,12 @@ pub fn human_size(path: &Path) -> String {
     };
     const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
     let mut size = size;
-    for u in 0..5 {
+    for (u, unit) in UNITS.iter().enumerate() {
         if size < 1024.0 || u == 4 {
             return if u < 2 {
-                format!("{:.0}{}", size, UNITS[u])
+                format!("{:.0}{unit}", size)
             } else {
-                format!("{:.1}{}", size, UNITS[u])
+                format!("{:.1}{unit}", size)
             };
         }
         size /= 1024.0;
@@ -1125,8 +1120,8 @@ BAD LINE WITH NO EQUALS
         assert_eq!(c.integer("EMPTY_KEY", 42), 42); // empty counts as unset
         assert_eq!(c.str("EMPTY_KEY", "d"), "d");
         // flag(key, def): a missing key takes the *default*, so def=false -> false, def=true -> true.
-        assert_eq!(c.flag("AUX_ENABLED", false), false);
-        assert_eq!(c.flag("AUX_ENABLED", true), true);
+        assert!(!c.flag("AUX_ENABLED", false));
+        assert!(c.flag("AUX_ENABLED", true));
         let mut v2 = Values::new();
         v2.insert("VIS_ENABLED".into(), "0".into());
         assert!(!StackConf::new(v2.clone()).enabled("vis"));

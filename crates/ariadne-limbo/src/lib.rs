@@ -321,11 +321,10 @@ fn next_val(it: &mut std::iter::Peekable<std::slice::Iter<'_, String>>) -> Strin
 /// elsewhere the caller must pass --home explicitly.
 #[cfg(unix)]
 pub fn default_home() -> std::path::PathBuf {
-    if let Ok(h) = std::env::var("ARIADNE_HOME") {
-        if !h.is_empty() {
+    if let Ok(h) = std::env::var("ARIADNE_HOME")
+        && !h.is_empty() {
             return std::path::PathBuf::from(h);
         }
-    }
     std::env::var("HOME")
         .map(|h| std::path::PathBuf::from(h).join(".ariadne"))
         .unwrap_or_else(|_| std::path::PathBuf::from("."))

@@ -196,11 +196,10 @@ mod sys {
     pub fn nvcc_search_dirs() -> Vec<String> {
         let mut dirs = Vec::new();
         for var in ["CUDA_HOME", "CUDA_PATH"] {
-            if let Ok(home) = std::env::var(var) {
-                if !home.is_empty() {
+            if let Ok(home) = std::env::var(var)
+                && !home.is_empty() {
                     dirs.push(format!("{home}/bin"));
                 }
-            }
         }
         let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".to_string());
         for dir in path.split(':') {
@@ -223,7 +222,7 @@ mod sys {
                 }
             }
         }
-        releases.sort_by(|a, b| b.0.cmp(&a.0)); // newest first
+        releases.sort_by_key(|r| std::cmp::Reverse(r.0)); // newest first
         for r in releases {
             dirs.push(r.1);
         }
@@ -243,11 +242,10 @@ mod sys {
     /// $NVCC first (a name or a path), then the search dirs; then `--version` for the release.
     pub fn probe_nvcc() -> Nvcc {
         let mut n = Nvcc { path: String::new(), major: 0, minor: 0 };
-        if let Ok(chosen) = std::env::var("NVCC") {
-            if !chosen.is_empty() {
+        if let Ok(chosen) = std::env::var("NVCC")
+            && !chosen.is_empty() {
                 n.path = which(&chosen);
             }
-        }
         if n.path.is_empty() {
             n.path = find_nvcc(&nvcc_search_dirs());
         }
@@ -255,12 +253,11 @@ mod sys {
             return n;
         }
         let (code, text) = run_capture(&[n.path.clone(), "--version".to_string()], 10);
-        if code == 0 {
-            if let Some((major, minor)) = parse_nvcc_release(&text) {
+        if code == 0
+            && let Some((major, minor)) = parse_nvcc_release(&text) {
                 n.major = major;
                 n.minor = minor;
             }
-        }
         n
     }
 
@@ -277,7 +274,7 @@ mod sys {
         match status {
             Ok(st) => exit_code(&st),
             Err(_) => {
-                eprintln!("  could not run {}: {}", argv[0], "no such program");
+                eprintln!("  could not run {}: no such program", argv[0]);
                 127
             }
         }

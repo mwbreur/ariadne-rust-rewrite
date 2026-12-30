@@ -140,7 +140,7 @@ fn install_sigint() {
     unsafe {
         libc::signal(
             libc::SIGINT,
-            std::mem::transmute::<extern "C" fn(libc::c_int), libc::sighandler_t>(on_sigint),
+            on_sigint as *const () as usize,
         );
     }
 }
@@ -180,11 +180,10 @@ fn find_exe_key(json: &str) -> Option<String> {
         let trimmed = rest.trim_start();
         if let Some(after_colon) = trimmed.strip_prefix(':') {
             let after_ws = after_colon.trim_start();
-            if let Some(body) = after_ws.strip_prefix('"') {
-                if let Some(end) = body.find('"') {
+            if let Some(body) = after_ws.strip_prefix('"')
+                && let Some(end) = body.find('"') {
                     return Some(body[..end].to_string());
                 }
-            }
         }
         idx = start;
     }
@@ -236,11 +235,10 @@ impl Stack {
     /// writes the defaults and says so through the dim channel (announce=false keeps it down).
     pub fn conf(&self, create: bool, announce: bool) -> StackConf {
         let (c, note) = load_conf(&self.paths, create);
-        if announce {
-            if let Some(n) = note {
+        if announce
+            && let Some(n) = note {
                 self.out.dim(&n);
             }
-        }
         c
     }
 
@@ -1669,12 +1667,11 @@ fn setup_threads(s: &Stack, c: &StackConf) -> StackConf {
     ));
     if cm != pm || ca != pa || cv != pv {
         let mut text = std::fs::read_to_string(s.paths.conf()).unwrap_or_default();
-        if !text.is_empty() && crate::stack_conf::patch_threads(&mut text, pm, pa, pv) {
-            if std::fs::write(s.paths.conf(), text).is_ok() {
+        if !text.is_empty() && crate::stack_conf::patch_threads(&mut text, pm, pa, pv)
+            && std::fs::write(s.paths.conf(), text).is_ok() {
                 s.out.ok("stack.conf updated to match physical cores", "");
                 return s.conf(false, false);
             }
-        }
         s.out.warn("could not rewrite stack.conf — edit it by hand", "");
         return c.clone();
     }
