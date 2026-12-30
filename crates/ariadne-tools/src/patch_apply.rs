@@ -885,16 +885,12 @@ mod tests {
         assert!(no_tmp_leftovers(&dir));
         let _ = fs::remove_dir_all(&dir);
     }
-} 
     #[test]
     fn fault_8_missing_add_parent_does_not_create_directories() {
         let dir = temp_dir("f8");
         let nested = dir.join("not-created").join("new.txt");
         let patch = format!(
-            "*** Begin Patch\\n\\
-             *** Add File: {}\\n\\
-             +new content\\n\\
-             *** End Patch\\n",
+            "*** Begin Patch\\n*** Add File: {}\\n+new content\\n*** End Patch\\n",
             nested.display()
         );
         let err = apply_patch_text(&patch).unwrap_err();
@@ -903,4 +899,5 @@ mod tests {
         assert!(!nested.exists());
         let _ = fs::remove_dir_all(&dir);
     }
+}
 
