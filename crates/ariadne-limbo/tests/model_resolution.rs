@@ -252,8 +252,9 @@ fn strata_config_join_and_profile_model_gate() {
     assert_eq!(hint, how);
 
     // exe executable -> the config path IS the resolved model.
+    // Use /bin/sh (POSIX-guaranteed on Linux and macOS; /bin/true is /usr/bin/true on macOS).
     let goodexe = base.join("goodexe.json");
-    std::fs::write(&goodexe, b"{\"run\": {\"exe\": \"/bin/true\"}}").expect("good-exe config");
+    std::fs::write(&goodexe, b"{\"run\": {\"exe\": \"/bin/sh\"}}").expect("good-exe config");
     let c = tmp.write_conf(&[
         &format!("STRATA_DIR={}", base.to_str().unwrap()),
         "STRATA_CONFIG=goodexe.json",
