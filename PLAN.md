@@ -7,6 +7,8 @@
 **Upstream reference:** `ITERFORM/Ariadne` (C++20, `RC-0.3.0` / commit `aaf0d30`)  
 **Desktop runtime contract:** `itsXactlY/ariadne-desktop` (`private/desktop`, `PLAN.md` & `docs/desktop/PROTOCOL.md`)
 
+**Cross-project roadmap:** [docs/ECOSYSTEM_ROADMAP.md](docs/ECOSYSTEM_ROADMAP.md) — production-readiness programme for Ariadne, Limbo, Realtime Atlas and the MazeMaker integration boundary.
+
 ---
 
 ## 0. Mission
