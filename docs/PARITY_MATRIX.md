@@ -1,6 +1,6 @@
-# Upstream Parity Matrix (`ITERFORM/Ariadne@23b7bf6`)
+# Upstream Parity Matrix (`ITERFORM/Ariadne@RC-0.3.0`)
 
-This matrix maps every user-facing subsystem, CLI/slash command, config key, tool, persistence store, and external integration in upstream C++20 `ITERFORM/Ariadne` (**baseline commit `23b7bf6`**) to its current status and evidence in `ariadne-rust-rewrite`.
+This matrix maps every user-facing subsystem, CLI/slash command, config key, tool, persistence store, and external integration in upstream C++20 `ITERFORM/Ariadne` (**baseline tag `RC-0.3.0` (commit `aaf0d30c1e2ceea54c7e5fb3d6e32d4e162e5b29`)**) to its current status and evidence in `ariadne-rust-rewrite`.
 
 **Status legend:**
 - **Equivalent** — matches upstream contract and covered by automated test(s).
@@ -13,7 +13,7 @@ This matrix maps every user-facing subsystem, CLI/slash command, config key, too
 
 ## 1. Agent Runtime & Context Engine
 
-| Upstream Feature (`23b7bf6`) | Status | Type | Rust Source | Test Evidence |
+| Upstream Feature (`RC-0.3.0`) | Status | Type | Rust Source | Test Evidence |
 |---|---|---|---|---|
 | Single `Agent::run` loop across TUI / headless / `--serve` | Equivalent | — | `crates/ariadne-agent/src/agent.rs` | `agent::tests::runs_tool_round_trip_to_final_answer` |
 | System message head collapse (`collapse_system_messages`) | Equivalent | — | `crates/ariadne-core/src/message.rs` | `parity::wire_message_and_image_invariants` |
@@ -29,7 +29,7 @@ This matrix maps every user-facing subsystem, CLI/slash command, config key, too
 
 ## 2. Inference Transport & `/props`
 
-| Upstream Feature (`23b7bf6`) | Status | Type | Rust Source | Test Evidence |
+| Upstream Feature (`RC-0.3.0`) | Status | Type | Rust Source | Test Evidence |
 |---|---|---|---|---|
 | OpenAI `/v1/chat/completions` SSE streaming + JSON fallback | Equivalent | — | `crates/ariadne-agent/src/llm.rs`, `sse.rs` | `sse::tests::*`, `llm::tests::parses_non_streaming_completion_with_tool_calls`, `parity::sse_protocol_fragmentation_malformed_eof_and_cancellation_parity` |
 | Pre-first-token retry ladder, `Retry-After` cap (300s) & total budget (240s) | Equivalent | — | `crates/ariadne-agent/src/llm.rs` | `llm::tests::helpers_classify_statuses_and_retry_after`, `llm::tests::retries_429_then_streams_over_real_http` |
@@ -43,21 +43,22 @@ This matrix maps every user-facing subsystem, CLI/slash command, config key, too
 
 ## 3. TUI, Slash Commands & Web Mission Control
 
-| Upstream Feature (`23b7bf6`) | Status | Type | Rust Source | Test Evidence |
+| Upstream Feature (`RC-0.3.0`) | Status | Type | Rust Source | Test Evidence |
 |---|---|---|---|---|
 | Tabs (`ARIADNE` / `C++` / `AGENTS` / `HISTORY` / `OPTIONS`), 7 exact skins, `F12` help | Equivalent | — | `crates/ariadne-tui/src/tui.rs`, `markdown.rs` | `tui::tests::tab_bar_switches_via_f_keys_and_options_toggles`, `markdown::tests::skin_parse_and_cycle_includes_matrix` |
 | Boxed chat/thought/tool/memory/error cards + `❐` copy + Markdown tables | Improved | BOM-free Windows `CF_UNICODETEXT` clipboard | `crates/ariadne-tui/src/tui.rs`, `markdown.rs` | `markdown::tests::renders_aligned_markdown_tables`, `tui::tests::encodes_utf16le_with_bom_for_windows_clipboard`, `tui::tests::formats_mazemaker_recall_json_cleanly` |
 | Window title + `OSC 11` skin background sync + Win11 DWM titlebar/icon | Improved | Cross-platform polish | `crates/ariadne-tui/src/tui.rs` | `tui::tests::theme_window_rgb_and_colorref_match_skin` |
 | Slash commands: `/help`, `/clear`/`/new`, `/compact`, `/context`, `/confirm`, `/copy`, `/cron`, `/doctor`, `/effort`, `/exit`/`/quit`, `/gateway`, `/interrupt`, `/learn`, `/maze`, `/mcp`, `/model`, `/pin`, `/plan`, `/reasoning`, `/rebase`, `/resume`, `/retry`, `/save`, `/sessions`, `/sidebar`, `/skills`, `/skin`, `/status`, `/tab`, `/tools`, `/turns`, `/verbose`, `/web` | Equivalent | — | `crates/ariadne-tui/src/tui.rs` | `tui::tests::parses_known_slash_commands`, `tui::tests::parses_plan_rebase_context_and_tab_slash_commands` |
-| `/log [level]` runtime log-level switcher | Missing | Minor gap | — | Not yet ported |
-| Dynamic `/<mcp-server>` shortcut & `/tools <name>` schema modal | Missing | Minor gap | — | Not yet ported |
+| `/log [level]` runtime log-level switcher | Equivalent | Runtime `Logbook::set_level` | `crates/ariadne-tui/src/tui.rs`, `crates/ariadne-core/src/logbook.rs` | `tui::tests::parses_known_slash_commands`, `logbook::tests::filters_entries_by_log_level_and_counts_written` |
+| Dynamic `/<mcp-server> [tool] [--help]` MCP shortcut | Equivalent | Resolves configured servers and renders tool details | `crates/ariadne-tui/src/tui.rs` | `tui::tests::*` (dynamic MCP resolution coverage; add explicit regression tests if absent) |
+| `/tools <name>` dedicated schema modal | Partial | Tool details are rendered as transcript notices, not a dedicated modal | `crates/ariadne-tui/src/tui.rs` | Manual UI verification required |
 | Embedded Web Mission Control (`ariadne web`, `/web`, `--serve --open`) | Improved | Host addition | `crates/ariadne-tui/src/serve.rs`, `dashboard.html` | `serve::tests::*` |
 
 ---
 
 ## 4. CLI Commands & Config / Env Surface
 
-| Upstream Feature (`23b7bf6`) | Status | Type | Rust Source | Test Evidence |
+| Upstream Feature (`RC-0.3.0`) | Status | Type | Rust Source | Test Evidence |
 |---|---|---|---|---|
 | `tui`, `web [ADDR|PORT]`, `ask` / `-p` / stdin, `init`, `status`, `doctor`, `logs`, `tools`, `learn`, `skills`, `cron`, `gateway`, `sessions`, `desktop-health` | Equivalent | — | `crates/ariadne-tui/src/main.rs` | `parity::cli_and_config_contract_parity` |
 | `--home`, `--base-url`, `--model`, `--api-key`, `--resume`, `--serve`, `--open`, `--serve-key`, `--desktop`, `--read-only`, `--confirm`, `--no-vision` | Equivalent | — | `crates/ariadne-tui/src/main.rs` | `parity::cli_and_config_contract_parity` |
@@ -70,7 +71,7 @@ This matrix maps every user-facing subsystem, CLI/slash command, config key, too
 
 ## 5. Tools, Persistence, Cron, Gateway & Security
 
-| Upstream Feature (`23b7bf6`) | Status | Type | Rust Source | Test Evidence |
+| Upstream Feature (`RC-0.3.0`) | Status | Type | Rust Source | Test Evidence |
 |---|---|---|---|---|
 | `read_file`, `write_file`, `edit_file`, `list_dir`, `grep_files` (CRLF-safe, atomic) | Improved | Windows rename retry + CRLF preservation | `crates/ariadne-tools/src/fs_tools.rs` | `fs_tools::tests::*`, `parity::cross_platform_path_and_process_parity` |
 | `apply_patch` (all-or-nothing multi-file V4A) | Equivalent | — | `crates/ariadne-tools/src/patch_apply.rs` | `patch_apply::tests::*`, `parity::tools_security_and_patch_parity` |
@@ -107,3 +108,18 @@ These require live external pods or an interactive terminal emulator and are not
 - Live `ariadne-desktop` (`desktopd`) Podman pod over Unix socket or SSH TCP bridge (`ariadne desktop-health`, `desktop_snapshot` in Web Mission Control).
 - Visual inspection of Windows 11 `DwmSetWindowAttribute` dark/tinted titlebar and `WM_SETICON` on classic Console Host, plus `OSC 11` background sync in Windows Terminal / Linux / macOS terminals.
 - Real interactive clipboard paste / key-repeat / mouse-wheel UX in Windows Terminal and Linux terminals.
+
+
+## 7. RC-0.3.0 Baseline Notes
+
+This matrix is anchored to the immutable upstream tag `RC-0.3.0`
+(commit `aaf0d30c1e2ceea54c7e5fb3d6e32d4e162e5b29`), not the older
+`23b7bf6` snapshot. The table records the Rust implementation observed at
+the time of this audit; a status of Equivalent or Improved should be retained
+only while its cited tests continue to pass.
+
+The upstream release notes in `docs/PARITY.md` describe deeper sub-agent
+delegation (up to two hops and batched tasks), a complete cron execution
+pipeline, and layered deep recall. These contracts are tracked separately in
+`docs/RC_0.3.0_GAP_AUDIT.md` because their differences are behavioral and
+cannot be represented accurately by a single broad feature row.
