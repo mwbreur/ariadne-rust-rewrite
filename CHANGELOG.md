@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.7.5] - 2026-12-30
 
-### Fixed
+### Fixed (#57)
 - **OSC 52 clipboard copy over SSH/Linux**: ported upstream `src/clip.cpp` OSC 52 escape output (`\x1b]52;c/p;<base64>\x07`, with tmux passthrough and UTF-8 boundary truncation at `74,994` bytes) to `copy_to_clipboard()` in `crates/ariadne-tui/src/tui.rs`, plus async local helper fallback (`wl-copy`/`xclip`/`xsel`/`pbcopy`/`termux-clipboard-set`) gated on display env vars and `DD_CLIP` (`off`/`osc52`). Corner `❐` copy now works inside ValkyrieSSH and headless SSH sessions.
-- **Exact wrapped-line copy hit alignment**: replaced `w.div_ceil(w_cap)` in `build_cached_entry()` and `busy_vrows` with `Paragraph::wrap(Wrap { trim: false }).line_count(...)` so `❐` hit boxes stay aligned after word-wrapped lines.
+- **Exact wrapped-line copy hit alignment**: replaced `w.div_ceil(w_cap)` in `build_cached_entry()` and `busy_vrows` with word-wrap row counting via `wrap_spans_to_width(...)` (`visual_row_count`) so `❐` hit boxes stay aligned after word-wrapped lines.
 - **Idle copy/paste status feedback & `copy_flash` leak**: added transient 2.5s `✓`/`✗` copy/paste feedback in the bottom status bar when idle and cleared expired `copy_flash` / `transient_note` entries to stop continuous 30 FPS redraws after the first copy.
 
 ## [1.7.4] - 2026-12-30

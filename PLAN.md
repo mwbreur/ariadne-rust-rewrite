@@ -3,8 +3,8 @@
 **Project:** `ariadne-rust-rewrite`  
 **Binary:** `ariadne`  
 **Target platforms:** Windows (x86_64) & Linux (x86_64) primary; macOS (aarch64) best-effort via separate workflow (`.github/workflows/macos.yml`)  
-**Parity matrix:** [`docs/PARITY_MATRIX.md`](docs/PARITY_MATRIX.md) (evidence-based status vs `ITERFORM/Ariadne@23b7bf6`)  
-**Upstream reference:** `ITERFORM/Ariadne` (C++20, baseline commit `23b7bf6`)  
+**Parity matrix:** [`docs/PARITY_MATRIX.md`](docs/PARITY_MATRIX.md) (evidence-based status vs `ITERFORM/Ariadne@RC-0.3.0`)  
+**Upstream reference:** `ITERFORM/Ariadne` (C++20, `RC-0.3.0` / commit `aaf0d30`)  
 **Desktop runtime contract:** `itsXactlY/ariadne-desktop` (`private/desktop`, `PLAN.md` & `docs/desktop/PROTOCOL.md`)
 
 ---
@@ -149,6 +149,7 @@ External Telegram/Discord/email delivery adapters remain intentionally excluded;
 - [ ] **Wave 9 ([#62](https://github.com/mwbreur/ariadne-rust-rewrite/issues/62))**: Learn demotion/vocab fixes (`aaf0d30`), KV-preserving screenshot `image_window` in epoch rendering (`68c3752`), and disable `preserve_thinking` by default when MazeMaker is enabled (`660c59a`).
 - [ ] **Wave 10 ([#63](https://github.com/mwbreur/ariadne-rust-rewrite/issues/63))**: `dd-...` session-key-first local persistence/resume and updated reasoning discipline without hard token cap (`ae07a23`).
 - [ ] **Wave 11 ([#64](https://github.com/mwbreur/ariadne-rust-rewrite/issues/64))**: Desktop W20 17 precision tools (`43bbd5a`), calibrate-once delta-only desktop prompt discipline (`62b7b5a`), `<desktop-live>` turn perception & auto-observed GUI actions (`d7a86a3`), and atomic multi-step `desktop_act` with automatic `capture_id`/`revision` grounding (`9d90693`).
+- [ ] **Parity Audit Backlog** ([`docs/RC_0.3.0_GAP_AUDIT.md`](docs/RC_0.3.0_GAP_AUDIT.md)): complete cron execution pipeline ([#59](https://github.com/mwbreur/ariadne-rust-rewrite/issues/59)), bounded two-hop and batch sub-agent delegation ([#60](https://github.com/mwbreur/ariadne-rust-rewrite/issues/60)), and live `/slots` & `/metrics` polling panel ([#61](https://github.com/mwbreur/ariadne-rust-rewrite/issues/61)).
 
 ---
 
