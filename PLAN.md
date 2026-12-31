@@ -142,8 +142,13 @@ External Telegram/Discord/email delivery adapters remain intentionally excluded;
 - [x] Cross-platform CI matrix (`x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, plus separate `macos.yml`; `clippy -D warnings` and `cargo test` gate releases)
 - [x] Multi-instance shared-ledger and cron concurrency soak tests
 - [x] Live diagnostics (`ariadne doctor`, `ariadne logs [N]`) and `.gitattributes` LF/CRLF hygiene
-- [ ] Optional `#[cfg(unix)]` `limbo` stack management (currently intentionally external — see `docs/PODS.md`)
+- [x] `#[cfg(unix)]` `limbo` stack management (`crates/ariadne-limbo`, Wave 8a)
 - [ ] Optional cron external platform delivery adapters (currently persists outputs + session rows locally)
+
+### Phase 4 — Post-W19 `RC-0.3.0` Parity (Waves 9–11)
+- [ ] **Wave 9 ([#62](https://github.com/mwbreur/ariadne-rust-rewrite/issues/62))**: Learn demotion/vocab fixes (`aaf0d30`), KV-preserving screenshot `image_window` in epoch rendering (`68c3752`), and disable `preserve_thinking` by default when MazeMaker is enabled (`660c59a`).
+- [ ] **Wave 10 ([#63](https://github.com/mwbreur/ariadne-rust-rewrite/issues/63))**: `dd-...` session-key-first local persistence/resume and updated reasoning discipline without hard token cap (`ae07a23`).
+- [ ] **Wave 11 ([#64](https://github.com/mwbreur/ariadne-rust-rewrite/issues/64))**: Desktop W20 17 precision tools (`43bbd5a`), calibrate-once delta-only desktop prompt discipline (`62b7b5a`), `<desktop-live>` turn perception & auto-observed GUI actions (`d7a86a3`), and atomic multi-step `desktop_act` with automatic `capture_id`/`revision` grounding (`9d90693`).
 
 ---
 
