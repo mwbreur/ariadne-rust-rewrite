@@ -17,7 +17,7 @@
 
 ---
 
-**Quick links:** [`docs/SETUP.md`](docs/SETUP.md) · [`docs/PARITY_MATRIX.md`](docs/PARITY_MATRIX.md) · [`PLAN.md`](PLAN.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`docs/PODS.md`](docs/PODS.md)
+**Quick links:** [`docs/SETUP.md`](docs/SETUP.md) · [`docs/PARITY_MATRIX.md`](docs/PARITY_MATRIX.md) · [`docs/RC_0.3.0_GAP_AUDIT.md`](docs/RC_0.3.0_GAP_AUDIT.md) · [`PLAN.md`](PLAN.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`docs/PODS.md`](docs/PODS.md)
 
 ## What is Ariadne (Rust)?
 
@@ -84,7 +84,7 @@ flowchart TB
 - **Upstream-faithful TUI (`ratatui`)**: `ARIADNE` / `C++` / `AGENTS` / `HISTORY` / `OPTIONS` tabs (`F1`–`F5`, `Ctrl+←/→`), gradient splash logo, 4-box telemetry sidebar (`gen`/`prefill` `t/s`, `ctx`, `reuse`, `tape · epoch N`, live MazeMaker `nodes · edges`), all **7 exact upstream skins** (`neural`, `sable`, `slate`, `amber`, `mint`, `graphite`, `paper`), dashed `◈ thought` boxes (`hide`/`tail`/`full`), boxed tool & `◈ mazemaker` recall cards, aligned Unicode Markdown tables, clickable `❐` copy icons on every card and code block, `turn N` dividers, bracketed paste, and instant `Esc` interrupt (≤50ms).
 - **Rich slash commands**: `/web [port]`, `/plan [show|clear|<text>]`, `/rebase [note]`, `/context`, `/effort [level]`, `/tab <name>`, `/history`, `/provider`, `/compact`, `/confirm`, `/doctor`, `/status`, `/tools`, `/model [name]`, `/skills [q]`, `/cron [...]`, `/gateway [...]`, `/sessions`, `/resume <id>`, `/learn`, `/pin <note>`, `/maze <q>`, `/reasoning`, `/verbose`, `/skin [name]`, `/copy`, `/save <path>`, `/clear`, `/help` (`F12`).
 - **One-step Web Mission Control**: launch via `ariadne web`, `/web` inside the TUI, or `ariadne --serve 127.0.0.1:8090 --open`. Includes streaming SSE chat, vision paste, Voice Mic, live Git diff viewer, model switcher, Doctor/Cron/Gateway/MazeMaker/Learn/Skills CRUD, collapsible **Live Desktop Preview** (`GET /api/desktop/snapshot`), and `X-Ariadne-Nonce` / `X-Ariadne-Timestamp` replay protection.
-- **Native Windows & Linux polish**: embedded Windows app icon (`assets/ariadne.ico` via `winresource`), BOM-free Win32 `CF_UNICODETEXT` clipboard copy/paste, UTF-8 `cmd.exe` (`chcp 65001` + `PYTHONUTF8`), CRLF-preserving edits/patches, key repeat, transient rename retries, and `GetLocalTime` local timestamps.
+- **Native Windows & Linux polish**: embedded Windows app icon (`assets/ariadne.ico` via `winresource`), BOM-free Win32 `CF_UNICODETEXT` clipboard copy/paste, **OSC 52 SSH clipboard copy** (`\x1b]52;c/p;...`, tmux passthrough, async `wl-copy`/`xclip`/`xsel`/`pbcopy` fallback, `DD_CLIP`), transient idle copy/paste status feedback, UTF-8 `cmd.exe` (`chcp 65001` + `PYTHONUTF8`), CRLF-preserving edits/patches, key repeat, transient rename retries, and `GetLocalTime` local timestamps.
 - **Security & reliability invariants**: tool-output secret redaction (PEM keys, `Bearer`, `sk-`, `ghp_`, `github_pat_`, `AKIA`, `xox*-`, `AIza`), canonicalized SSRF guard + `WebsitePolicy`, `ToolGate` (`--read-only` / `--confirm` / `tools.disabled`), constant-time Bearer token & device hash verification, and `NonceCache` replay defense.
 
 ## Quick Start
