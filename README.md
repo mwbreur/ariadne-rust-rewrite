@@ -260,6 +260,8 @@ Read [docs/PODS.md](docs/PODS.md) for how `ariadne` connects to:
 
 ## Support
 
+**Using Ariadne? I'd genuinely love to hear about it.** Say hi, ask a question, share your setup, or suggest an idea in [Discussions](https://github.com/mwbreur/ariadne-rust-rewrite/discussions) — it's a hobby project, and hearing from people who actually use it is the best encouragement there is.
+
 This is a hobby project and free to use. If you find it useful and would like to chip in toward the time and hosting behind it, you can do so via [PayPal](https://paypal.me/MichielBreur) — entirely optional, and appreciated.
 
 ## License
