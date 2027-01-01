@@ -5,6 +5,7 @@
 
 pub mod contract;
 pub mod desktop_tools;
+pub mod desktop_prompt;
 pub mod fs_tools;
 pub mod hygiene;
 pub mod maze;
@@ -27,10 +28,11 @@ pub use contract::{
     validate_arguments,
 };
 pub use desktop_tools::{
-    DesktopActionBudget, call_desktop, call_desktop_with_cap, desktop_tool_entries,
-    desktop_tool_entries_with_budget, desktop_tool_entries_with_client, is_desktop_action_method,
-    redact_desktop_args,
+    DesktopActionBudget, DesktopPerceiver, call_desktop, call_desktop_with_cap,
+    desktop_tool_entries, desktop_tool_entries_full, desktop_tool_entries_with_budget,
+    desktop_tool_entries_with_client, is_desktop_action_method, redact_desktop_args,
 };
+pub use desktop_prompt::desktop_contract;
 pub use fs_tools::{
     DEFAULT_READ_CAP_BYTES, edit_file_exact, edit_file_with_fuzzy, fs_tool_entries,
     grep_files_bounded, list_dir_entries, read_file_bounded, validate_path_text, write_file_atomic,
@@ -390,14 +392,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registers_all_eleven_desktop_tools() {
+    fn registers_all_eighteen_desktop_tools() {
         let mut reg = ToolRegistry::new();
         for e in desktop_tool_entries() {
             reg.register(e);
         }
-        assert_eq!(reg.names().len(), 11);
+        assert_eq!(reg.names().len(), 18);
         assert!(reg.get("desktop_snapshot").is_some());
         assert!(reg.get("desktop_clipboard_set").is_some());
+        assert!(reg.get("desktop_drag").is_some());
+        assert!(reg.get("desktop_screenshot").is_some());
+        assert!(reg.get("desktop_act").is_some());
+        assert!(reg.get("desktop_detect_change").is_some());
+        assert!(reg.get("desktop_extract").is_some());
+        assert!(reg.get("desktop_find").is_some());
+        assert!(reg.get("desktop_wait_for_element").is_some());
         // Handler-less entries are listed but never offered to the model.
         assert!(reg.openai_tools().is_empty());
     }

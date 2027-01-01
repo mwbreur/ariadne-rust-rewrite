@@ -8905,6 +8905,8 @@ mod tests {
     #[test]
     fn export_markdown_includes_user_and_assistant() {
         let info = RuntimeInfo {
+        desktop_perceiver: None,
+        desktop_client: None,
             desktop_ready: false,
             maze_ready: true,
             maze_client: None,
@@ -9007,6 +9009,8 @@ mod tests {
     #[test]
     fn tab_bar_switches_via_f_keys_and_options_toggles() {
         let info = RuntimeInfo {
+        desktop_perceiver: None,
+        desktop_client: None,
             desktop_ready: false,
             maze_ready: false,
             maze_client: None,
@@ -9150,6 +9154,8 @@ mod tests {
     #[test]
     fn prompt_entered_while_busy_queues_and_esc_clears() {
         let info = RuntimeInfo {
+        desktop_perceiver: None,
+        desktop_client: None,
             desktop_ready: false,
             maze_ready: false,
             maze_client: None,
@@ -9249,6 +9255,8 @@ mod tests {
         assert!(raw.len() > 2500);
 
         let info = RuntimeInfo {
+        desktop_perceiver: None,
+        desktop_client: None,
             desktop_ready: false,
             maze_ready: true,
             maze_client: None,
@@ -9296,6 +9304,8 @@ mod tests {
         let sample = "2. Unleashed Firmware\r\nWeb UI: SSH access is active on the Master AP by default. To ensure an admin account can log in via SSH, go to Admin & Services > System > Roles (or Administrators) and verify the user role has Allow Unleashed Administration permissions.\r\nCLI: Once connected via SSH to the Master AP, enter enable to access privileged commands, and use ap-mode to enter individual AP CLI commands. [[1](https://interworks.com/blog/2022/02/24/upgrading-ruckus-unleashed-ap-with-ssh/), [2](https://www.youtube.com/watch?v=1TKHs9dYTc8&t=526), [3](https://nguvu.org/wi-fi/ruckus-unleashed-setup/)]";
 
         let info = RuntimeInfo {
+        desktop_perceiver: None,
+        desktop_client: None,
             desktop_ready: false,
             maze_ready: false,
             maze_client: None,
@@ -9361,6 +9371,8 @@ mod tests {
     #[test]
     fn user_and_notice_lines_wrap_without_scroll_drift() {
         let info = RuntimeInfo {
+        desktop_perceiver: None,
+        desktop_client: None,
             desktop_ready: false,
             maze_ready: false,
             maze_client: None,
@@ -9427,6 +9439,8 @@ mod tests {
     #[test]
     fn busy_state_shows_inline_activity_indicator_until_streaming() {
         let info = RuntimeInfo {
+        desktop_perceiver: None,
+        desktop_client: None,
             desktop_ready: false,
             maze_ready: false,
             maze_client: None,
@@ -9572,6 +9586,8 @@ mod tests {
     #[test]
     fn agents_tab_tracks_running_subagent_tiles_and_chat_progress() {
         let info = RuntimeInfo {
+        desktop_perceiver: None,
+        desktop_client: None,
             desktop_ready: false,
             maze_ready: false,
             maze_client: None,
@@ -9695,6 +9711,8 @@ mod tests {
     #[test]
     fn turn_step_and_tool_calls_track_live_max_turns() {
         let info = RuntimeInfo {
+        desktop_perceiver: None,
+        desktop_client: None,
             desktop_ready: false,
             maze_ready: false,
             maze_client: None,
@@ -9809,6 +9827,8 @@ mod tests {
             {"id": 76769, "label": "auto:turn:1798448518", "content": "=== USER ===\nOk first make issues\n\n=== ASSISTANT ===\nPlan ready", "similarity": 0.50}
         ]"#;
         let info = RuntimeInfo {
+        desktop_perceiver: None,
+        desktop_client: None,
             desktop_ready: false,
             maze_ready: true,
             maze_client: None,
@@ -9925,6 +9945,8 @@ mod tests {
     #[test]
     fn per_entry_cache_reuses_prior_entries_during_streaming_and_slices_viewport() {
         let info = RuntimeInfo {
+        desktop_perceiver: None,
+        desktop_client: None,
             desktop_ready: false,
             maze_ready: false,
             maze_client: None,
@@ -10034,6 +10056,8 @@ mod tests {
                 .as_nanos()
         ));
         let info = RuntimeInfo {
+        desktop_perceiver: None,
+        desktop_client: None,
             desktop_ready: false,
             maze_ready: false,
             maze_client: None,
@@ -10197,6 +10221,8 @@ mod tests {
         .unwrap();
 
         let info = RuntimeInfo {
+        desktop_perceiver: None,
+        desktop_client: None,
             desktop_ready: false,
             maze_ready: false,
             maze_client: None,

@@ -9,7 +9,7 @@ use ariadne_core::{
     ImageRef, Message, collapse_system_messages, drop_image_parts, extract_tool_images,
 };
 use ariadne_exec::ExecutionCoordinator;
-use ariadne_tools::ToolRegistry;
+use ariadne_tools::{desktop_contract, ToolRegistry};
 
 use crate::llm::{LlmClient, LlmError, LlmEvent};
 use crate::sse::CallMetrics;
@@ -58,6 +58,10 @@ impl Default for AgentOptions {
 }
 
 pub type RecallHook = Box<dyn Fn(&str) -> Option<String> + Send>;
+/// Turn-start desktop perception (W20). Given the raw prompt and whether a vision
+/// model is active, returns the `<desktop-live>` block to append plus any live
+/// screenshot frames to attach. `None` skips perception for this turn.
+pub type TurnPerceptionHook = Box<dyn Fn(&str, bool) -> Option<(String, Vec<ImageRef>)> + Send>;
 pub type SteerHook = Box<dyn Fn() -> Vec<String> + Send>;
 pub type SoakHook = Box<dyn Fn(&str, &str) + Send>;
 pub type ApprovalHook = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
@@ -70,6 +74,7 @@ pub struct Agent {
     tools_unsupported: bool,
     interrupt: Arc<AtomicBool>,
     recall_hook: Option<RecallHook>,
+    turn_perception: Option<TurnPerceptionHook>,
     steer_hook: Option<SteerHook>,
     soak_hook: Option<SoakHook>,
     approval_hook: Option<ApprovalHook>,
@@ -228,6 +233,7 @@ impl Agent {
             tools_unsupported: false,
             interrupt: Arc::new(AtomicBool::new(false)),
             recall_hook: None,
+            turn_perception: None,
             steer_hook: None,
             soak_hook: None,
             approval_hook: None,
@@ -238,6 +244,13 @@ impl Agent {
     /// Attach an optional turn-start memory recall hook (e.g. MazeMaker).
     pub fn set_recall_hook(&mut self, hook: RecallHook) {
         self.recall_hook = Some(hook);
+    }
+
+    /// Attach an optional turn-start desktop perception hook (W20): a compact
+    /// `<desktop-live>` state block plus one fresh screenshot frame when the
+    /// screen changed since the previous turn.
+    pub fn set_turn_perception(&mut self, hook: TurnPerceptionHook) {
+        self.turn_perception = Some(hook);
     }
 
     /// Attach an optional mid-turn steering hook pulled at tool-round boundaries.
@@ -428,7 +441,7 @@ impl Agent {
         images: Vec<ImageRef>,
         sink: &mut dyn FnMut(AgentEvent),
     ) -> RunOutcome {
-        let user_content = if let Some(hook) = &self.recall_hook
+        let mut user_content = if let Some(hook) = &self.recall_hook
             && let Some(ctx) = hook(prompt)
             && !ctx.trim().is_empty()
         {
@@ -440,6 +453,13 @@ impl Agent {
         } else {
             prompt.to_owned()
         };
+        let mut images = images;
+        if let Some(hook) = &self.turn_perception
+            && let Some((block, imgs)) = hook(&user_content, self.opts.vision)
+        {
+            user_content.push_str(&block);
+            images.extend(imgs);
+        }
         let mut user_msg = Message::user(user_content);
         user_msg.images = images;
         self.tape.push(user_msg);
@@ -636,10 +656,13 @@ pub fn default_system_prompt(desktop_enabled: bool, maze_enabled: bool) -> Strin
     }
     if desktop_enabled {
         s.push_str(
-            "\n- You control an isolated Linux desktop through desktop_* tools. Call desktop_snapshot \
-             before any click or scroll and pass its capture_id and revision; a stale_session error \
-             means take a new snapshot. DISPATCHED means injected but not verified.",
+            "\n- You control an isolated Linux desktop through desktop_* tools. Coordinates are \
+             auto-grounded against the freshest snapshot — pass capture_id/revision only when \
+             targeting a specific frame; a stale_session error means take a new snapshot. Every \
+             mutating action returns one post-action observation (changed verdict plus a fresh \
+             PNG); tune it with observe_ms/grid. DISPATCHED means injected but not verified.",
         );
+        s.push_str(desktop_contract());
     }
     s
 }
@@ -816,6 +839,45 @@ mod tests {
         assert!(agent.transcript()[1].content.contains("<memory-context>"));
         assert!(agent.transcript()[1].content.contains("fact: port 8080"));
         assert!(agent.transcript()[1].content.ends_with("which port?"));
+    }
+
+    #[test]
+    fn turn_perception_hook_appends_block_and_attaches_image() {
+        let llm = FakeLlm::boxed(vec![Ok(Message::assistant("ok"))]);
+        let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
+        agent.set_turn_perception(Box::new(|_prompt: &str, has_vision: bool| {
+            if !has_vision {
+                return None;
+            }
+            Some((
+                "\n\n<desktop-live screen=\"1920x1080\"/>".to_owned(),
+                vec![ImageRef {
+                    digest: "d1".to_owned(),
+                    mime: "image/png".to_owned(),
+                    b64: "AA==".to_owned(),
+                }],
+            ))
+        }));
+        let outcome = agent.run("look at the screen", &mut |_| {});
+        assert_eq!(outcome, RunOutcome::Finished);
+        let msg = &agent.transcript()[1];
+        assert!(msg.content.contains("<desktop-live"));
+        assert!(msg.content.ends_with("/>"), "block lands after the prompt");
+        assert_eq!(msg.images.len(), 1);
+        assert_eq!(msg.images[0].digest, "d1");
+    }
+
+    #[test]
+    fn desktop_discipline_present_iff_desktop_active() {
+        let on = default_system_prompt(true, false);
+        assert!(on.contains("Calibrate ONCE"));
+        assert!(on.contains("Act, don't larp"));
+        assert!(on.contains("Never repeat a dead coordinate"));
+        assert!(on.contains("execute in batches"));
+        let off = default_system_prompt(false, false);
+        assert!(!off.contains("Calibrate ONCE"));
+        assert!(!off.contains("Act, don't larp"));
+        assert!(!off.contains("desktop_act"));
     }
 
     #[test]

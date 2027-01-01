@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+ariadne-core.workspace = true
 ariadne-desktop.workspace = true
 base64.workspace = true
 reqwest.workspace = true
