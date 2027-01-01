@@ -19,9 +19,11 @@ use ariadne_exec::{
     grants_from_config, narrow_child_grants, parse_execution_profile, sandbox_policy_from_grants,
 };
 use ariadne_know::{
-    Catalogue, EngineeringQuery, RuleAction, StandingIndex, StandingPin, TripwireEngine,
-    engineering_task, parse_pinned_gists, standing_notice,
+    CallRecord, Catalogue, EngineeringQuery, RuleAction, StandingIndex, StandingPin, TripwireEngine,
+    TriggerConfig, TriggerKind, TurnTriggerTracker, engineering_task, parse_pinned_gists,
+    standing_notice,
 };
+use ariadne_know::deep::{DeepConfig, DeepRecall, Pod};
 use ariadne_tools::{
     DeferredConfig, DesktopActionBudget, DesktopPerceiver, EnforcementCollector, MazeClient,
     McpClient, SandboxLauncher, ToolEntry, ToolGate, ToolRegistry, WebsitePolicy,
@@ -276,6 +278,9 @@ pub struct RuntimeInfo {
     pub read_only: bool,
     pub subagents: SubagentStore,
     pub todos: TodoStore,
+    /// #95 layered & deferred deep-recall state machine shared by the turn-start wait, the
+    /// before-final hold and the end-of-turn prefetch (None when recall is off or no pod).
+    pub deep: Option<Arc<Mutex<DeepRecall<McpPod>>>>,
     pub agents_md: Vec<AgentsMdEntry>,
     pub active_model: SharedModelConfig,
 }
@@ -1483,6 +1488,7 @@ pub fn build_registry_with_interrupt(
         read_only: cfg.tools.read_only,
         subagents: new_subagent_store(),
         todos,
+        deep: None,
         agents_md: Vec::new(),
         active_model: Arc::new(Mutex::new(cfg.model.clone())),
     };
@@ -1584,6 +1590,8 @@ pub fn build_agent_with_interrupt(
     let parent_reg = Arc::new(parent_reg);
     let mut agent = Agent::new(Box::new(llm), Arc::clone(&parent_reg), sys, opts)
         .with_interrupt(Arc::clone(&interrupt));
+    // build_coordinator takes the flag by value; keep a handle for the #95 deep-recall hooks.
+    let intr_base = Arc::clone(&interrupt);
     if let Some(coord) = build_coordinator(
         Some(home),
         cfg,
@@ -1599,19 +1607,57 @@ pub fn build_agent_with_interrupt(
         agent.set_window(n_ctx as i64);
     }
     agent.set_context_policies(cfg.context.reasoning_window, cfg.context.image_window);
+    // #95 layered & deferred deep-recall: ONE DeepRecall state machine shared by the turn-start wait,
+    // the before-final hold (upstream Engine::before_final), the round-boundary handover and the
+    // end-of-turn prefetch. The pod IS the MCP pod client — every leg degrades to "nothing to say".
+    let deep_shared: Option<Arc<Mutex<DeepRecall<McpPod>>>> = cfg.memory.auto_recall.then(|| {
+        let d = &cfg.memory.deep;
+        let deep_cfg = DeepConfig {
+            limit: d.limit,
+            max_chars: d.max_chars,
+            deep_ms: d.deep_ms,
+            deep_recall_ms: d.deep_recall_ms,
+            deep_tokens: d.deep_tokens,
+            max_turn_tokens: d.max_turn_tokens,
+            shift_deep_per_turn: d.shift_deep_per_turn,
+            proactive: d.proactive,
+            deep_required: d.deep_required,
+        };
+        let pod = info.maze_client.as_ref().map(|client| {
+            Arc::new(McpPod { client: Arc::clone(client) })
+        });
+        pod.map(|p| Arc::new(Mutex::new(DeepRecall::new(p, deep_cfg))))
+    }).flatten();
+    info.deep = deep_shared.clone();
     if cfg.memory.auto_recall
         && let Some(ref client) = info.maze_client
+        && let Some(deep_ref) = &deep_shared
     {
-        let c = Arc::clone(client);
-        let cwd_str = std::env::current_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
         let standing = build_standing_index(&cfg.knowledge.standing_memories, client);
+        let intr_w = Arc::clone(&intr_base);
+        // #95 mid-turn shift recall: every executed call feeds the trigger tracker; a Shift decision
+        // issues a bounded no-wait deep job about the new terms (upstream ShiftTrigger wait_ms = 0).
+        // The tracker caps per turn itself; the engine caps again (shift_deep_per_turn).
+        let tcfg = TriggerConfig { shift_deep_per_turn: cfg.memory.deep.shift_deep_per_turn, ..Default::default() };
+        let tracker = Arc::new(Mutex::new(TurnTriggerTracker::new(tcfg)));
+        let anchor = Arc::new(Mutex::new(String::new()));
+        let deep_r = Arc::clone(deep_ref);
+        let tracker_w = Arc::clone(&tracker);
+        let anchor_w = Arc::clone(&anchor);
         agent.set_recall_hook(Box::new(move |prompt: &str| {
             let trimmed = prompt.trim();
             if trimmed.chars().count() < 12 {
                 return None;
             }
+            // seed the trigger tracker with this turn's focus and remember the anchor question
+            {
+                let mut tg = tracker_w.lock().unwrap_or_else(|p| p.into_inner());
+                tg.on_turn_start(trimmed);
+                *anchor_w.lock().unwrap_or_else(|p| p.into_inner()) = trimmed.to_owned();
+            }
+            let cwd_str = std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
             let query = if engineering_task(trimmed) {
                 let eq = EngineeringQuery::from_turn(trimmed, &cwd_str).render(600);
                 if eq.is_empty() {
@@ -1621,6 +1667,14 @@ pub fn build_agent_with_interrupt(
                 }
             } else {
                 trimmed.to_owned()
+            };
+            // #95 turn-start wait: the deep job runs on its own thread (the pod's room, not the
+            // turn's); what lands within the patience rides inline here, otherwise it rides late().
+            let block = {
+                let mut g = deep_r.lock().unwrap_or_else(|p| p.into_inner());
+                g.turn_start(&query, &HashSet::new(), &[], Some(Arc::clone(&intr_w)))
+                    .map(|r| r.block)
+                    .filter(|b| !b.trim().is_empty())
             };
             // #88: standing_memory notices ride ahead of the recall, router-style (upstream f213e3e).
             let notes: Vec<String> = if standing.is_empty() {
@@ -1632,15 +1686,56 @@ pub fn build_agent_with_interrupt(
                     .map(standing_notice)
                     .collect()
             };
-            let recall = match c.call_tool("mazemaker_recall", json!({ "query": query, "limit": 5 })) {
-                Ok(text) if !text.trim().is_empty() && !text.contains("\"count\":0") => Some(text),
-                _ => None,
-            };
-            match (recall, notes.is_empty()) {
+            match (block, notes.is_empty()) {
                 (Some(text), true) => Some(text),
                 (Some(text), false) => Some(format!("{}\n\n{}", notes.join("\n"), text)),
                 (None, false) => Some(notes.join("\n")),
                 (None, true) => None,
+            }
+        }));
+        let intr_b = Arc::clone(&intr_base);
+        // #95 (upstream Engine::before_final): the memory is owed to THIS turn — wait out the rest of
+        // the budget, ride the answer onto the tape and let the model answer again. Once per turn
+        // (the engine owns that guard); a carried answer from an earlier turn hands over here too.
+        let deep_b = Arc::clone(deep_ref);
+        agent.set_before_final_hook(Box::new(move || {
+            let mut g = deep_b.lock().unwrap_or_else(|p| p.into_inner());
+            g.await_deep(Some(Arc::clone(&intr_b))).map(|d| d.note)
+        }));
+        // #95 round boundary (upstream AfterTools placement): a job that landed while tools ran rides
+        // ahead of the next model call; nothing for turns whose recall was already delivered.
+        let deep_d = Arc::clone(deep_ref);
+        agent.set_deep_delivery_hook(Box::new(move || {
+            let mut g = deep_d.lock().unwrap_or_else(|p| p.into_inner());
+            g.late().map(|d| d.note)
+        }));
+        // #95 call observer: the tracker decides; a deep Shift issues the bounded no-wait job, but
+        // only while this turn's own recall is not pending (upstream ShiftTrigger guard).
+        let tracker_o = Arc::clone(&tracker);
+        let anchor_o = Arc::clone(&anchor);
+        let deep_o = Arc::clone(deep_ref);
+        agent.set_call_observer_hook(Box::new(move |tool: &str, args: &str, ok: bool| {
+            let decision = {
+                let mut tg = tracker_o.lock().unwrap_or_else(|p| p.into_inner());
+                let call = CallRecord {
+                    tool: tool.to_owned(),
+                    args_snippet: args.chars().take(200).collect(),
+                    ok,
+                    // the observer sees no tool output; the call's arguments carry the shift signal
+                    output_snippet: String::new(),
+                };
+                tg.on_call(&call)
+            };
+            if let Some(d) = decision
+                && d.kind == TriggerKind::Shift
+                && d.deep
+            {
+                let mut g = deep_o.lock().unwrap_or_else(|p| p.into_inner());
+                if !g.deep_pending() {
+                    let fresh = format!("{tool} {}", args.chars().take(300).collect::<String>());
+                    let a = anchor_o.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                    g.maybe_shift(&fresh, &a);
+                }
             }
         }));
     }
@@ -1686,6 +1781,18 @@ pub fn build_agent_with_interrupt(
 /// Issue #39: derive capability grants from validated configuration, attenuated for
 /// a delegated child toolset when one is in play. Shared by the coordinator and the
 /// ordinary-shell sandbox launcher so both paths see exactly the same policy.
+/// #95 Pod over the MCP pod client: one verb through — the tool call IS the pod call. A failing leg
+/// is the engine's "nothing to say" degradation, never a crash (Pod contract).
+pub struct McpPod {
+    client: Arc<MazeClient>,
+}
+
+impl Pod for McpPod {
+    fn call(&self, tool: &str, args: Value) -> Result<String, String> {
+        self.client.call_tool(tool, args)
+    }
+}
+
 /// #88: operator-pinned standing memories. Gists come from one batch `mazemaker_get` at boot and
 /// degrade to empty when the pod does not answer (the notice then carries just the id). Upstream
 /// builds this index locally in MemoryCatalogue (standing_terms, f213e3e); the rewrite has no local

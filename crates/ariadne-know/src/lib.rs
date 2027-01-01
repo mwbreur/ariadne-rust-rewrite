@@ -4,6 +4,8 @@
 //! `src/skills/registry.cpp`, `src/core/yaml.cpp`).
 
 pub mod engineering;
+pub mod deep;
+pub mod recall;
 pub mod standing;
 pub mod trigger;
 pub mod tripwire;
@@ -16,6 +18,10 @@ use serde::{Deserialize, Serialize};
 
 pub use engineering::{
     CallRecord, EngineeringQuery, EvidenceUse, TurnStarted, engineering_failure, engineering_task,
+};
+pub use recall::{
+    Hit, Layer, Partitioned, Prefetch, RECALL_FLOOR, SYSTEM_NOTE_PREAMBLE, is_bookkeeping, layer_of,
+    neutralize, parse_hits, partition, recall_context, render_layers, render_line, render_memory_head, squash,
 };
 pub use standing::{StandingHit, StandingIndex, StandingPin, parse_pinned_gists, standing_notice};
 pub use trigger::{TriggerConfig, TriggerDecision, TriggerKind, TurnTriggerTracker};
