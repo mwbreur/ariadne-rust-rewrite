@@ -195,6 +195,15 @@ enum ActiveModal {
     Slots,
     /// Read-only live metrics overlay (#61), fed by the background poller.
     Metrics,
+    /// Read-only tool schema details overlay (#112), opened by `/tools <name>`.
+    /// Presentation only: opening or closing never touches the transcript and never executes a tool.
+    ToolDetails {
+        name: String,
+        toolset: String,
+        description: String,
+        params: Value,
+        scroll: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4304,6 +4313,9 @@ impl TuiState {
         match modal_state {
             ActiveModal::Slots => self.draw_slots_panel(frame, area),
             ActiveModal::Metrics => self.draw_metrics_panel(frame, area),
+            ActiveModal::ToolDetails { name, toolset, description, params, scroll } => {
+                self.draw_tool_details_panel(frame, area, name, toolset, description, params, *scroll);
+            }
             ActiveModal::ProviderPicker { selected, note } => {
                 let mw = area.width.saturating_sub(6).clamp(40, 78);
                 let row_count = (self.provider_store.providers.len() + 1) as u16;
@@ -4625,6 +4637,129 @@ impl TuiState {
             }
         };
         Line::from(Span::styled(format!("  {txt}"), Style::default().fg(fg)))
+    }
+
+    /// #112: dedicated read-only tool schema overlay for `/tools <name>`. Renders the tool name,
+    /// description, required fields, per-property types and the full input schema; long schemas
+    /// scroll, narrow windows keep the panel inside the terminal, and nothing here mutates state.
+    // one modal variant feeds one drawer; a param bundle would only add indirection (repo precedent: same allow elsewhere).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_tool_details_panel(
+        &self,
+        frame: &mut ratatui::Frame<'_>,
+        area: Rect,
+        name: &str,
+        toolset: &str,
+        description: &str,
+        params: &Value,
+        scroll: usize,
+    ) {
+        let th = &self.theme;
+        // slots-style clamp: the panel never exceeds the terminal on narrow windows
+        let mw = area.width.saturating_sub(4).clamp(28, 90).min(area.width.max(1));
+        let mh = area.height.saturating_sub(4).clamp(10, 26).min(area.height.max(1));
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(mw) / 2,
+            area.y + area.height.saturating_sub(mh) / 2,
+            mw,
+            mh,
+        );
+        frame.render_widget(Clear, rect);
+        let inner_w = rect.width.saturating_sub(2).max(1) as usize;
+
+        let mut content: Vec<Line<'static>> = Vec::new();
+        content.push(Line::from(vec![
+            Span::styled(
+                format!("TOOL · {name}"),
+                Style::default().fg(th.label).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("  [{toolset}]"), Style::default().fg(th.muted)),
+        ]));
+        content.push(Line::raw(""));
+        let desc = description.trim();
+        if !desc.is_empty() {
+            for row in wrap_spans_to_width(vec![Span::raw(desc.to_owned())], inner_w) {
+                content.push(Line::from(row.0));
+            }
+            content.push(Line::raw(""));
+        }
+        let required: Vec<&str> = params
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        content.push(Line::from(Span::styled(
+            if required.is_empty() {
+                "required: —".to_owned()
+            } else {
+                format!("required: {}", required.join(", "))
+            },
+            Style::default().fg(th.text),
+        )));
+        if let Some(props) = params.get("properties").and_then(Value::as_object)
+            && !props.is_empty()
+        {
+            content.push(Line::raw(""));
+            content.push(Line::from(Span::styled("parameters:", Style::default().fg(th.label))));
+            for (k, spec) in props {
+                let ty = spec.get("type").and_then(Value::as_str).unwrap_or("any");
+                let req = if required.contains(&k.as_str()) { " (required)" } else { "" };
+                let pdesc = spec.get("description").and_then(Value::as_str).unwrap_or("");
+                let line = if pdesc.is_empty() {
+                    format!("  {k}: {ty}{req}")
+                } else {
+                    format!("  {k}: {ty}{req} — {pdesc}")
+                };
+                for row in wrap_spans_to_width(vec![Span::raw(line)], inner_w) {
+                    content.push(Line::from(row.0));
+                }
+            }
+        }
+        if let Ok(pretty) = serde_json::to_string_pretty(params) {
+            content.push(Line::raw(""));
+            content.push(Line::from(Span::styled(
+                "input schema:",
+                Style::default().fg(th.label),
+            )));
+            for text in pretty.lines() {
+                for row in wrap_spans_to_width(vec![Span::raw(text.to_owned())], inner_w) {
+                    content.push(Line::from(row.0));
+                }
+            }
+        }
+
+        let footer_h = 1u16;
+        let viewport = rect.height.saturating_sub(footer_h).max(1) as usize;
+        let total = content.len();
+        // clamp on resize too: a shrink never shows past the end, a grow never shows blanks
+        let start = scroll.min(total.saturating_sub(1));
+        let end = (start + viewport).min(total);
+        frame.render_widget(
+            Paragraph::new(content[start..end].to_vec()),
+            Rect::new(
+                rect.x + 1,
+                rect.y,
+                rect.width.saturating_sub(2),
+                rect.height.saturating_sub(footer_h),
+            ),
+        );
+        let pos = if total > viewport {
+            format!(
+                "lines {}–{} / {} · ↑↓ scroll · PgUp/PgDn page · Home top · Esc close",
+                start + 1,
+                end,
+                total
+            )
+        } else {
+            "↑↓ scroll · Esc close".to_owned()
+        };
+        frame.render_widget(
+            Paragraph::new(vec![Line::from(Span::styled(
+                format!("  {pos}"),
+                Style::default().fg(th.muted).add_modifier(Modifier::ITALIC),
+            ))]),
+            Rect::new(rect.x, rect.y + rect.height.saturating_sub(1), rect.width, 1),
+        );
     }
 
     /// Read-only live slot table (#61). Renders sanitized fields only: id,
@@ -7841,9 +7976,15 @@ fn handle_key(
                                     .find(|(n, _, _, _)| n.eq_ignore_ascii_case(&want))
                             });
                         match found {
-                            Some((n, ts, desc, params)) => state
-                                .entries
-                                .push(Entry::Notice(format_tool_detail(n, ts, desc, params))),
+                            // #112: the details ride in a dedicated modal, not a transcript notice —
+                            // the conversation is not mutated and no tool is executed.
+                            Some((n, ts, desc, params)) => state.active_modal = Some(ActiveModal::ToolDetails {
+                                name: n.clone(),
+                                toolset: ts.clone(),
+                                description: desc.clone(),
+                                params: params.clone(),
+                                scroll: 0,
+                            }),
                             None => state.entries.push(Entry::Error(format!(
                                 "unknown tool '{want}' (use /tools to list active tools)"
                             ))),
@@ -8283,6 +8424,31 @@ fn handle_modal_key(
     match &mut modal {
         ActiveModal::Slots | ActiveModal::Metrics => match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {}
+            _ => state.active_modal = Some(modal),
+        },
+        // #112: the schema modal scrolls; Esc/q closes. Nothing here can execute a tool.
+        ActiveModal::ToolDetails { scroll, .. } => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {}
+            KeyCode::Up | KeyCode::Char('k') => {
+                *scroll = scroll.saturating_sub(1);
+                state.active_modal = Some(modal);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                *scroll = scroll.saturating_add(1);
+                state.active_modal = Some(modal);
+            }
+            KeyCode::PageUp => {
+                *scroll = scroll.saturating_sub(10);
+                state.active_modal = Some(modal);
+            }
+            KeyCode::PageDown => {
+                *scroll = scroll.saturating_add(10);
+                state.active_modal = Some(modal);
+            }
+            KeyCode::Home => {
+                *scroll = 0;
+                state.active_modal = Some(modal);
+            }
             _ => state.active_modal = Some(modal),
         },
         ActiveModal::ProviderPicker { selected, note } => {
@@ -10417,5 +10583,168 @@ mod tests {
         assert_eq!(cached.hits.len(), 1);
         assert_eq!(cached.hits[0].0, 3);
         assert_eq!(cached.total_vrows, 5);
+    }
+
+    // ---- #112: /tools <name> schema details modal ----
+
+    fn tools_modal_state() -> (
+        TuiState,
+        mpsc::Sender<UiCmd>,
+        AtomicBool,
+        AtomicBool,
+    ) {
+        let info = RuntimeInfo {
+            desktop_perceiver: None,
+            desktop_client: None,
+            desktop_ready: false,
+            maze_ready: false,
+            maze_client: None,
+            catalogue: Arc::new(Catalogue::empty()),
+            mcp_tools: 0,
+            cron_jobs: 0,
+            read_only: false,
+            subagents: new_subagent_store(),
+            todos: new_todo_store(),
+            deep: None,
+            agents_md: Vec::new(),
+            active_model: Arc::new(Mutex::new(ModelConfig::default())),
+            desktop_budget: None,
+            deferred_tools: 0,
+            tripwire_rules: 0,
+        };
+        let mut st = TuiState::new(
+            "m".to_owned(),
+            "http://x/v1".to_owned(),
+            String::new(),
+            info,
+            vec![],
+            None,
+            std::env::temp_dir().join("ariadne-tui-tools-sessions"),
+            std::env::temp_dir().join("ariadne-tui-tools-cron"),
+            std::env::temp_dir().join("ariadne-tui-tools-gateway"),
+            std::env::temp_dir().join("ariadne-tui-tools-history.txt"),
+            AriadneHome::new(std::env::temp_dir().join("ariadne-tui-tools-home")),
+            Config::default(),
+            None,
+            false,
+            102_400,
+        );
+        st.tool_specs = vec![(
+            "read_file".to_owned(),
+            "core".to_owned(),
+            "Read a file from disk.".to_owned(),
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "file to read" },
+                    "offset": { "type": "integer" },
+                },
+                "required": ["path"],
+            }),
+        )];
+        let (tx, _rx) = mpsc::channel();
+        let interrupt = AtomicBool::new(false);
+        let confirm = AtomicBool::new(false);
+        (st, tx, interrupt, confirm)
+    }
+
+    #[test]
+    fn tools_name_opens_the_schema_modal_without_touching_the_transcript() {
+        let (mut st, tx, interrupt, confirm) = tools_modal_state();
+        let mut quit = false;
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let before = st.entries.len();
+        st.input.insert_str("/tools read_file");
+        handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert!(
+            matches!(st.active_modal, Some(ActiveModal::ToolDetails { ref name, scroll: 0, .. }) if name == "read_file"),
+            "expected the ToolDetails modal, got {:?}", st.active_modal
+        );
+        // the conversation transcript is NOT mutated and no tool ran
+        assert_eq!(st.entries.len(), before);
+        assert_eq!(st.tool_ok, 0);
+        assert_eq!(st.tool_err, 0);
+
+        // Esc closes; the transcript stays untouched
+        handle_key(press(KeyCode::Esc), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert!(st.active_modal.is_none());
+        assert_eq!(st.entries.len(), before);
+    }
+
+    #[test]
+    fn tools_unknown_name_reports_and_opens_nothing() {
+        let (mut st, tx, interrupt, confirm) = tools_modal_state();
+        let mut quit = false;
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let before = st.entries.len();
+        st.input.insert_str("/tools no_such_tool");
+        handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert!(st.active_modal.is_none());
+        assert_eq!(st.entries.len(), before + 1);
+        assert!(matches!(st.entries.last(), Some(Entry::Error(msg)) if msg.contains("unknown tool")));
+    }
+
+    #[test]
+    fn tools_modal_scrolls_long_schemas_and_clamps() {
+        let (mut st, tx, interrupt, confirm) = tools_modal_state();
+        let mut quit = false;
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        // a schema big enough to need scrolling
+        let mut props = serde_json::Map::new();
+        for i in 0..40 {
+            props.insert(
+                format!("field_{i:02}"),
+                serde_json::json!({ "type": "string", "description": format!("the field number {i}") }),
+            );
+        }
+        st.tool_specs[0].3 = serde_json::json!({ "type": "object", "properties": props });
+        st.input.insert_str("/tools read_file");
+        handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert!(st.active_modal.is_some());
+
+        let scroll = |st: &TuiState| match &st.active_modal {
+            Some(ActiveModal::ToolDetails { scroll, .. }) => *scroll,
+            _ => panic!("modal closed"),
+        };
+        handle_key(press(KeyCode::Down), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert_eq!(scroll(&st), 1);
+        handle_key(press(KeyCode::Char('j')), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert_eq!(scroll(&st), 2);
+        handle_key(press(KeyCode::PageDown), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert_eq!(scroll(&st), 12);
+        handle_key(press(KeyCode::Up), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert_eq!(scroll(&st), 11);
+        handle_key(press(KeyCode::Home), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert_eq!(scroll(&st), 0);
+        // clamped at the top: Up never underflows
+        handle_key(press(KeyCode::Up), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert_eq!(scroll(&st), 0);
+        // q also closes
+        handle_key(press(KeyCode::Char('q')), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert!(st.active_modal.is_none());
+    }
+
+    #[test]
+    fn tools_modal_renders_on_narrow_and_wide_terminals() {
+        let (mut st, tx, interrupt, confirm) = tools_modal_state();
+        let mut quit = false;
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        st.input.insert_str("/tools read_file");
+        handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert!(st.active_modal.is_some());
+
+        for (w, h) in [(40u16, 12u16), (80, 24), (140, 30)] {
+            let backend = ratatui::backend::TestBackend::new(w, h);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal.draw(|f| st.draw(f)).unwrap();
+            let buf = terminal.backend().buffer();
+            let all: String = (0..h)
+                .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(all.contains("TOOL"), "missing TOOL header at {w}x{h}:\n{all}");
+            assert!(all.contains("read_file"), "missing tool name at {w}x{h}:\n{all}");
+            assert!(all.contains("required: path"), "missing required field at {w}x{h}:\n{all}");
+        }
     }
 }
