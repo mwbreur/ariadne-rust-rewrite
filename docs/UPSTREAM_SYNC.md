@@ -59,8 +59,19 @@ Keeps the Rust rewrite aligned with the C++ reference. Local mirror: `/home/mich
 
 ## Follow-up backlog created from this sync
 
-- Wave 12 proposal: `f213e3e` + `63cb367` (continuation-aware anchoring, scored recall, standing
-  terms/memories, config refresh).
-- Learn rhythm/wait budget: `94a8a95` + `890f301` (needs a Rust guidance module first).
-- Desktop warm-frame poller: `686bac7` (after #64).
-- Panel binary parity: `539f98c` (optional; upstream ships a separate C++ tool).
+- Wave 12 — issue **#88**: `f213e3e` + `63cb367` (continuation-aware anchoring, scored recall,
+  standing terms/memories, config refresh). Ports after #62 lands.
+- Learn rhythm/wait budget — issue **#89**: `94a8a95` + `890f301` (needs a Rust guidance module
+  first; after #62's learn lifecycle work).
+- Desktop warm-frame poller — issue **#90**: `686bac7` (after #64).
+- Panel binary parity: `539f98c` (optional; upstream ships a separate C++ tool — no issue filed;
+  revisit if the ecosystem roadmap calls for it).
+
+## Sync procedure (keep this current)
+
+1. `git -C /home/michiel/projects/ariadne-src fetch origin` then compare
+   `origin/RC-0.3.0` against the newest checkpoint row above.
+2. For each new commit: classify (parity-relevant / build-only / N-A), file or extend an issue,
+   add a disposition row here, commit this file.
+3. Never fast-forward the mirror's checked-out branch while worker sessions are reading it —
+   update only the remote-tracking ref (`git fetch origin +RC-0.3.0:refs/remotes/origin/RC-0.3.0`).
