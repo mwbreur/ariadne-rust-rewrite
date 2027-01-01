@@ -1,0 +1,45 @@
+name: Bug report
+description: Something behaves incorrectly
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Ariadne version and platform
+      description: Release tag or commit, and Windows/Linux/Android/macOS
+      placeholder: "v1.7.5, Linux x86_64"
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Surface
+      options:
+        - TUI
+        - Web Mission Control
+        - Headless CLI (ask/init/status/doctor)
+        - Inference connection (/v1, /props)
+        - MazeMaker memory
+        - Cron / gateway / learn
+        - Tools (shell/fs/desktop/MCP)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Include a redacted config.yaml excerpt if relevant. Never paste real API keys or tokens.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. actual behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "ariadne doctor output (redacted)"
+      description: Optional, but usually the fastest route to a diagnosis.

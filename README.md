@@ -19,6 +19,32 @@
 
 **Quick links:** [`docs/SETUP.md`](docs/SETUP.md) · [`docs/PARITY_MATRIX.md`](docs/PARITY_MATRIX.md) · [`docs/RC_0.3.0_GAP_AUDIT.md`](docs/RC_0.3.0_GAP_AUDIT.md) · [`PLAN.md`](PLAN.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`docs/PODS.md`](docs/PODS.md)
 
+## Try it in two minutes
+
+1. Download the binary for your platform from
+   [GitHub Releases](https://github.com/mwbreur/ariadne-rust-rewrite/releases)
+   (Windows, Linux, Android; macOS best-effort) — or build from source below.
+2. You need an OpenAI-compatible inference endpoint. The defaults assume
+   `limbo` at `http://127.0.0.1:8080/v1` and MazeMaker at
+   `http://127.0.0.1:8765`; llama.cpp, Ollama, LM Studio, vLLM, OpenRouter
+   and OpenAI also work — copy-paste configs are in
+   [`docs/SETUP.md`](docs/SETUP.md), including running without MazeMaker.
+3. Scaffold config, verify the connection, launch:
+
+```bash
+ariadne init     # creates ~/ariadne/ (or %USERPROFILE%\ariadne\ on Windows)
+ariadne doctor   # checks endpoint, memory, tools — start here when stuck
+ariadne          # TUI; or `ariadne web` for Web Mission Control
+```
+
+**Status, honestly:** this is an actively developed Rust rewrite chasing
+parity with upstream C++ Ariadne. The core loop, TUI, web UI, cron, gateway
+and learning systems work and are CI-tested on Windows + Linux, but some
+upstream behaviours are still partial — the
+[parity matrix](docs/PARITY_MATRIX.md) says exactly which, and the open
+issues track the rest. Expect a capable tool that is still growing, not a
+finished product.
+
 ## What is Ariadne (Rust)?
 
 **Ariadne (Rust)** is a standalone, single-binary Rust rewrite of upstream C++20 `ITERFORM/Ariadne`. It intentionally **reuses the existing pods and daemons** (`desktopd` in Podman, `strata`/`limbo`/OpenAI `/v1` inference servers, MazeMaker, and MCP servers) so development stays focused on the host `ariadne` executable.
@@ -184,4 +210,8 @@ Read [docs/PODS.md](docs/PODS.md) for how `ariadne` connects to:
 
 ## License
 
-AGPL-3.0-or-later (matching upstream [`ITERFORM/Ariadne`](https://github.com/ITERFORM/Ariadne) and `ariadne-desktop`).
+[AGPL-3.0-or-later](LICENSE) (matching upstream [`ITERFORM/Ariadne`](https://github.com/ITERFORM/Ariadne) and `ariadne-desktop`).
+
+Contributions: see [`CONTRIBUTING.md`](CONTRIBUTING.md). Security reports:
+see [`SECURITY.md`](SECURITY.md) — please report privately, not as a public
+issue.
