@@ -1568,6 +1568,10 @@ pub fn run_due_cron_jobs(home: &AriadneHome, cfg: &Config) -> Result<usize, Stri
             }
         };
 
+        // Issue #59: an exact `[SILENT]` reply suppresses the user-facing
+        // session record below, while the output file, job state, and
+        // learning record still keep the run auditable.
+        let silent = ok && err_msg.is_none() && ariadne_cron::is_silent_output(&output);
         let saved_body = if let Some(ref e) = err_msg {
             if output.is_empty() {
                 format!("ERROR: {e}\n")
@@ -1593,7 +1597,9 @@ pub fn run_due_cron_jobs(home: &AriadneHome, cfg: &Config) -> Result<usize, Stri
         if let Err(e) = store.save_job_output(&job.id, &saved_body) {
             persistence_errors.push(format!("save output: {e}"));
         }
-        if let Err(e) = ariadne_core::save_session(&home.sessions(), &session) {
+        if !silent
+            && let Err(e) = ariadne_core::save_session(&home.sessions(), &session)
+        {
             persistence_errors.push(format!("save session: {e}"));
         }
         let mut run_ok = ok && persistence_errors.is_empty();
