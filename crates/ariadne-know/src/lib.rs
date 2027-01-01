@@ -4,6 +4,7 @@
 //! `src/skills/registry.cpp`, `src/core/yaml.cpp`).
 
 pub mod engineering;
+pub mod standing;
 pub mod trigger;
 pub mod tripwire;
 
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 pub use engineering::{
     CallRecord, EngineeringQuery, EvidenceUse, TurnStarted, engineering_failure, engineering_task,
 };
+pub use standing::{StandingHit, StandingIndex, StandingPin, parse_pinned_gists, standing_notice};
 pub use trigger::{TriggerConfig, TriggerDecision, TriggerKind, TurnTriggerTracker};
 pub use tripwire::{RuleAction, TripwireEngine, TripwireRule, load_rules_dir, parse_maze_rule_row};
 

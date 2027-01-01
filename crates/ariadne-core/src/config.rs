@@ -667,6 +667,10 @@ pub struct KnowledgeConfig {
     pub mid_turn: KnowledgeMidTurnConfig,
     pub rules: bool,
     pub stopword_languages: Vec<String>,
+    /// Operator-pinned curated memory ids and their trigger terms (upstream
+    /// `knowledge.standing_memories`, f213e3e / issue #88): when a pin's term surfaces in the
+    /// turn topic, the pinned card rides along as a standing_memory note.
+    pub standing_memories: BTreeMap<String, String>,
 }
 
 impl Default for KnowledgeConfig {
@@ -683,6 +687,7 @@ impl Default for KnowledgeConfig {
             mid_turn: KnowledgeMidTurnConfig::default(),
             rules: true,
             stopword_languages: vec!["en".to_owned()],
+            standing_memories: BTreeMap::new(),
         }
     }
 }
@@ -1449,6 +1454,8 @@ knowledge:
     stall: false
   rules: true
   stopword_languages: ["en", "de"]
+  standing_memories:
+    "103443": issue sweep
 learn:
   enabled: true
   feedback: false
@@ -1505,6 +1512,10 @@ desktop:
         assert_eq!(cfg.skills.external_dirs, vec!["./skills-maze"]);
         assert_eq!(cfg.knowledge.deep_ms, 6_000);
         assert_eq!(cfg.knowledge.stopword_languages, vec!["en", "de"]);
+        assert_eq!(
+            cfg.knowledge.standing_memories.get("103443").map(String::as_str),
+            Some("issue sweep")
+        );
         assert!(cfg.learn.author);
         assert_eq!(cfg.learn.max_drafts_per_day, 5);
         assert_eq!(cfg.tool_search.always_load, vec!["mazemaker_recall"]);

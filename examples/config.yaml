@@ -74,6 +74,15 @@ memory:
   recall_timeout_ms: 120000
   recall_chars: 2400
 
+# knowledge:                                # Deep-recall router knobs (all optional, defaults shown)
+#   deep_ms: 8000
+#   deep_recall_ms: 20000
+#   proactive: true
+#   deep_required: true
+#   standing_memories: {}                   # Pinned curated memory id -> trigger term; when a pin's
+#                                           # term surfaces in the turn topic, that card rides along
+#                                           # as a standing_memory note (issue #88, upstream f213e3e)
+
 learn:
   enabled: true
   shared: true

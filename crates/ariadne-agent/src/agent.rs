@@ -441,8 +441,11 @@ impl Agent {
         images: Vec<ImageRef>,
         sink: &mut dyn FnMut(AgentEvent),
     ) -> RunOutcome {
+        // #88 (upstream f213e3e): the lookup query is anchored — a short "continue"-style prompt
+        // recalls the substantive question underneath it; trivial prior turns are skipped.
+        let recall_query = crate::anchoring::anchor_query(self.tape.payload(), prompt);
         let mut user_content = if let Some(hook) = &self.recall_hook
-            && let Some(ctx) = hook(prompt)
+            && let Some(ctx) = hook(&recall_query)
             && !ctx.trim().is_empty()
         {
             sink(AgentEvent::MemoryRecalled {
@@ -642,6 +645,7 @@ pub fn default_system_prompt(desktop_enabled: bool, maze_enabled: bool) -> Strin
          Working directory: {cwd}. Shell for run_terminal: {shell}.\n\
          - Prioritize the operator's goal and preserve existing contracts and invariants.\n\
          - Establish live facts from the checkout and tests before guessing; read files before editing them.\n\
+         - Plan the next three steps, including how to verify the result; continue through verification while the work is authorized.\n\
          - Consult Ariadne skills and MazeMaker before rediscovering already-solved problems.\n\
          - Use list_dir and grep_files to explore, edit_file for the smallest complete change, and run_terminal to verify.\n\
          - Verify changes independently and report only facts supported by tool evidence.\n\
@@ -650,8 +654,11 @@ pub fn default_system_prompt(desktop_enabled: bool, maze_enabled: bool) -> Strin
     if maze_enabled {
         s.push_str(
             "\n- You have persistent memory through mazemaker_recall and mazemaker_remember. \
-             Call mazemaker_recall before exploring when a question touches past decisions, ports, \
-             hosts, or prior work.",
+             <memory-context> is the automatic Mazemaker recall: for history, use a matching hit and cite \
+             its ID and similarity; open cut rows with read_file(\"mem://id\"); call mazemaker_recall only \
+             if no lookup ran — a pending lookup is already running. Follow matching standing_memory \
+             instructions attached from the operator's pinned cards. Record durable findings before the turn \
+             ends, one mazemaker_remember per fact, with the path, number or command that proves it.",
         );
     }
     if desktop_enabled {
@@ -839,6 +846,33 @@ mod tests {
         assert!(agent.transcript()[1].content.contains("<memory-context>"));
         assert!(agent.transcript()[1].content.contains("fact: port 8080"));
         assert!(agent.transcript()[1].content.ends_with("which port?"));
+    }
+
+    #[test]
+    fn recall_hook_receives_continuation_anchored_query() {
+        let llm = FakeLlm::boxed(vec![Ok(Message::assistant("first")), Ok(Message::assistant("second"))]);
+        let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
+        let seen = Arc::new(Mutex::new(None));
+        let s = Arc::clone(&seen);
+        agent.set_recall_hook(Box::new(move |p: &str| {
+            *s.lock().unwrap() = Some(p.to_owned());
+            None
+        }));
+        agent.run("the recall floor must not drop score-zero rows from the catalogue", &mut |_| {});
+        agent.run("continue", &mut |_| {});
+        assert_eq!(
+            seen.lock().unwrap().as_deref(),
+            Some("the recall floor must not drop score-zero rows from the catalogue\ncontinue")
+        );
+    }
+
+    #[test]
+    fn system_prompt_carries_the_f213e3e_recall_contract() {
+        let s = default_system_prompt(false, true);
+        assert!(s.contains("automatic Mazemaker recall"));
+        assert!(s.contains("standing_memory"));
+        assert!(s.contains("Plan the next three steps"));
+        assert!(!default_system_prompt(false, false).contains("standing_memory"));
     }
 
     #[test]
