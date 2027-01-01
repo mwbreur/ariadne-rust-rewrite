@@ -418,8 +418,21 @@ pub struct OpenAiClient {
 
 impl OpenAiClient {
     pub fn new(base_url: &str, model: &str, api_key: &str, retry: RetryConfig) -> Result<Self, LlmError> {
-        if base_url.trim().is_empty() {
-            return Err(LlmError::Config("model.base_url is empty".to_owned()));
+        let base_url = base_url.trim();
+        if base_url.is_empty() {
+            return Err(LlmError::Config(
+                "model.base_url is empty — set it in config.yaml or pass --base-url \
+                 http://127.0.0.1:8080/v1 (copy-paste configs: docs/SETUP.md); \
+                 'ariadne doctor' checks the connection"
+                    .to_owned(),
+            ));
+        }
+        if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+            return Err(LlmError::Config(format!(
+                "model.base_url '{base_url}' is not an http(s) URL — expected e.g. \
+                 http://127.0.0.1:8080/v1 (check config.yaml or --base-url; \
+                 'ariadne doctor' checks the connection)"
+            )));
         }
         if api_key.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err(LlmError::Config("api_key contains control characters".to_owned()));
@@ -432,7 +445,7 @@ impl OpenAiClient {
             .map_err(|e| LlmError::Config(format!("HTTP client: {e}")))?;
         Ok(Self {
             http,
-            base_url: base_url.trim_end_matches('/').to_owned(),
+            base_url: base_url.trim_end_matches('/').to_owned(), // already trimmed above
             model: model.to_owned(),
             api_key: api_key.to_owned(),
             retry,
@@ -878,6 +891,17 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
         assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rejects_empty_or_non_http_base_url_with_guidance() {
+        let empty = OpenAiClient::new("  ", "m", "", retry_fast());
+        assert!(matches!(empty, Err(LlmError::Config(m)) if m.contains("model.base_url is empty")));
+        let bare = OpenAiClient::new("127.0.0.1:8080/v1", "m", "", retry_fast());
+        assert!(matches!(bare, Err(LlmError::Config(m)) if m.contains("not an http(s) URL")));
+        // Surrounding whitespace and a trailing slash are copy-paste artefacts.
+        let ok = OpenAiClient::new(" http://127.0.0.1:8080/v1/ ", "m", "", retry_fast()).unwrap();
+        assert_eq!(ok.endpoint(), "http://127.0.0.1:8080/v1/chat/completions");
     }
 
     #[test]

@@ -7,7 +7,7 @@ mod tui;
 use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 
-use ariadne_agent::{fetch_models_list, probe_models_endpoint};
+use ariadne_agent::fetch_models_list;
 use ariadne_core::{
     AriadneHome, Config, Logbook, ProviderProfile, ProviderStore, builtin_provider_presets,
     list_sessions, load_session,
@@ -224,29 +224,30 @@ fn parse_args() -> (CliOverrides, Command) {
     (ov, cmd.unwrap_or(Command::Default))
 }
 
+/// Config load failures are a first-run wall (issue #76): name the file,
+/// the likely cause, and the recovery path instead of a bare parse error.
+fn config_load_failed(home: &AriadneHome, err: &dyn std::fmt::Display) -> ! {
+    eprintln!("ariadne: could not load config {}: {err}", home.config_file().display());
+    eprintln!("  fix: check the YAML syntax and keys in that file — docs/SETUP.md has");
+    eprintln!("       copy-paste configs per backend. 'ariadne init --force' rewrites");
+    eprintln!("       the starter config (back the old one up first if it matters).");
+    std::process::exit(1);
+}
+
 fn load_config(home: &AriadneHome, ov: &CliOverrides) -> Config {
     let mut cfg = if ov.strict_config {
         match std::fs::read_to_string(home.config_file()) {
             Ok(text) => match Config::from_yaml_str_strict(&text) {
                 Ok(c) => c,
-                Err(e) => {
-                    eprintln!("ariadne: {e}");
-                    std::process::exit(1);
-                }
+                Err(e) => config_load_failed(home, &e),
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
-            Err(e) => {
-                eprintln!("ariadne: failed to read config: {e}");
-                std::process::exit(1);
-            }
+            Err(e) => config_load_failed(home, &e),
         }
     } else {
         match Config::load_or_default(&home.config_file()) {
             Ok(c) => c,
-            Err(e) => {
-                eprintln!("ariadne: {e}");
-                std::process::exit(1);
-            }
+            Err(e) => config_load_failed(home, &e),
         }
     };
     if let Ok(pstore) = ProviderStore::load_or_default(&home.providers_file())
@@ -790,6 +791,13 @@ Use `run_terminal` with `ariadne doctor` to probe live pod latencies and inspect
         }
         println!("wrote {}", skill_path.display());
     }
+    println!();
+    println!("Next steps:");
+    println!("  1. Edit {} — set model.base_url and model.name", cfg_path.display());
+    println!("     for your inference endpoint (copy-paste configs: docs/SETUP.md).");
+    println!("     No MazeMaker? Set memory.mazemaker_url to \"\" for standalone mode.");
+    println!("  2. ariadne doctor   # verify the endpoint answers and the model exists");
+    println!("  3. ariadne          # launch the TUI (or: ariadne web)");
     0
 }
 
@@ -806,34 +814,147 @@ fn print_logs(home: &AriadneHome, max_lines: usize) -> i32 {
     0
 }
 
+/// Strip credentials/query/fragment from a URL before printing it (issue #76):
+/// doctor output gets pasted into bug reports, so it must never carry a key
+/// that a user embedded in `model.base_url` or `memory.mazemaker_url`.
+fn redact_url_for_display(url: &str) -> String {
+    let trimmed = url.trim();
+    let no_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+    let no_query = no_fragment.split('?').next().unwrap_or(no_fragment);
+    if let Some(scheme_end) = no_query.find("://") {
+        let rest = &no_query[scheme_end + 3..];
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        if let Some(at) = rest[..authority_end].rfind('@') {
+            return format!("{}://{}", &no_query[..scheme_end], &rest[at + 1..]);
+        }
+    }
+    no_query.to_owned()
+}
+
+/// Turn the `/models` probe result into doctor lines a new user can act on
+/// (issue #76): what was contacted (redacted), what happened, and the exact
+/// config key/flag to change. Returns `(lines, llm_ok)`; `llm_ok` drives the
+/// doctor exit code. A model-name mismatch is a warning, not a failure —
+/// some endpoints accept aliases their `/models` list does not show.
+fn llm_doctor_lines(
+    result: &Result<Vec<String>, String>,
+    base_url: &str,
+    model: &str,
+    has_key: bool,
+    elapsed_ms: u128,
+) -> (Vec<String>, bool) {
+    let shown = redact_url_for_display(base_url);
+    let trimmed = base_url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return (
+            vec![
+                format!("  llm       ERROR model.base_url '{shown}' is not an http(s) URL"),
+                "            fix: set model.base_url to your endpoint including /v1,".to_owned(),
+                "            e.g. \"http://127.0.0.1:8080/v1\" (or pass --base-url; see docs/SETUP.md)".to_owned(),
+            ],
+            false,
+        );
+    }
+    match result {
+        Ok(models) if models.iter().any(|m| m == model) => (
+            vec![format!(
+                "  llm       ok in {elapsed_ms}ms ({shown}/models) — model '{model}' available"
+            )],
+            true,
+        ),
+        Ok(models) if models.is_empty() => (
+            vec![
+                format!("  llm       WARNING in {elapsed_ms}ms ({shown}/models) — endpoint answered but listed no models"),
+                "            fix: check model.base_url ends in /v1 and a model is loaded;".to_owned(),
+                format!("            configured model.name is '{model}' (override with --model)"),
+            ],
+            true,
+        ),
+        Ok(models) => {
+            let sample: Vec<&str> = models.iter().take(5).map(String::as_str).collect();
+            (
+                vec![
+                    format!("  llm       WARNING in {elapsed_ms}ms ({shown}/models) — model '{model}' not in endpoint list"),
+                    format!("            endpoint offers: {}", sample.join(", ")),
+                    "            fix: set model.name to one of those (or --model NAME);".to_owned(),
+                    "            ignore this if your endpoint accepts aliases it does not list".to_owned(),
+                ],
+                true,
+            )
+        }
+        Err(e) if e == "HTTP 401" || e == "HTTP 403" => (
+            vec![
+                format!("  llm       ERROR {e} in {elapsed_ms}ms ({shown}/models) — endpoint requires a valid API key"),
+                if has_key {
+                    "            fix: the configured key was rejected — check model.api_key".to_owned()
+                } else {
+                    "            fix: no API key is configured — set model.api_key".to_owned()
+                },
+                "            (or DD_API_KEY / --api-key) to a key for this endpoint".to_owned(),
+            ],
+            false,
+        ),
+        Err(e) if e == "HTTP 404" => (
+            vec![
+                format!("  llm       ERROR {e} in {elapsed_ms}ms ({shown}/models) — no /models route there"),
+                "            fix: model.base_url probably misses the /v1 suffix or the port".to_owned(),
+                "            is wrong, e.g. \"http://127.0.0.1:8080/v1\" (docs/SETUP.md)".to_owned(),
+            ],
+            false,
+        ),
+        Err(e) if e.starts_with("HTTP ") => (
+            vec![
+                format!("  llm       ERROR {e} in {elapsed_ms}ms ({shown}/models)"),
+                "            fix: the endpoint answered with an error — check its logs,".to_owned(),
+                "            then model.base_url / model.name in config.yaml".to_owned(),
+            ],
+            false,
+        ),
+        Err(e) => (
+            vec![
+                format!("  llm       ERROR in {elapsed_ms}ms ({shown}/models): {e}"),
+                "            fix: is your inference server running and listening there?".to_owned(),
+                "            Check model.base_url (host, port, /v1 suffix) in config.yaml,".to_owned(),
+                "            or pass --base-url URL. Copy-paste configs: docs/SETUP.md".to_owned(),
+            ],
+            false,
+        ),
+    }
+}
+
 fn run_doctor(home: &AriadneHome, cfg: &Config) -> i32 {
     use std::time::{Duration, Instant};
 
     println!("ariadne doctor — v{VERSION} ({}/{})", std::env::consts::OS, std::env::consts::ARCH);
+    let config_exists = home.config_file().is_file();
     println!(
         "  home      {} (config: {})",
         home.root().display(),
-        if home.config_file().is_file() { "loaded" } else { "defaults" }
+        if config_exists { "loaded" } else { "defaults" }
     );
-
-    // 1. LLM endpoint probe
-    let t0 = Instant::now();
-    match probe_models_endpoint(&cfg.model.base_url, &cfg.model.api_key, Duration::from_secs(3)) {
-        Ok(status) => println!(
-            "  llm       HTTP {status} in {}ms ({}/models)",
-            t0.elapsed().as_millis(),
-            cfg.model.base_url.trim_end_matches('/')
-        ),
-        Err(e) => println!(
-            "  llm       ERROR in {}ms ({}): {e}",
-            t0.elapsed().as_millis(),
-            cfg.model.base_url
-        ),
+    if !config_exists {
+        println!("  config    not found — using built-in defaults (limbo on 127.0.0.1:8080)");
+        println!("            fix: run 'ariadne init' to scaffold config.yaml, then edit");
+        println!("            model.base_url / model.name for your endpoint (docs/SETUP.md)");
     }
 
-    // 2. MazeMaker probe
+    // 1. LLM endpoint probe: /models doubles as the wrong-model check (#76).
+    let t0 = Instant::now();
+    let probe = fetch_models_list(&cfg.model.base_url, &cfg.model.api_key, Duration::from_secs(3));
+    let (llm_lines, llm_ok) = llm_doctor_lines(
+        &probe,
+        &cfg.model.base_url,
+        &cfg.model.name,
+        !cfg.model.api_key.trim().is_empty(),
+        t0.elapsed().as_millis(),
+    );
+    for line in llm_lines {
+        println!("{line}");
+    }
+
+    // 2. MazeMaker probe (optional: offline is guidance, not a doctor failure)
     if cfg.memory.mazemaker_url.trim().is_empty() {
-        println!("  mazemaker disabled");
+        println!("  mazemaker disabled (standalone mode — this is fine)");
     } else {
         let tm = Instant::now();
         let ok = MazeClient::new(&cfg.memory.mazemaker_url)
@@ -843,8 +964,12 @@ fn run_doctor(home: &AriadneHome, cfg: &Config) -> i32 {
             "  mazemaker {} in {}ms ({})",
             if ok { "ok" } else { "offline" },
             tm.elapsed().as_millis(),
-            cfg.memory.mazemaker_url
+            redact_url_for_display(&cfg.memory.mazemaker_url)
         );
+        if !ok {
+            println!("            fix: start MazeMaker, or clear memory.mazemaker_url in");
+            println!("            config.yaml to run standalone without memory probing");
+        }
     }
 
     // 3. desktopd probe
@@ -935,7 +1060,13 @@ fn run_doctor(home: &AriadneHome, cfg: &Config) -> i32 {
             println!("  gate      {} adapter(s): {}", adapters.len(), described.join(", "));
         }
     }
-    0
+    if llm_ok {
+        println!("doctor: ok — endpoint reachable; launch with 'ariadne' (or 'ariadne web')");
+        0
+    } else {
+        println!("doctor: problems found — see the llm line above; docs/SETUP.md §7 has the fixes");
+        1
+    }
 }
 fn print_sessions(home: &AriadneHome) -> i32 {
     let dir = home.sessions();
@@ -1255,5 +1386,95 @@ fn main() {
 
     if code != 0 {
         std::process::exit(code);
+    }
+}
+
+#[cfg(test)]
+mod doctor_guidance_tests {
+    use super::{llm_doctor_lines, redact_url_for_display};
+
+    #[test]
+    fn redact_url_strips_credentials_and_query() {
+        assert_eq!(
+            redact_url_for_display("http://user:secret@127.0.0.1:8080/v1?key=abc#frag"),
+            "http://127.0.0.1:8080/v1"
+        );
+        assert_eq!(
+            redact_url_for_display("https://openrouter.ai/api/v1"),
+            "https://openrouter.ai/api/v1"
+        );
+    }
+
+    #[test]
+    fn doctor_llm_ok_when_model_listed() {
+        let (lines, ok) = llm_doctor_lines(
+            &Ok(vec!["qwen".to_owned()]),
+            "http://127.0.0.1:8080/v1",
+            "qwen",
+            false,
+            12,
+        );
+        assert!(ok);
+        assert!(lines[0].contains("ok"), "{lines:?}");
+    }
+
+    #[test]
+    fn doctor_llm_warns_on_wrong_model_with_alternatives() {
+        let (lines, ok) = llm_doctor_lines(
+            &Ok(vec!["llama3".to_owned(), "mistral".to_owned()]),
+            "http://127.0.0.1:11434/v1",
+            "qwen",
+            false,
+            9,
+        );
+        assert!(ok, "alias-accepting endpoints must not fail doctor");
+        let joined = lines.join("\n");
+        assert!(joined.contains("WARNING"), "{joined}");
+        assert!(joined.contains("llama3"), "{joined}");
+        assert!(joined.contains("model.name"), "{joined}");
+    }
+
+    #[test]
+    fn doctor_llm_401_points_at_api_key() {
+        let (lines, ok) = llm_doctor_lines(
+            &Err("HTTP 401".to_owned()),
+            "https://api.openai.com/v1",
+            "gpt-4.1",
+            false,
+            30,
+        );
+        assert!(!ok);
+        let joined = lines.join("\n");
+        assert!(joined.contains("no API key is configured"), "{joined}");
+        assert!(joined.contains("DD_API_KEY"), "{joined}");
+    }
+
+    #[test]
+    fn doctor_llm_unreachable_names_endpoint_and_fix() {
+        let (lines, ok) = llm_doctor_lines(
+            &Err("error sending request".to_owned()),
+            "http://127.0.0.1:8080/v1",
+            "qwen",
+            false,
+            3000,
+        );
+        assert!(!ok);
+        let joined = lines.join("\n");
+        assert!(joined.contains("127.0.0.1:8080"), "{joined}");
+        assert!(joined.contains("model.base_url"), "{joined}");
+        assert!(joined.contains("docs/SETUP.md"), "{joined}");
+    }
+
+    #[test]
+    fn doctor_llm_rejects_non_http_base_url() {
+        let (lines, ok) = llm_doctor_lines(
+            &Err("builder error".to_owned()),
+            "127.0.0.1:8080/v1",
+            "qwen",
+            false,
+            0,
+        );
+        assert!(!ok);
+        assert!(lines.join("\n").contains("not an http(s) URL"), "{lines:?}");
     }
 }

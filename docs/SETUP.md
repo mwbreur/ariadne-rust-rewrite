@@ -279,11 +279,34 @@ Unknown `kind`, a missing `command`, or a pathless invariant is rejected **at co
 
 ## 7. Troubleshooting
 
-- **`connection failed` / refused port**: Run `ariadne doctor` to see which endpoint failed (`llm`, `maze`, `desktopd`). Check that your server is listening on the expected host/port (and includes `/v1` in `model.base_url`).
+Start with `ariadne doctor`: it probes the LLM endpoint's `/models` route,
+checks that your configured `model.name` is actually offered, and prints a
+`fix:` line naming the exact config key to change. It exits non-zero when
+the LLM endpoint is unreachable or rejecting requests, so scripts can gate
+on it. MazeMaker being offline is reported with guidance but does not fail
+doctor — standalone mode is a supported first run.
+
+- **`llm ERROR ... fix: is your inference server running`**: nothing answered
+  at `model.base_url`. Start your engine, or correct the host/port (and keep
+  the `/v1` suffix) in `config.yaml`, or pass `--base-url URL` for one run.
+- **`llm ERROR HTTP 401/403`**: the endpoint needs a valid API key. Set
+  `model.api_key` in `config.yaml`, or `DD_API_KEY` in the environment, or
+  pass `--api-key`. Doctor tells you whether a key was configured at all.
+- **`llm ERROR HTTP 404`**: no `/models` route at that URL — `model.base_url`
+  probably misses the `/v1` suffix or points at the wrong port.
+- **`llm WARNING ... model '...' not in endpoint list`**: the endpoint is up
+  but does not list your `model.name`; doctor prints the models it does
+  offer. Set `model.name` to one of those (or `--model NAME`). Ignore the
+  warning if your endpoint accepts aliases it does not list.
+- **`config not found — using built-in defaults`**: you have not run
+  `ariadne init` yet, so the limbo-on-`127.0.0.1:8080` defaults apply.
+  Run `init`, edit `config.yaml`, then `ariadne doctor` again.
+- **`mazemaker offline`**: start MazeMaker, or clear `memory.mazemaker_url`
+  (`""`) in `config.yaml` to run standalone without memory probing.
+- **`connection failed` / refused port**: Run `ariadne doctor` to see which endpoint failed (`llm`, `mazemaker`, `desktopd`). Check that your server is listening on the expected host/port (and includes `/v1` in `model.base_url`).
 - **Image/vision errors on text-only models**: Pass `--no-vision` or set `model.vision: false`. (For `limbo` / `llama.cpp`, `/props` auto-detects this.)
 - **Rate-limit waits too long or too short**: Tune `DD_WIRE_CAP_MS` and `DD_WIRE_TOTAL_MS`.
 - **Switch model or effort live inside the TUI**: Use `/model <name>` and `/effort <level>` without restarting.
 - **Safer execution on unfamiliar repos**: Launch with `--confirm` (prompts `[y/N]` before mutating tools) or `--read-only`.
-- **Windows port `19443` permission error (`os error 10013`)**: Windows Hyper-V/WSL reserves `19362–19461`; forward `127.0.0.1:9443 → remote:19443` and set `desktop.tcp_addr: "127.0.0.1:9443"`.
 - **Windows port `19443` permission error (`os error 10013`)**: Windows Hyper-V/WSL reserves `19362–19461`; forward `127.0.0.1:9443 → remote:19443` and set `desktop.tcp_addr: "127.0.0.1:9443"`.
 - **`REFUSED by sandbox` / `sandbox unavailable on windows`**: the execution fabric fails closed — hardened profiles require Linux (`sandboxed` additionally requires x86_64 plus Landlock/seccomp support). Use the default `full` profile there, or `restricted` on non-x86_64 Linux. See §6 and `examples/config-fabric-*.yaml`.
