@@ -42,6 +42,8 @@ pub struct Config {
     pub highlight: HighlightConfig,
     pub approvals: ApprovalsConfig,
     pub execution: ExecutionConfig,
+    /// Bounded two-hop sub-agent delegation limits (#60).
+    pub delegation: DelegationConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -803,6 +805,40 @@ pub struct ExecutionConfig {
     pub fabric: ExecutionFabricConfig,
 }
 
+/// Bounded sub-agent delegation limits (issue #60, RC-0.3.0 parity).
+/// Mirrors the upstream contract: batches of up to `max_batch` requested tasks
+/// (bounded at runtime by `max_concurrent`), a hard depth ceiling of
+/// `max_depth` hops below the parent agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DelegationConfig {
+    /// Master switch; when false `delegate_task` is not registered at all.
+    pub enabled: bool,
+    /// Hard ceiling on requested tasks per `delegate_task` call (upstream: 32).
+    pub max_batch: usize,
+    /// Hard depth ceiling: parent is depth 0, a child is depth 1, a grandchild
+    /// is depth 2. Children at depth == max_depth get no `delegate_task`.
+    pub max_depth: u32,
+    /// Runtime capacity: how many children may run concurrently. Extra batch
+    /// lanes block on a semaphore instead of decoding unbounded work.
+    pub max_concurrent: usize,
+    /// Per-call deadline in seconds applied to the whole delegation tree
+    /// (children + grandchildren). 0 disables the deadline.
+    pub call_timeout_secs: u64,
+}
+
+impl Default for DelegationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_batch: 32,
+            max_depth: 2,
+            max_concurrent: 4,
+            call_timeout_secs: 0,
+        }
+    }
+}
+
 const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "model",
     "agent",
@@ -825,6 +861,7 @@ const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "highlight",
     "approvals",
     "execution",
+    "delegation",
 ];
 
 impl Config {

@@ -5,6 +5,11 @@ All notable changes to `ariadne-rust-rewrite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added (#60)
+- **Bounded two-hop batch sub-agent delegation**: `delegate_task` now grows a real delegation tree instead of a single non-nesting hop — `delegation` config section (`enabled`, `max_batch=32`, `max_depth=2`, `max_concurrent=4`, `call_timeout_secs`), a LaneGate counting semaphore bounding concurrent lanes, a per-tree watchdog that copies the root interrupt down and enforces the call deadline, stable task-order batch results that keep successful lanes when one fails, parent tool gate + tripwire re-applied at every hop (no laundering through grandchildren), hard depth ceiling with explicit refusal, and full thread joins so no workers outlive a call. Result JSON carries status, summary, duration, API-call, tool-call and token accounting per task.
+
 ## [1.7.5] - 2026-12-30
 
 ### Fixed (#57)
