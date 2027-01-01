@@ -310,3 +310,17 @@ doctor — standalone mode is a supported first run.
 - **Safer execution on unfamiliar repos**: Launch with `--confirm` (prompts `[y/N]` before mutating tools) or `--read-only`.
 - **Windows port `19443` permission error (`os error 10013`)**: Windows Hyper-V/WSL reserves `19362–19461`; forward `127.0.0.1:9443 → remote:19443` and set `desktop.tcp_addr: "127.0.0.1:9443"`.
 - **`REFUSED by sandbox` / `sandbox unavailable on windows`**: the execution fabric fails closed — hardened profiles require Linux (`sandboxed` additionally requires x86_64 plus Landlock/seccomp support). Use the default `full` profile there, or `restricted` on non-x86_64 Linux. See §6 and `examples/config-fabric-*.yaml`.
+
+---
+
+## 8. Verifying release downloads & OS trust prompts
+
+Release binaries are **unsigned**, so Windows SmartScreen and macOS
+Gatekeeper will warn on first run. That is expected for an unsigned
+hobbyist build; the published SHA-256 checksums are the trust anchor.
+Download `SHA256SUMS.txt` (Windows/Linux/Android) or
+`SHA256SUMS-macos.txt` (macOS) from the same release as your binary and
+verify before running it — full commands and the exact SmartScreen /
+Gatekeeper click-paths are in the README's
+[Verify your download](../README.md#verify-your-download-checksums--os-trust-prompts)
+section. If a checksum does not match, do not run the file.

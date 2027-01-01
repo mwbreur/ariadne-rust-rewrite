@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1038" height="891" viewBox="0 0 1038 891" role="img" aria-labelledby="title desc">
+<title id="title">ariadne --help — real CLI output</title>
+<desc id="desc">Terminal window showing the exact text printed by ariadne --help in version 1.7.5, rendered from the source string in crates/ariadne-tui/src/main.rs. This is real CLI output, not a TUI screenshot.</desc>
+<rect x="0.5" y="0.5" width="1037" height="890" rx="10" fill="#0d1117" stroke="#30363d"/>
+<rect x="0.5" y="0.5" width="1037" height="38" rx="10" fill="#161b22"/>
+<rect x="0" y="28" width="1038" height="10" fill="#161b22"/>
+<circle cx="22" cy="19" r="6" fill="#ff5f57"/>
+<circle cx="44" cy="19" r="6" fill="#febc2e"/>
+<circle cx="66" cy="19" r="6" fill="#28c840"/>
+<text x="94" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" fill="#8b949e">ariadne --help — real CLI output (v1.7.5), rendered as text</text>
+<text x="22" y="73" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#7ee787" font-weight="700">$ ariadne --help</text>
+<text x="22" y="92" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">ariadne 1.7.5 — Rust rewrite (Windows &amp; Linux, TUI-first)</text>
+<text x="22" y="111" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3"></text>
+<text x="22" y="130" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#79c0ff" font-weight="700">USAGE:</text>
+<text x="22" y="149" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        ariadne [FLAGS] [COMMAND]</text>
+<text x="22" y="168" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3"></text>
+<text x="22" y="187" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#79c0ff" font-weight="700">COMMANDS:</text>
+<text x="22" y="206" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        tui             Start the interactive TUI (default when stdin is a TTY)</text>
+<text x="22" y="225" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        web [ADDR|PORT] Start Web Mission Control (default 127.0.0.1:8090) and open browser</text>
+<text x="22" y="244" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        ask &lt;PROMPT&gt;    Run one turn headlessly (streams to stdout)</text>
+<text x="22" y="263" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        -p &lt;PROMPT&gt;     Alias for `ask`</text>
+<text x="22" y="282" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        status          Show resolved runtime home, config, and pod defaults</text>
+<text x="22" y="301" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        init [--force]  Scaffold starter config.yaml and example skill in home</text>
+<text x="22" y="320" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        doctor          Probe live LLM, MazeMaker, desktopd, and local stores with latencies</text>
+<text x="22" y="339" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        logs [N]        Show last N lines from &lt;home&gt;/logs/ariadne.log (default 40)</text>
+<text x="22" y="358" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        tools           List registered tool schemas (fs, shell, vision, web, skills, cron, maze, desktop v1)</text>
+<text x="22" y="377" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        learn [...]     status | why &lt;skill&gt; | report | forget &lt;skill&gt; | export | compact</text>
+<text x="22" y="396" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        skills [...]    list | search &lt;query&gt; | route &lt;prompt&gt; | view &lt;name&gt; [file] | replay &lt;file&gt; [--k N]</text>
+<text x="22" y="415" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        cron [...]      list | add &lt;name&gt; &lt;schedule&gt; &lt;prompt&gt; | pause &lt;id&gt; | resume &lt;id&gt; | remove &lt;id&gt; | run</text>
+<text x="22" y="434" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        gateway [...]   devices | pair &lt;name&gt; | revoke &lt;id&gt;</text>
+<text x="22" y="453" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        provider [...]  list | add &lt;name&gt; &lt;url&gt; [model] [key|$ENV] | use &lt;name|default&gt; | remove &lt;name&gt; | presets | test [name]</text>
+<text x="22" y="472" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        limbo [...]     local inference stack: start|stop|status|restart|setup|command|logs|conf|report|bench|tune|afe|watch</text>
+<text x="22" y="491" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        lab [...]      evolution laboratory: list | run &lt;corpus.json&gt; | score | promote | rollback | show</text>
+<text x="22" y="510" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        sessions        List saved sessions (newest first)</text>
+<text x="22" y="529" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        desktop-health  Ping the configured desktopd pod (Unix socket or tcp_addr)</text>
+<text x="22" y="548" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        help            Show this help message</text>
+<text x="22" y="567" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3"></text>
+<text x="22" y="586" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#79c0ff" font-weight="700">FLAGS:</text>
+<text x="22" y="605" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        --home PATH       Override Ariadne home directory (default: DD_HOME or ~/ariadne)</text>
+<text x="22" y="624" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        --base-url URL    Override model.base_url</text>
+<text x="22" y="643" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        --model NAME      Override model.name</text>
+<text x="22" y="662" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        --api-key KEY     Override model.api_key</text>
+<text x="22" y="681" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        --resume ID       Resume a saved session in the TUI</text>
+<text x="22" y="700" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        --serve ADDR      Run OpenAI-compatible HTTP API on ADDR (supports stream:true SSE)</text>
+<text x="22" y="719" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        --open            Open the Web Mission Control UI in the default browser (--serve)</text>
+<text x="22" y="738" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        --serve-key KEY   Optional Bearer token required by --serve</text>
+<text x="22" y="757" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        --desktop         Enable desktopd tools (requires READY health check)</text>
+<text x="22" y="776" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        --read-only       Disable mutating tools (fs/shell/cron/maze/desktop)</text>
+<text x="22" y="795" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        --confirm         Prompt [y/N] in the TUI before running mutating tools</text>
+<text x="22" y="814" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        --no-vision       Disable image parts on the wire</text>
+<text x="22" y="833" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        --strict-config   Fail on unknown top-level config keys or invalid desktop settings</text>
+<text x="22" y="852" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        -h, --help        Show help</text>
+<text x="22" y="871" xml:space="preserve" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">        -V, --version     Show version</text>
+</svg>
