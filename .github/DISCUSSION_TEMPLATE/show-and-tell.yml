@@ -1,0 +1,12 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        🎉 Show us your setup! Screenshots and stories about how you run Ariadne — your models, your hardware, your workflow — are exactly the encouragement that keeps a hobby project going.
+  - type: textarea
+    id: showcase
+    attributes:
+      label: Your setup / story
+      description: What did you build or do with Ariadne? Screenshots welcome — drag and drop them in.
+    validations:
+      required: true
