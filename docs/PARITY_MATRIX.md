@@ -1,6 +1,6 @@
 # Upstream Parity Matrix (`ITERFORM/Ariadne@RC-0.3.0`)
 
-This matrix maps every user-facing subsystem, CLI/slash command, config key, tool, persistence store, and external integration in upstream C++20 `ITERFORM/Ariadne` (**baseline tag `RC-0.3.0` (commit `aaf0d30c1e2ceea54c7e5fb3d6e32d4e162e5b29`)**) to its current status and evidence in `ariadne-rust-rewrite`.
+This matrix maps every user-facing subsystem, CLI/slash command, config key, tool, persistence store, and external integration in upstream C++20 `ITERFORM/Ariadne` to its status and evidence in `ariadne-rust-rewrite`. The upstream `RC-0.3.0` reference is a moving branch, not a tag; see [`UPSTREAM_SYNC.md`](UPSTREAM_SYNC.md) for the exact snapshot used by each audit.
 
 **Status legend:**
 - **Equivalent** — matches upstream contract and covered by automated test(s).
@@ -21,7 +21,10 @@ This matrix maps every user-facing subsystem, CLI/slash command, config key, too
 | `TapeWindow` refusal parsing, epochs, watermarks, `/compact` | Equivalent | — | `crates/ariadne-agent/src/tape.rs` | `tape::tests::*`, `parity::tape_window_refusal_epoch_and_watermark_parity` |
 | Watermark / explicit `/rebase` with epoch advancement | Equivalent | — | `crates/ariadne-agent/src/tape.rs`, `agent.rs` | `tape::tests::rebase_preserves_system_note_and_latest_exchange`, `agent::tests::agent_rebase_updates_epoch_and_preserves_window` |
 | Mid-turn steering + automatic prompt queue | Equivalent | — | `crates/ariadne-agent/src/agent.rs`, `crates/ariadne-tui/src/tui.rs` | `agent::tests::steer_hook_injects_user_prompts_between_tool_rounds`, `tui::tests::prompt_entered_while_busy_queues_and_esc_clears` |
-| Turn-start auto-recall hook (`memory.auto_recall`) | Equivalent | — | `crates/ariadne-agent/src/agent.rs`, `crates/ariadne-tui/src/app.rs` | `agent::tests::recall_hook_prepends_memory_context_and_emits_event` |
+| Turn-start auto-recall hook (`memory.auto_recall`) | Partial | Basic hook exists; does not establish full deep-recall parity | `crates/ariadne-agent/src/agent.rs`, `crates/ariadne-tui/src/app.rs` | `agent::tests::recall_hook_prepends_memory_context_and_emits_event` |
+| Layered whole-body recall, memory head, graph neighbours and extracted facts | Missing | Current Rust hook is a narrow turn-start lookup; full upstream layered retrieval is not demonstrated | `crates/ariadne-tui/src/app.rs` | Tracked by #95 |
+| `knowledge.deep_required` wait before final answer | Missing | No equivalent deferred-recall completion path verified | — | Tracked by #95 |
+| Mid-turn second recall on material topic shift | Missing | Steering exists, but is not evidence of upstream topic-shift recall semantics | — | Tracked by #95 |
 | Background turn soak (`memory.auto_soak`, `DD_NO_SOAK`) | Equivalent | — | `crates/ariadne-agent/src/agent.rs`, `crates/ariadne-tui/src/app.rs` | `agent::tests::soak_hook_fires_only_for_substantive_finished_replies` |
 | Tool output secret redaction (`redact.hpp`) | Equivalent | — | `crates/ariadne-agent/src/agent.rs` | `agent::tests::redacts_secrets_and_pem_blocks_without_touching_normal_text` |
 
@@ -86,7 +89,7 @@ This matrix maps every user-facing subsystem, CLI/slash command, config key, too
 | `ariadne-know` (BM25F + priors + trigger routing + path-contained `view`) | Equivalent | — | `crates/ariadne-know/src/lib.rs` | `know::tests::*`, `parity::know_cron_gateway_and_logbook_end_to_end_parity` |
 | `ariadne-cron` job CRUD, schedule parsing, CLI and `cron_*` tool contracts | Equivalent | Host-side CRUD surface | `crates/ariadne-cron/src/lib.rs`, `crates/ariadne-tui/src/main.rs` | `cron::tests::*`, `parity::cli_and_config_contract_parity` |
 | Cron per-job `model` / `base_url` overrides | Partial | Explicit endpoint overrides; not upstream provider routing | `crates/ariadne-cron/src/lib.rs`, `crates/ariadne-tui/src/app.rs` | `cron::tests::routing_fields_roundtrip_and_default_cleanly` |
-| Cron provider selection (`job.provider`, smart routing, credential pools) | Missing | Rust currently does not model upstream provider selection; model/base URL overrides are narrower | — | Not implemented / no parity test |
+| Cron provider selection (`job.provider`, smart routing, credential pools) | Intentionally Excluded | Upstream `RC-0.3.0` executor ignores `job.provider` and does not model provider routing or credential pools; not a Rust parity gap | — | Upstream `docs/PARITY.md` explicitly documents this omission |
 | Cron pre-run scripts (path confinement, bounded execution, process-group cancellation) | Missing | No Rust pre-run hook | — | Not implemented / no parity test |
 | Cron skills injection and cron-specific prompt hint | Missing | Runner currently submits `job.prompt` directly | `crates/ariadne-tui/src/app.rs` | No parity test |
 | Cron `[SILENT]` output suppression | Partial | Exact `[SILENT]` reply suppresses the session record; output file, job state, and learning record remain auditable. No external sender exists to suppress (see delivery row below) | `crates/ariadne-cron/src/lib.rs`, `crates/ariadne-tui/src/app.rs` | `cron::tests::silent_output_marker_is_exact` |
@@ -110,16 +113,10 @@ These require live external pods or an interactive terminal emulator and are not
 - Real interactive clipboard paste / key-repeat / mouse-wheel UX in Windows Terminal and Linux terminals.
 
 
-## 7. RC-0.3.0 Baseline Notes
+## 7. Autonomous Execution Loop (W17)
 
-This matrix is anchored to the immutable upstream tag `RC-0.3.0`
-(commit `aaf0d30c1e2ceea54c7e5fb3d6e32d4e162e5b29`), not the older
-`23b7bf6` snapshot. The table records the Rust implementation observed at
-the time of this audit; a status of Equivalent or Improved should be retained
-only while its cited tests continue to pass.
+The upstream `RC-0.3.0` branch now documents W17 as implemented and verified. Its contract includes a model-proposed execution graph, runtime-owned trusted fields, durable revision journaling, task-level acceptance checks, bounded replanning/resume, verified-outcome learning, and lab hypotheses derived from execution journals. The Rust execution fabric already validates and journals tool-call batches, but the inspected `Agent`/`ExecutionCoordinator` path builds graphs from ordinary tool calls; this alone is not equivalent to the upstream proposal-and-task-verification workflow. Track the remaining port and verify each externally observable contract in [#94](https://github.com/mwbreur/ariadne-rust-rewrite/issues/94).
 
-The upstream release notes in `docs/PARITY.md` describe deeper sub-agent
-delegation (up to two hops and batched tasks), a complete cron execution
-pipeline, and layered deep recall. These contracts are tracked separately in
-`docs/RC_0.3.0_GAP_AUDIT.md` because their differences are behavioral and
-cannot be represented accurately by a single broad feature row.
+## 8. Moving RC-0.3.0 Baseline Notes
+
+`ITERFORM/Ariadne@RC-0.3.0` is a moving branch, not an immutable tag. Never cite it as a tag or assume an earlier commit remains the baseline. Record the exact upstream branch SHA, Rust main SHA, and audit date in [`UPSTREAM_SYNC.md`](UPSTREAM_SYNC.md). The current snapshot is documented there. Matrix statuses describe only evidence reviewed for that snapshot; revalidate them after either branch moves.
