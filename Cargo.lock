@@ -181,6 +181,7 @@ dependencies = [
  "base64 0.23.1",
  "pulldown-cmark",
  "ratatui",
+ "reqwest",
  "serde_json",
  "unicode-width",
  "winresource",
