@@ -40,7 +40,7 @@ This matrix maps every user-facing subsystem, CLI/slash command, config key, too
 | `/props` probing (auto vision gating + `n_ctx` window sizing) | Equivalent | — | `crates/ariadne-agent/src/llm.rs`, `crates/ariadne-tui/src/app.rs` | `llm::tests::parses_server_props_and_applies_request_options` |
 | Reasoning effort ladder (`off`–`ultra`), OpenRouter attribution, `model.extra` | Equivalent | — | `crates/ariadne-agent/src/llm.rs`, `crates/ariadne-core/src/config.rs` | `config::tests::parses_model_effort_attribution_extra_and_retry_total`, `llm::tests::parses_server_props_and_applies_request_options` |
 | API key CTL header validation | Equivalent | — | `crates/ariadne-agent/src/llm.rs` | `llm::tests::rejects_control_characters_in_api_key` |
-| Live `/slots` + `/metrics` polling panel | Missing | Minor gap | — | Not yet ported |
+| Live `/slots` + `/metrics` polling panel | Equivalent | Live server monitoring added in PR #102; validate against a running server before release sign-off | `crates/ariadne-tui/src/serve.rs`, `crates/ariadne-tui/src/tui.rs` | PR #102 and its CI; retain live-server manual verification below |
 
 ---
 
@@ -55,7 +55,7 @@ This matrix maps every user-facing subsystem, CLI/slash command, config key, too
 | Session-key persistence + dd-key-first resume with harness.jsonl fallback (`ae07a23`, #63) | Equivalent (documented deviation) | Upstream's MazeMaker label fallback is replaced by local `harness.jsonl` transcript reconstruction — the MCP memory client has no label-prefix lookup (`docs/UPSTREAM_SYNC.md` note 2) | `crates/ariadne-core/src/session.rs`, `crates/ariadne-core/src/history.rs`, `crates/ariadne-tui/src/main.rs` | `session::tests::save_by_key_then_reload_by_key_across_simulated_restart`, `history::tests::resume_falls_back_to_harness_jsonl_when_no_session_file_exists`, `history::tests::saved_session_wins_over_history_summary` |
 | `/log [level]` runtime log-level switcher | Equivalent | Runtime `Logbook::set_level` | `crates/ariadne-tui/src/tui.rs`, `crates/ariadne-core/src/logbook.rs` | `tui::tests::parses_known_slash_commands`, `logbook::tests::filters_entries_by_log_level_and_counts_written` |
 | Dynamic `/<mcp-server> [tool] [--help]` MCP shortcut | Equivalent | Resolves configured servers and renders tool details | `crates/ariadne-tui/src/tui.rs` | `tui::tests::*` (dynamic MCP resolution coverage; add explicit regression tests if absent) |
-| `/tools <name>` dedicated schema modal | Partial | Tool details are rendered as transcript notices, not a dedicated modal | `crates/ariadne-tui/src/tui.rs` | Manual UI verification required |
+| `/tools <name>` dedicated schema modal | Partial | Tool details are rendered as transcript notices, not a dedicated modal | `crates/ariadne-tui/src/tui.rs` | Tracked by #112 |
 | Embedded Web Mission Control (`ariadne web`, `/web`, `--serve --open`) | Improved | Host addition | `crates/ariadne-tui/src/serve.rs`, `dashboard.html` | `serve::tests::*` |
 
 ---
@@ -108,6 +108,7 @@ This matrix maps every user-facing subsystem, CLI/slash command, config key, too
 These require live external pods or an interactive terminal emulator and are not mocked in CI:
 
 - Live `ITERFORM/limbo` `/v1` + `/props` + KV prefix reuse against GPU hardware (`ariadne doctor`).
+- Live `/slots` and `/metrics` response compatibility against the target Ariadne server; automated tests do not replace this integration check.
 - Live MazeMaker pod (`mazemaker_health`, `recall`, `get`, `think`, `browse`, `remember`).
 - Live `ariadne-desktop` (`desktopd`) Podman pod over Unix socket or SSH TCP bridge (`ariadne desktop-health`, `desktop_snapshot` in Web Mission Control).
 - Visual inspection of Windows 11 `DwmSetWindowAttribute` dark/tinted titlebar and `WM_SETICON` on classic Console Host, plus `OSC 11` background sync in Windows Terminal / Linux / macOS terminals.
