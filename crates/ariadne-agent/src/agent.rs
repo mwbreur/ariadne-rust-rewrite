@@ -281,6 +281,7 @@ impl Agent {
             next.extend(messages);
             self.tape.replace(next);
         }
+        self.soak_trimmed_reasoning();
     }
 
     /// Shared flag: set it from any thread (Esc, Ctrl+C) to stop the current run.
@@ -347,12 +348,36 @@ impl Agent {
         let before = self.tape.estimate();
         let changed = self.tape.force_compact();
         let after = self.tape.estimate();
+        self.soak_trimmed_reasoning();
         (before, after, changed)
     }
 
     /// Configure the known server KV context window size.
     pub fn set_window(&mut self, window: i64) {
         self.tape.set_window(window);
+    }
+
+    /// Epoch-boundary context policies (issue #62): newest `reasoning_window`
+    /// reasoning blocks and newest `image_window` image payloads stay whole when
+    /// the tape rebases; older ones are dropped so the wire prefix stays stable.
+    pub fn set_context_policies(&mut self, reasoning_window: usize, image_window: i64) {
+        self.tape.set_reasoning_window(reasoning_window);
+        self.tape.set_image_window(image_window);
+    }
+
+    /// Soak reasoning blocks the tape dropped at its last epoch boundary into the
+    /// memory hook, so old <think> content lives in MazeMaker instead of the prompt
+    /// (upstream: "Reasoning past its window: dropped — the maze has it").
+    fn soak_trimmed_reasoning(&mut self) {
+        let drained = self.tape.drain_trimmed_reasoning();
+        if drained.is_empty() {
+            return;
+        }
+        if let Some(hook) = &self.soak_hook {
+            for block in &drained {
+                hook("reasoning", block);
+            }
+        }
     }
 
     /// Known server KV context window size (0 if unknown).
@@ -367,7 +392,9 @@ impl Agent {
 
     /// Rebase the transcript into a fresh epoch with an optional context/plan note.
     pub fn rebase(&mut self, note: Option<String>) -> (i64, i64, u64) {
-        self.tape.rebase(note)
+        let out = self.tape.rebase(note);
+        self.soak_trimmed_reasoning();
+        out
     }
 
     fn interrupted(&self) -> bool {
@@ -438,6 +465,7 @@ impl Agent {
             if self.tape.keep_within() {
                 sink(AgentEvent::WindowAdjusted { window: self.tape.window() });
             }
+            self.soak_trimmed_reasoning();
             sink(AgentEvent::TurnStarted { iteration });
 
             let reply = loop {

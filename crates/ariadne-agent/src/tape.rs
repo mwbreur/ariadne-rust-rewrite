@@ -7,6 +7,13 @@ use ariadne_core::Message;
 const COLLAPSE_MARKER: &str =
     " — the tape window was adjusted directly; the steps above collapsed.";
 
+/// Reasoning blocks smaller than this ride along instead of being spilled at an
+/// epoch boundary (upstream `kReasoningSpillMin` in `dd/context/render.hpp`).
+const REASONING_SPILL_MIN: usize = 1000;
+
+/// Marker appended when an image payload is dropped at an epoch boundary.
+const IMAGE_DROP_MARKER: &str = "\n(image payload dropped at epoch boundary: outside image_window)";
+
 fn is_collapse_note(m: &Message) -> bool {
     m.role == "user" && m.content.contains(COLLAPSE_MARKER)
 }
@@ -79,6 +86,13 @@ pub struct TapeWindow {
     window: i64,
     epoch: u64,
     watermark_pct: u8,
+    /// Newest reasoning blocks kept whole at an epoch start (upstream `context.reasoning_window`).
+    reasoning_window: usize,
+    /// Newest image-bearing messages kept whole at an epoch start (< 0 keeps all;
+    /// never dropped mid-epoch — upstream `context.image_window`, 68c3752).
+    image_window: i64,
+    /// Reasoning blocks dropped at the last epoch boundary, waiting to be soaked.
+    trimmed_reasoning: Vec<String>,
 }
 
 impl Default for TapeWindow {
@@ -89,6 +103,9 @@ impl Default for TapeWindow {
             window: 0,
             epoch: 0,
             watermark_pct: 85,
+            reasoning_window: 3,
+            image_window: 4,
+            trimmed_reasoning: Vec::new(),
         }
     }
 }
@@ -104,6 +121,25 @@ impl TapeWindow {
 
     pub fn set_watermark_pct(&mut self, pct: u8) {
         self.watermark_pct = pct.clamp(50, 98);
+    }
+
+    /// Newest reasoning blocks kept whole at an epoch start; older ones are dropped
+    /// (and surfaced through `drain_trimmed_reasoning` so the maze can soak them).
+    pub fn set_reasoning_window(&mut self, n: usize) {
+        self.reasoning_window = n;
+    }
+
+    /// Newest image-bearing messages kept whole at an epoch start; older payloads are
+    /// dropped with a marker. `< 0` keeps all. Payloads are NEVER stripped mid-epoch:
+    /// a sliding per-request dropper would mutate an earlier message on every new
+    /// screenshot and reset the server's KV cache to 0% (upstream 68c3752).
+    pub fn set_image_window(&mut self, n: i64) {
+        self.image_window = n;
+    }
+
+    /// Take the reasoning blocks dropped at the last epoch boundary (for soaking).
+    pub fn drain_trimmed_reasoning(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.trimmed_reasoning)
     }
 
     pub fn watermark_pct(&self) -> u8 {
@@ -132,6 +168,7 @@ impl TapeWindow {
         self.items = items;
         self.prompt_seen = 0;
         self.epoch += 1;
+        self.apply_epoch_policies();
     }
 
     pub fn payload(&self) -> &[Message] {
@@ -171,9 +208,57 @@ impl TapeWindow {
             for tc in &m.tool_calls {
                 n += ((tc.name.len() + tc.arguments.len()) / 4) as i64 + 8;
             }
-            n += (m.images.len() as i64) * 256;
+            // An image costs ~1024 vision tokens on the wire, not a token blip
+            // (upstream `est_tokens` in dd/context/engine.cpp).
+            n += (m.images.len() as i64) * 1024;
         }
         n
+    }
+
+    /// Epoch-boundary windowing, ported from upstream `Renderer::epoch()`
+    /// (68c3752 + the f213e3e end state of the reasoning policy). Runs only when
+    /// the tape rebases/collapses/resumes — never per request — so the append-only
+    /// prefix inside an epoch stays byte-identical and the server's KV cache hits.
+    fn apply_epoch_policies(&mut self) {
+        // Reasoning past its window: dropped at the boundary; the newest
+        // `reasoning_window` blocks stay whole and tiny blocks (< spill minimum)
+        // ride along instead of paying for a spill handle.
+        let mut fresh = 0usize;
+        for i in (0..self.items.len()).rev() {
+            let m = &mut self.items[i];
+            if m.role != "assistant" || m.reasoning.as_deref().unwrap_or("").is_empty() || m.reasoning_cut {
+                continue;
+            }
+            if fresh < self.reasoning_window {
+                fresh += 1;
+                continue;
+            }
+            if m.reasoning.as_ref().is_some_and(|r| r.len() < REASONING_SPILL_MIN) {
+                continue;
+            }
+            if let Some(r) = m.reasoning.take() {
+                self.trimmed_reasoning.push(r);
+            }
+            // Servers that remember prior thinking (limbo) receive an empty
+            // reasoning_content instead of the block (upstream `reasoning_cut`).
+            m.reasoning_cut = true;
+        }
+        // Images past their window: dropped ONLY at the epoch boundary.
+        if self.image_window >= 0 {
+            let mut kept = 0usize;
+            for i in (0..self.items.len()).rev() {
+                let m = &mut self.items[i];
+                if m.images.is_empty() {
+                    continue;
+                }
+                if kept < self.image_window as usize {
+                    kept += 1;
+                    continue;
+                }
+                m.images.clear();
+                m.content.push_str(IMAGE_DROP_MARKER);
+            }
+        }
     }
 
     fn limit(&self) -> i64 {
@@ -253,6 +338,7 @@ impl TapeWindow {
         }
         self.items = next;
         self.epoch += 1;
+        self.apply_epoch_policies();
         true
     }
 
@@ -317,6 +403,7 @@ impl TapeWindow {
         self.items = next;
         self.prompt_seen = 0;
         self.epoch += 1;
+        self.apply_epoch_policies();
         (before, self.estimate(), self.epoch)
     }
 }
@@ -408,5 +495,121 @@ mod tests {
         assert!(tw.payload()[1].content.contains("active plan: finish v1.2.0"));
         assert_eq!(tw.payload()[2].content, "latest question");
         assert_eq!(tw.payload()[3].content, "latest answer");
+    }
+
+    fn assistant_with_reasoning(text: &str, reasoning: &str) -> Message {
+        let mut m = Message::assistant(text);
+        m.reasoning = Some(reasoning.to_owned());
+        m
+    }
+
+    /// Upstream `Renderer::epoch()` reasoning policy (660c59a superseded by f213e3e):
+    /// the newest `reasoning_window` blocks stay whole, older big ones are dropped
+    /// with a cut marker and surfaced for soaking; tiny blocks ride along.
+    #[test]
+    fn epoch_boundary_drops_reasoning_beyond_window() {
+        let mut tw = TapeWindow::new();
+        let long = "r".repeat(REASONING_SPILL_MIN);
+        let small = "s".repeat(REASONING_SPILL_MIN - 1);
+        tw.replace(vec![
+            Message::system("sys"),
+            Message::user("goal"),
+            assistant_with_reasoning("a1", &long),
+            assistant_with_reasoning("a2", &long),
+            assistant_with_reasoning("a3", &long),
+            assistant_with_reasoning("a4", &small),
+            assistant_with_reasoning("a5", &long),
+        ]);
+        // Newest three big blocks (a5, a3, a2... window counts from the tail: a5, a4(small,
+        // still inside the window slot), a3) stay; a2 and a1 are beyond it.
+        assert!(tw.payload()[6].reasoning.is_some());
+        assert!(tw.payload()[5].reasoning.is_some());
+        assert!(tw.payload()[4].reasoning.is_some());
+        assert!(tw.payload()[3].reasoning.is_none() && tw.payload()[3].reasoning_cut);
+        assert!(tw.payload()[2].reasoning.is_none() && tw.payload()[2].reasoning_cut);
+        // The cut wire form tells thinking-remembering servers to forget the block.
+        let wire = tw.payload()[2].to_wire_json();
+        assert_eq!(wire["reasoning_content"].as_str(), Some(""));
+        // Dropped blocks are handed out once, for soaking into the maze.
+        let drained = tw.drain_trimmed_reasoning();
+        assert_eq!(drained.len(), 2);
+        assert!(drained.iter().all(|b| b.len() == REASONING_SPILL_MIN));
+        assert!(tw.drain_trimmed_reasoning().is_empty());
+    }
+
+    /// Upstream 68c3752: image payloads are windowed ONLY at the epoch boundary —
+    /// the newest `image_window` image-bearing messages stay whole, older ones keep
+    /// their text plus a drop marker (the digest stays recoverable from tool text).
+    #[test]
+    fn epoch_boundary_windows_image_payloads() {
+        let img = |d: &str| ariadne_core::ImageRef {
+            digest: d.to_owned(),
+            mime: "image/png".to_owned(),
+            b64: format!("QUID{d}"),
+        };
+        let user_img = |d: &str| {
+            let mut m = Message::user(format!("look at {d}"));
+            m.images.push(img(d));
+            m
+        };
+        let mut tw = TapeWindow::new();
+        tw.replace(vec![
+            Message::system("sys"),
+            user_img("1"),
+            user_img("2"),
+            user_img("3"),
+            user_img("4"),
+            user_img("5"),
+            user_img("6"),
+        ]);
+        // Default image_window = 4: the two oldest payloads are gone, newest four ride.
+        assert!(tw.payload()[1].images.is_empty());
+        assert!(tw.payload()[1].content.contains("image payload dropped at epoch boundary"));
+        assert!(tw.payload()[2].images.is_empty());
+        for i in 3..7 {
+            assert_eq!(tw.payload()[i].images.len(), 1, "message {i} lost its image");
+        }
+    }
+
+    /// The KV-prefix invariant (upstream 68c3752): within an epoch nothing mutates —
+    /// a newly attached image never rewrites an earlier message on the wire.
+    #[test]
+    fn images_are_never_stripped_mid_epoch() {
+        let mut tw = TapeWindow::new();
+        let mut old = Message::user("old screenshot");
+        old.images.push(ariadne_core::ImageRef {
+            digest: "old".to_owned(),
+            mime: "image/png".to_owned(),
+            b64: "QUIDOLD".to_owned(),
+        });
+        tw.replace(vec![Message::system("sys"), old]);
+        let before = tw.payload()[1].to_wire_json();
+        // text part + image_url part riding together on the wire
+        assert!(before["content"].as_array().is_some_and(|a| a.len() == 2));
+
+        let mut fresh = Message::user("new screenshot");
+        fresh.images.push(ariadne_core::ImageRef {
+            digest: "new".to_owned(),
+            mime: "image/png".to_owned(),
+            b64: "QUIDNEW".to_owned(),
+        });
+        tw.push(fresh);
+        // No epoch boundary crossed: the old message serializes byte-identically.
+        assert_eq!(tw.payload()[1].to_wire_json(), before);
+        // An image costs ~1024 vision tokens in the estimate, not a token blip:
+        // an empty text message adds only the per-message overhead, an empty
+        // image-bearing message adds that overhead plus one image's worth.
+        let e0 = tw.estimate();
+        tw.push(Message::user(""));
+        assert_eq!(tw.estimate() - e0, 4);
+        let mut img_msg = Message::user("");
+        img_msg.images.push(ariadne_core::ImageRef {
+            digest: "e".to_owned(),
+            mime: "image/png".to_owned(),
+            b64: String::new(),
+        });
+        let e1 = tw.estimate();
+        tw.push(img_msg);
+        assert_eq!(tw.estimate() - e1, 4 + 1024);
     }
 }

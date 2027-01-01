@@ -487,6 +487,7 @@ impl Lifecycle {
             let decision: Option<(SkillLifecycleState, bool, String)> = match skill.state {
                 SkillLifecycleState::Probation => {
                     let quiet_ok = last_fail.is_none_or(|lf| now_unix.saturating_sub(lf) >= self.params.promote_quiet_s);
+                    let conv = if offers > 0.0 { opens / offers } else { 1.0 };
                     if helped >= self.params.promote_wins && failed == 0.0 && quiet_ok {
                         Some((
                             SkillLifecycleState::Active,
@@ -498,6 +499,14 @@ impl Lifecycle {
                             SkillLifecycleState::Retired,
                             skill.demoted,
                             format!("{failed:.0} failures during probation"),
+                        ))
+                    } else if offers >= self.params.refuse_offers && conv < self.params.refuse_floor {
+                        // Demand refused in probation: a refused card goes quiet, not gone — retirement
+                        // still needs efficacy draws (upstream lifecycle.cpp).
+                        Some((
+                            SkillLifecycleState::Dormant,
+                            skill.demoted,
+                            "demand refused in probation".to_owned(),
                         ))
                     } else if helped == 0.0 && age_in_state >= self.params.probation_max_s {
                         Some((
@@ -525,10 +534,11 @@ impl Lifecycle {
                             true,
                             format!("low efficacy ({efficacy:.2} across {evidence:.0} outcomes)"),
                         ))
-                    } else if !skill.demoted
-                        && offers >= self.params.refuse_offers
-                        && conv < self.params.refuse_floor
-                    {
+                    } else if offers >= self.params.refuse_offers && conv < self.params.refuse_floor {
+                        // Demand channel, unlike efficacy, is not once-only: a card brought back from
+                        // dormancy by one open (or re-promoted on wins) keeps its bad demand, and "once"
+                        // would strand it active for good. While the demand stays bad this fires again;
+                        // a card that converts is never touched by it (upstream aaf0d30).
                         Some((
                             SkillLifecycleState::Probation,
                             true,
@@ -1241,5 +1251,79 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&learn_dir);
+    }
+
+    /// Upstream `aaf0d30` regression (mirrors learn_lifecycle_test demand_stuck + demand_not_effacy):
+    /// the demand channel is not once-only, the efficacy channel stays once-only.
+    #[test]
+    fn demand_channel_refires_on_reactivated_cards() {
+        let root = temp_dir("demand-stuck");
+        let now = 1_700_000_000i64;
+        let lc = Lifecycle::new(&root, LifecycleParams::default());
+
+        // The stuck hub: demoted long ago, brought back by one open, demand still bad.
+        let dir = root.join("ops/flow-stuck");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!(
+                "---\nname: flow-stuck\ndescription: stuck\norigin: learned\nstate: active\nstate_since: {}\ndemoted: true\n---\nbody text here for skill.\n",
+                now - 200 * 86_400
+            ),
+        )
+        .unwrap();
+        let mut st = Stats::default();
+        st.by_skill.insert(
+            "flow-stuck".to_owned(),
+            crate::CardStats {
+                offers: 8,
+                last_used_unix: now as u64,
+                ..Default::default()
+            },
+        );
+
+        // Pass 1: the demand channel re-fires although the card is already demoted.
+        let ch = lc.step(&st, now, None).unwrap();
+        assert_eq!(ch.len(), 1);
+        assert_eq!(ch[0].from, SkillLifecycleState::Active);
+        assert_eq!(ch[0].to, SkillLifecycleState::Probation);
+        assert!(ch[0].why.contains("low open rate"), "{}", ch[0].why);
+        let txt = fs::read_to_string(dir.join("SKILL.md")).unwrap();
+        assert!(txt.contains("state: probation") && txt.contains("demoted: true"));
+
+        // Pass 2: the next pass quiets it for good, in place — dormant, file kept.
+        let ch2 = lc.step(&st, now, None).unwrap();
+        assert_eq!(ch2.len(), 1);
+        assert_eq!(ch2[0].to, SkillLifecycleState::Dormant);
+        assert_eq!(ch2[0].why, "demand refused in probation");
+        let txt2 = fs::read_to_string(dir.join("SKILL.md")).unwrap();
+        assert!(txt2.contains("state: dormant"));
+        assert!(dir.join("SKILL.md").exists());
+
+        // The efficacy channel stays once-only: a demoted card with bad efficacy is not re-demoted,
+        // and it has no demand evidence to fire on however old its demotion.
+        let dir2 = root.join("learned/effacy-stuck");
+        fs::create_dir_all(&dir2).unwrap();
+        fs::write(
+            dir2.join("SKILL.md"),
+            format!(
+                "---\nname: effacy-stuck\ndescription: stuck\norigin: learned\nstate: active\nstate_since: {}\ndemoted: true\n---\nbody text here for skill.\n",
+                now - 400 * 86_400
+            ),
+        )
+        .unwrap();
+        let mut st2 = Stats::default();
+        st2.by_skill.insert(
+            "effacy-stuck".to_owned(),
+            crate::CardStats {
+                helped: 1,
+                failed: 5,
+                last_used_unix: now as u64,
+                ..Default::default()
+            },
+        );
+        assert!(lc.step(&st2, now, None).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

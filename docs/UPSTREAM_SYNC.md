@@ -27,7 +27,7 @@ Keeps the Rust rewrite aligned with the C++ reference. Local mirror: `/home/mich
 
 ## Drift notes (must-resolve items)
 
-1. **`660c59a` supersession (issue #62, wave 9 port A).** Issue #62 cites `660c59a`
+1. **`660c59a` supersession (issue #62, wave 9) — RESOLVED.** Issue #62 cites `660c59a`
    (disable preserve_thinking by default when MazeMaker is enabled; send
    `chat_template_kwargs.preserve_thinking=false`; drop-all reasoning path). Two commits later
    upstream removed the forced kwarg and the drop-all path entirely (`f213e3e`, `8607751`):
@@ -36,6 +36,11 @@ Keeps the Rust rewrite aligned with the C++ reference. Local mirror: `/home/mich
    `preserve_thinking` kwarg forcing with the newer `reasoning_window`-only spill so the tree ends
    aligned with `63cb367`. The replay-cut default (memory integration → cut replayed reasoning)
    remains correct in both states.
+   **Resolution (wave 9, branch `feat/62-demand-tape-context`):** the port landed directly on the
+   superseding end state — epoch-boundary reasoning-window spill (`TapeWindow::apply_epoch_policies`,
+   cut marker + soak hand-off) with no `preserve_thinking` flag and no forced wire kwarg, since
+   #88 ports the rest of `f213e3e`/`63cb367` next and a port-then-remove cycle would churn the
+   same lines twice. The replay-cut default holds: cut reasoning rides as `reasoning_content: ""`.
 2. **`ae07a23` (#63)** predates the baseline — no drift; port as cited.
 3. **Desktop chain (#64)**: `43bbd5a → 62b7b5a → d7a86a3 → 9d90693` are all pre-baseline and cited
    by the issue; `686bac7` is the only post-baseline desktop commit and is tracked above.
@@ -47,7 +52,7 @@ Keeps the Rust rewrite aligned with the C++ reference. Local mirror: `/home/mich
 | #59 cron pipeline | (parity, no single cite) | `feat/cron-pipeline` |
 | #60 delegation | RC-0.3.0 delegate contract | `feat/delegation-slots-metrics` @ `0359783` ✅ |
 | #61 slots/metrics | RC-0.3.0 monitoring | `feat/delegation-slots-metrics` @ `f9828ab` ✅ |
-| #62 wave 9 | `aaf0d30`, `68c3752`, `660c59a` | `feat/wave9-port` |
+| #62 wave 9 | `aaf0d30`, `68c3752`, `660c59a`(→ end state) | `feat/62-demand-tape-context` |
 | #63 wave 10 | `ae07a23` | `feat/session-resume` |
 | #64 wave 11 | `43bbd5a`, `62b7b5a`, `d7a86a3`, `9d90693` | `feat/desktop-w20` |
 | #67 stack manifest | integration programme | `feat/stack-manifest` @ `9f3b1b0` ✅ |
