@@ -672,6 +672,139 @@ pub fn load_session_history_with_sessions(
     index
 }
 
+/// Reconstruct a compact resume briefing from an indexed harness.jsonl session —
+/// port of upstream `build_history_resume_summary` (ae07a23): the header counts,
+/// the initial prompt preview, up to the last 8 turn prompts and the last 15
+/// recorded event headlines. This is what a session interrupted before any
+/// snapshot file was written gets resumed with.
+pub fn build_resume_summary(h: &SessionHistory) -> String {
+    let mut s = format!("[Resumed session {} from local harness.jsonl", h.id);
+    if !h.started_at.is_empty() {
+        s.push_str(&format!(" (started {})", h.started_at));
+    }
+    s.push_str(&format!(
+        ": {} turn(s), {} LLM call(s), {} tool call(s), {} error(s).]\n",
+        h.turns, h.llm_calls, h.tool_calls, h.errors
+    ));
+    if !h.preview.is_empty() {
+        s.push_str(&format!("Initial prompt: {}\n", h.preview));
+    }
+    let prompts: Vec<&str> = h
+        .steps
+        .iter()
+        .filter(|st| st.cat == "agent" && st.ev == "turn.start")
+        .filter_map(|st| {
+            st.fields
+                .iter()
+                .find(|kv| kv.key == "prompt" && !kv.value.is_empty())
+                .map(|kv| kv.value.as_str())
+        })
+        .collect();
+    if prompts.len() > 1 {
+        s.push_str("Prompts in session:\n");
+        let start = prompts.len().saturating_sub(8);
+        for p in &prompts[start..] {
+            s.push_str(&format!("- {}\n", p));
+        }
+    }
+    let tail: Vec<String> = h
+        .steps
+        .iter()
+        .filter(|st| !st.headline.is_empty())
+        .map(|st| format!("{} {}.{}: {}", st.clock, st.cat, st.ev, st.headline))
+        .collect();
+    if !tail.is_empty() {
+        s.push_str("Last recorded events:\n");
+        let start = tail.len().saturating_sub(15);
+        for t in &tail[start..] {
+            s.push_str(&format!("- {}\n", t));
+        }
+    }
+    s
+}
+
+/// What a resume landed on: the full local transcript, or a harness.jsonl
+/// reconstruction when no session file ever existed (interrupted first turn).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResumeOutcome {
+    /// Session file found (by dd-... key, legacy id, or unique prefix); carries the canonical key.
+    Saved {
+        session: crate::session::Session,
+        session_key: String,
+    },
+    /// Rebuilt from harness.jsonl as a user summary + assistant acknowledgement.
+    HistorySummary {
+        session: crate::session::Session,
+    },
+}
+
+/// Session-key-first resume (port of upstream `TapeEngine::resume` @ ae07a23, local half):
+/// 1. the keyed index + local session files (`find_session_by_key`), then
+/// 2. harness.jsonl by exact id or unique prefix — never requires MazeMaker, so an
+///    interrupted session resumes offline. The upstream maze fallback is a documented
+///    deviation (the MCP memory client has no label-prefix lookup; see UPSTREAM_SYNC.md).
+pub fn resume_session(
+    sessions_dir: &Path,
+    harness_jsonl: &Path,
+    input: &str,
+) -> Result<ResumeOutcome, String> {
+    if input.trim().is_empty() {
+        return Err("empty session key".to_owned());
+    }
+    if let Ok((key, session)) = crate::session::find_session_by_key(sessions_dir, input) {
+        return Ok(ResumeOutcome::Saved { session, session_key: key });
+    }
+    let opt = HistoryLoadOptions {
+        max_sessions: 128,
+        max_steps_per_session: 64,
+        ..Default::default()
+    };
+    let idx = load_session_history(harness_jsonl, &opt);
+    let mut hit = idx.sessions.iter().find(|s| s.id == input).cloned();
+    if hit.is_none() {
+        let pref: Vec<SessionHistory> = idx
+            .sessions
+            .iter()
+            .filter(|s| s.id.starts_with(input))
+            .cloned()
+            .collect();
+        match pref.len() {
+            0 => {}
+            1 => hit = Some(pref.into_iter().next().unwrap()),
+            n => {
+                return Err(format!(
+                    "ambiguous session prefix '{input}' — matches {n} sessions in harness.jsonl"
+                ));
+            }
+        }
+    }
+    if let Some(sh) = hit {
+        let summary = build_resume_summary(&sh);
+        let messages = vec![
+            crate::Message::user(summary),
+            crate::Message::assistant(format!(
+                "Resumed session {} from local harness history. Ready to continue.",
+                sh.id
+            )),
+        ];
+        let start_t = (sh.start_t.max(0.0)) as u64;
+        let end_t = ((sh.end_t.max(sh.start_t)).max(0.0)) as u64;
+        let session = crate::session::Session {
+            id: sh.id.clone(),
+            session_key: String::new(),
+            created_unix: start_t,
+            updated_unix: end_t.max(start_t),
+            model: String::new(),
+            title: crate::session::derive_title(&messages),
+            messages,
+        };
+        return Ok(ResumeOutcome::HistorySummary { session });
+    }
+    Err(format!(
+        "session '{input}' not found (checked the keyed index, local session files and harness.jsonl)"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -800,6 +933,7 @@ mod tests {
 
         let s_dup = crate::session::Session {
             id: "s-dup".to_owned(),
+            session_key: String::new(),
             title: "duplicate saved".to_owned(),
             model: "m1".to_owned(),
             created_unix: 1_700_000_010,
@@ -810,6 +944,7 @@ mod tests {
 
         let s_old = crate::session::Session {
             id: "s-old".to_owned(),
+            session_key: String::new(),
             title: "older saved session".to_owned(),
             model: "m2".to_owned(),
             created_unix: 1_700_000_001,
@@ -823,6 +958,7 @@ mod tests {
 
         let s_new = crate::session::Session {
             id: "s-new".to_owned(),
+            session_key: String::new(),
             title: "newest saved".to_owned(),
             model: "m3".to_owned(),
             created_unix: 1_700_000_020,
@@ -839,6 +975,113 @@ mod tests {
         assert_eq!(idx.sessions[2].id, "s-old");
         assert_eq!(idx.sessions[2].steps.len(), 2);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- #63: session-key-first resume from harness.jsonl without any session file ----
+
+    #[test]
+    fn resume_falls_back_to_harness_jsonl_when_no_session_file_exists() {
+        let dir = temp_dir("resume-hist");
+        let log = dir.join("harness.jsonl");
+        fs::write(
+            &log,
+            concat!(
+                r#"{"t":1798662397.8,"lvl":"info","cat":"start","ev":"ariadne","session":"dd-6b3568fd-e39d"}"#,
+                "\n",
+                r#"{"t":1798662410.0,"lvl":"info","cat":"agent","ev":"turn.start","session":"dd-6b3568fd-e39d","prompt":"play chess"}"#,
+                "\n",
+                r#"{"t":1798664191.6,"lvl":"error","cat":"agent","ev":"turn.throw","session":"dd-6b3568fd-e39d","iterations":31}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let empty_sessions = dir.join("sessions");
+
+        // Exact id resumes from harness.jsonl alone — no maze, no session file.
+        match resume_session(&empty_sessions, &log, "dd-6b3568fd-e39d").unwrap() {
+            ResumeOutcome::HistorySummary { session } => {
+                assert_eq!(session.id, "dd-6b3568fd-e39d");
+                assert_eq!(session.messages.len(), 2);
+                assert!(
+                    session.messages[0].content.contains("play chess"),
+                    "summary carries the prompt: {}",
+                    session.messages[0].content
+                );
+                assert!(session.messages[0].content.contains("Resumed session dd-6b3568fd-e39d"));
+                assert!(session.messages[1].content.contains("Ready to continue"));
+            }
+            ResumeOutcome::Saved { .. } => panic!("no session file exists; must be a history summary"),
+        }
+
+        // Unique prefix works too.
+        assert!(matches!(
+            resume_session(&empty_sessions, &log, "dd-6b35").unwrap(),
+            ResumeOutcome::HistorySummary { .. }
+        ));
+
+        // Unknown key reports every source checked.
+        let err = resume_session(&empty_sessions, &log, "dd-nope").unwrap_err();
+        assert!(err.contains("keyed index") && err.contains("harness.jsonl"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_session_wins_over_history_summary() {
+        let dir = temp_dir("resume-saved");
+        let log = dir.join("harness.jsonl");
+        fs::write(
+            &log,
+            r#"{"t":1798662397.8,"lvl":"info","cat":"start","ev":"ariadne","session":"s-both"}"#,
+        )
+        .unwrap();
+        let sessions = dir.join("sessions");
+        let key = crate::session::new_session_key();
+        let session = crate::session::Session {
+            id: "s-both".to_owned(),
+            session_key: key.clone(),
+            created_unix: 1,
+            updated_unix: 2,
+            model: "m".to_owned(),
+            title: "t".to_owned(),
+            messages: vec![crate::Message::user("real transcript")],
+        };
+        crate::session::save_session(&sessions, &session).unwrap();
+        match resume_session(&sessions, &log, &key).unwrap() {
+            ResumeOutcome::Saved { session: s, session_key: k } => {
+                assert_eq!(k, key);
+                assert_eq!(s.messages[0].content, "real transcript");
+            }
+            ResumeOutcome::HistorySummary { .. } => panic!("local file must win"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_backfills_key_and_registers_it() {
+        let dir = temp_dir("backfill");
+        let session = crate::session::Session {
+            id: "s-legacy2".to_owned(),
+            session_key: String::new(),
+            created_unix: 1,
+            updated_unix: 2,
+            model: "m".to_owned(),
+            title: "t".to_owned(),
+            messages: vec![crate::Message::user("hi")],
+        };
+        crate::session::save_session(&dir, &session).unwrap();
+        let loaded = crate::session::load_session(&dir, "s-legacy2").unwrap();
+        assert!(
+            loaded.session_key.starts_with("dd-"),
+            "key backfilled: {}",
+            loaded.session_key
+        );
+        let idx = crate::session::load_key_index(&dir);
+        assert_eq!(
+            idx.entries.get(&loaded.session_key).map(|e| e.id.as_str()),
+            Some("s-legacy2")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

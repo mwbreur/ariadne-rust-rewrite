@@ -1335,11 +1335,15 @@ fn maybe_save_session(home: &AriadneHome, cfg: &Config, body: &Value, messages: 
         .filter(|s| validate_session_id(s).is_ok())
         .map_or_else(new_session_id, str::to_owned);
     let now = now_unix();
-    let created = load_session(&home.sessions(), &id)
-        .map(|s| s.created_unix)
-        .unwrap_or(now);
+    let prior = load_session(&home.sessions(), &id).ok();
+    let created = prior.as_ref().map(|s| s.created_unix).unwrap_or(now);
     let session = Session {
         id,
+        // Keep the key of an existing session file; save_session backfills a new one otherwise.
+        session_key: prior
+            .map(|s| s.session_key)
+            .filter(|k| !k.is_empty())
+            .unwrap_or_default(),
         created_unix: created,
         updated_unix: now,
         model: cfg.model.name.clone(),
