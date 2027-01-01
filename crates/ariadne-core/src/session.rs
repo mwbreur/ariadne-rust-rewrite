@@ -221,7 +221,9 @@ fn register_key_entry(
     entry: &SessionKeyEntry,
 ) -> Result<(), String> {
     if key.contains('/') || key.contains('\\') || key.contains("..") || key.contains('\0') {
-        return Err(format!("invalid session key '{key}'"));
+        // Never embed the raw key: callers may surface this error (CodeQL
+        // rust/cleartext-logging tracks session_key -> Err -> eprintln).
+        return Err("invalid session key".to_owned());
     }
     let mut index = load_key_index(sessions_dir);
     index.entries.insert(key.to_owned(), entry.clone());
