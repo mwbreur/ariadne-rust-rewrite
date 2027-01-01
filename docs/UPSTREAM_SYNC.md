@@ -1,0 +1,66 @@
+# Upstream sync tracker (ITERFORM/Ariadne RC-0.3.0)
+
+Keeps the Rust rewrite aligned with the C++ reference. Local mirror: `/home/michiel/projects/ariadne-src`
+(remote `origin` = https://github.com/ITERFORM/Ariadne.git, branch `RC-0.3.0`). Refresh with
+`git -C /home/michiel/projects/ariadne-src fetch origin` and update the tables below.
+
+## Checkpoints
+
+| When (UTC) | Upstream RC-0.3.0 tip | Notes |
+|---|---|---|
+| 2026-12-31 ~17:00 | `358f664` feat(learn): call-rhythm fold | Baseline the rewrite's open issues were filed against |
+| 2027-01-01 ~14:00 | `63cb367` Config update | Current tip; 9 commits ahead of baseline |
+
+## Delta since baseline (`358f664..63cb367`) and disposition
+
+| Upstream | Subject | Disposition in the Rust rewrite |
+|---|---|---|
+| `539f98c` | feat(panel): atlas Panel binary — GLFW+GL 3D telemetry viewer | Standalone C++ GUI tool; no open issue covers it. Candidate for a future parity wave; not blocking. |
+| `7983048` | build(makefile): TEST_BINS guard | C++ build system only — N/A to Cargo. |
+| `2e32ba5` | build(install): make install whole tree | C++ build system only — N/A to Cargo. |
+| `94a8a95` | feat(learn): call rhythm gains a wait budget | Rust `ariadne-learn` has no guidance/rhythm module yet (gap audit silent on it). Parity gap — belongs to a follow-up learn wave together with: |
+| `890f301` | fix(learn): wait budget stops at timeout ceiling | Same follow-up learn wave (ceiling clamp). |
+| `686bac7` | feat(desktop): warm-frame poller so perceive_turn() reads a fresh frame | Builds on the `<desktop-live>` perception being ported under **#64** (worktree `arw-desktop`, branch `feat/desktop-w20`). #64 cites only `43bbd5a, 62b7b5a, d7a86a3, 9d90693`; the poller is a declared follow-up once #64 lands (fresh-frame source for `DesktopPerceiver`). |
+| `f213e3e` | refactor(context,know): continuation-aware anchoring, scored recall, standing terms | Large context/know refactor (engine anchoring, scored recall floor, standing-term BM25 index, prompt rewrites). **Supersedes part of `660c59a`** (below). Needs its own wave — proposed issue "Wave 12: context/know anchoring + standing memories". |
+| `8607751` | docs+config: drop preserve_thinking, document standing_memories | Completes the removal started by `f213e3e`: the endpoint no longer forces `chat_template_kwargs.preserve_thinking`, prior reasoning spills by `reasoning_window` alone. Directly affects the #62 port of `660c59a` — see drift note. |
+| `63cb367` | Config update (examples/ariadne/config.yaml) | Reference config refresh; fold into the Wave 12 config surface work. |
+
+## Drift notes (must-resolve items)
+
+1. **`660c59a` supersession (issue #62, wave 9 port A).** Issue #62 cites `660c59a`
+   (disable preserve_thinking by default when MazeMaker is enabled; send
+   `chat_template_kwargs.preserve_thinking=false`; drop-all reasoning path). Two commits later
+   upstream removed the forced kwarg and the drop-all path entirely (`f213e3e`, `8607751`):
+   reasoning now spills by `reasoning_window` alone. **Alignment rule:** port `660c59a` as cited
+   for #62 (historical fidelity, tested both ways), then during integration replace the wire-level
+   `preserve_thinking` kwarg forcing with the newer `reasoning_window`-only spill so the tree ends
+   aligned with `63cb367`. The replay-cut default (memory integration → cut replayed reasoning)
+   remains correct in both states.
+2. **`ae07a23` (#63)** predates the baseline — no drift; port as cited.
+3. **Desktop chain (#64)**: `43bbd5a → 62b7b5a → d7a86a3 → 9d90693` are all pre-baseline and cited
+   by the issue; `686bac7` is the only post-baseline desktop commit and is tracked above.
+
+## Open-issue ↔ upstream citation map
+
+| Issue | Cites | Status branch |
+|---|---|---|
+| #59 cron pipeline | (parity, no single cite) | `feat/cron-pipeline` |
+| #60 delegation | RC-0.3.0 delegate contract | `feat/delegation-slots-metrics` @ `0359783` ✅ |
+| #61 slots/metrics | RC-0.3.0 monitoring | `feat/delegation-slots-metrics` @ `f9828ab` ✅ |
+| #62 wave 9 | `aaf0d30`, `68c3752`, `660c59a` | `feat/wave9-port` |
+| #63 wave 10 | `ae07a23` | `feat/session-resume` |
+| #64 wave 11 | `43bbd5a`, `62b7b5a`, `d7a86a3`, `9d90693` | `feat/desktop-w20` |
+| #67 stack manifest | integration programme | `feat/stack-manifest` @ `9f3b1b0` ✅ |
+| #68 roadmap | programme umbrella | tracking |
+| #73 dependabot/audit | improvement pass | `feat/ci-release-trust` |
+| #75 README screenshots | UX | `feat/readme-screenshots` |
+| #76 first-run guidance | UX | `feat/first-run-guidance` |
+| #77 release-binary trust | Release | `feat/ci-release-trust` |
+
+## Follow-up backlog created from this sync
+
+- Wave 12 proposal: `f213e3e` + `63cb367` (continuation-aware anchoring, scored recall, standing
+  terms/memories, config refresh).
+- Learn rhythm/wait budget: `94a8a95` + `890f301` (needs a Rust guidance module first).
+- Desktop warm-frame poller: `686bac7` (after #64).
+- Panel binary parity: `539f98c` (optional; upstream ships a separate C++ tool).
