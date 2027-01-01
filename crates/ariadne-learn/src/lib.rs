@@ -9,6 +9,7 @@
 pub mod author;
 pub mod credit;
 pub mod episode;
+pub mod guidance;
 pub mod inspect;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -154,6 +155,11 @@ pub struct ToolStats {
     pub calls: u64,
     pub ok: u64,
     pub total_ms: u64,
+    /// The last `guidance::DUR_RING` measured durations (ms) in arrival order. A ring, not a
+    /// histogram: the fold stays bounded and deterministic, and call-rhythm guidance only ever
+    /// asks for percentiles of the recent ring. Unmeasured calls (duration 0) do not feed it.
+    #[serde(default)]
+    pub dur_ring: Vec<u64>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,6 +220,13 @@ impl Stats {
                     entry.ok += 1;
                 }
                 entry.total_ms = entry.total_ms.saturating_add(*duration_ms);
+                if *duration_ms > 0 {
+                    entry.dur_ring.push(*duration_ms);
+                    if entry.dur_ring.len() > guidance::DUR_RING {
+                        let excess = entry.dur_ring.len() - guidance::DUR_RING;
+                        entry.dur_ring.drain(..excess);
+                    }
+                }
             }
             RecordKind::Pin { .. } => {
                 self.pins += 1;
@@ -850,6 +863,7 @@ mod tests {
                 calls: 8,
                 ok: 8,
                 total_ms: 80,
+                dur_ring: Vec::new(),
             },
         );
         st.by_tool.insert(
@@ -858,6 +872,7 @@ mod tests {
                 calls: 8,
                 ok: 0,
                 total_ms: 80,
+                dur_ring: Vec::new(),
             },
         );
         st.by_tool.insert(
@@ -866,6 +881,7 @@ mod tests {
                 calls: 4,
                 ok: 2,
                 total_ms: 40,
+                dur_ring: Vec::new(),
             },
         );
         let priors = st.priors();

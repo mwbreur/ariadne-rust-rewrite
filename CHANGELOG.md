@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added (#89)
+- **Learn call-rhythm wait budget (RC-0.3.0 parity, upstream `94a8a95` + `890f301`)**: the learning ledger now keeps a bounded ring of the last 64 measured tool durations per tool (`ToolStats.dur_ring`, serde-default so old snapshots load), and a new `ariadne-learn::guidance` module turns it into rhythm advice — nearest-rank p50/p90, bimodal and fast-fail flags, plus the wait budget: expect ~p50 and look again at ~2·p90 with a 500 ms floor rather than sitting out the whole timeout. A tail at the 120 s foreground ceiling reports the median alone — a budget nobody can beat is not advice. The curator report (`report.md` / inspect) carries a new *Call Rhythm* section; tests mirror the upstream `learn_credit_test` assertions (threshold silence, floor budget, tail-scaled budget, ceiling fallback) plus ring-cap and unmeasured-call coverage.
+
 ### Added (#59)
 - **Cron execution pipeline (RC-0.3.0 parity)**: the scheduler now executes due jobs through the full upstream contract instead of only recording CRUD state.
   - **Provider routing**: per-job `provider` selection reuses the interactive policy (global defaults < active profile < `job.provider` < `job.model`/`job.base_url`); unknown providers fail with a distinct recorded error.

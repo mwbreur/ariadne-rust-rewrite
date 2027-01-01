@@ -18,8 +18,8 @@ Keeps the Rust rewrite aligned with the C++ reference. Local mirror: `/home/mich
 | `539f98c` | feat(panel): atlas Panel binary — GLFW+GL 3D telemetry viewer | Standalone C++ GUI tool; no open issue covers it. Candidate for a future parity wave; not blocking. |
 | `7983048` | build(makefile): TEST_BINS guard | C++ build system only — N/A to Cargo. |
 | `2e32ba5` | build(install): make install whole tree | C++ build system only — N/A to Cargo. |
-| `94a8a95` | feat(learn): call rhythm gains a wait budget | Rust `ariadne-learn` has no guidance/rhythm module yet (gap audit silent on it). Parity gap — belongs to a follow-up learn wave together with: |
-| `890f301` | fix(learn): wait budget stops at timeout ceiling | Same follow-up learn wave (ceiling clamp). |
+| `94a8a95` | feat(learn): call rhythm gains a wait budget | **Landed** — `ariadne-learn::guidance` (`call_rhythm`, duration ring in `ToolStats`) under #89. |
+| `890f301` | fix(learn): wait budget stops at timeout ceiling | **Landed** — same module, ceiling fallback (median alone at ≥120 s tail) under #89. |
 | `686bac7` | feat(desktop): warm-frame poller so perceive_turn() reads a fresh frame | Builds on the `<desktop-live>` perception being ported under **#64** (worktree `arw-desktop`, branch `feat/desktop-w20`). #64 cites only `43bbd5a, 62b7b5a, d7a86a3, 9d90693`; the poller is a declared follow-up once #64 lands (fresh-frame source for `DesktopPerceiver`). |
 | `f213e3e` | refactor(context,know): continuation-aware anchoring, scored recall, standing terms | Large context/know refactor (engine anchoring, scored recall floor, standing-term BM25 index, prompt rewrites). **Supersedes part of `660c59a`** (below). Needs its own wave — proposed issue "Wave 12: context/know anchoring + standing memories". |
 | `8607751` | docs+config: drop preserve_thinking, document standing_memories | Completes the removal started by `f213e3e`: the endpoint no longer forces `chat_template_kwargs.preserve_thinking`, prior reasoning spills by `reasoning_window` alone. Directly affects the #62 port of `660c59a` — see drift note. |
