@@ -55,7 +55,7 @@ jobs:
           cp "${{ matrix.bin }}" "${OUT}"
           echo "Staged ${OUT}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: dist/ariadne-*
@@ -129,7 +129,7 @@ jobs:
           cp target/aarch64-linux-android/release/ariadne "dist/ariadne-${VER}-android-arm64"
           ls -lh dist/ariadne-*
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ariadne-android-arm64
           path: dist/ariadne-*
