@@ -45,6 +45,12 @@ upstream behaviours are still partial — the
 issues track the rest. Expect a capable tool that is still growing, not a
 finished product.
 
+<p align="center">
+  <img src="assets/ariadne-help.svg" alt="Terminal window showing the exact text printed by ariadne --help (v1.7.5): commands for the TUI, Web Mission Control, ask, init, doctor, cron, gateway, provider and more, plus all CLI flags" width="100%" />
+</p>
+
+<p align="center"><em>The real <code>ariadne --help</code> output (v1.7.5), rendered as text from the source string — not a mock-up. A true TUI screenshot is tracked in <a href="https://github.com/mwbreur/ariadne-rust-rewrite/issues/75">#75</a>.</em></p>
+
 ## What is Ariadne (Rust)?
 
 **Ariadne (Rust)** is a standalone, single-binary Rust rewrite of upstream C++20 `ITERFORM/Ariadne`. It intentionally **reuses the existing pods and daemons** (`desktopd` in Podman, `strata`/`limbo`/OpenAI `/v1` inference servers, MazeMaker, and MCP servers) so development stays focused on the host `ariadne` executable.
@@ -126,9 +132,53 @@ Download the latest binary from [GitHub Releases](https://github.com/mwbreur/ari
 - **Android:** `ariadne-vX.Y.Z-android-arm64.apk` (one-tap APK) & `ariadne-vX.Y.Z-android-arm64` (Termux)
 - **macOS (best-effort):** `ariadne-vX.Y.Z-macos-aarch64`
 
+#### Verify your download (checksums) & OS trust prompts
+
+Every release publishes SHA-256 checksums next to the binaries:
+`SHA256SUMS.txt` covers the Windows, Linux and Android assets, and
+`SHA256SUMS-macos.txt` covers the macOS asset (it is built by a separate
+workflow). Download the checksum file from the same release as your binary,
+then verify before running anything:
+
+```powershell
+# Windows (PowerShell) — compare with the matching line in SHA256SUMS.txt
+Get-FileHash .\ariadne-vX.Y.Z-windows-x86_64.exe -Algorithm SHA256
+```
+
+```bash
+# Linux — verifies every downloaded asset listed in the file
+sha256sum -c SHA256SUMS.txt --ignore-missing
+
+# macOS
+shasum -a 256 -c SHA256SUMS-macos.txt
+```
+
+**These binaries are unsigned** (no code-signing certificate / Apple
+notarization yet), so your OS will warn you the first time — that warning is
+expected for an unsigned hobbyist build, and the checksum above is how you
+know the file is the one the release workflow produced:
+
+- **Windows SmartScreen** ("Windows protected your PC"): click **More info**,
+  check the app name is the `ariadne-...exe` you downloaded, then
+  **Run anyway** — only if the checksum matched and you downloaded it from
+  this repo's Releases page.
+- **macOS Gatekeeper** ("cannot be opened because the developer cannot be
+  verified"): right-click (Control-click) the binary → **Open** → **Open**;
+  or allow it under System Settings → Privacy & Security → **Open Anyway**.
+  Again: only after the checksum matched.
+- **Android**: installing the APK outside an app store asks you to allow
+  installs from your browser/file manager; the checksum check applies the
+  same way.
+
+If a checksum does **not** match, do not run the file — re-download both
+files from the official release; if it still mismatches, please report it
+(see [SECURITY.md](SECURITY.md)). Prefer not to trust a prebuilt binary at
+all? Build from source below — that is the other trust anchor.
+
 ### Build from Source
 
-Requires Rust `1.85+` (edition 2024). Run all commands from inside the repository root:
+Requires Rust `1.85+` (edition 2024). Run all commands from inside the repository root.
+(Or install straight from git: `cargo install --git https://github.com/mwbreur/ariadne-rust-rewrite ariadne-tui`.)
 
 ```bash
 git clone https://github.com/mwbreur/ariadne-rust-rewrite.git
