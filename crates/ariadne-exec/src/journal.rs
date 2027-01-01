@@ -27,7 +27,7 @@ pub enum Durability {
 /// Generate a 128-bit CSPRNG task ID encoded as 32 lowercase hex characters.
 pub fn new_task_id() -> String {
     let mut buf = [0u8; 16];
-    let _ = getrandom::getrandom(&mut buf);
+    let _ = getrandom::fill(&mut buf);
     let mut out = String::with_capacity(32);
     for b in buf {
         out.push_str(&format!("{b:02x}"));
