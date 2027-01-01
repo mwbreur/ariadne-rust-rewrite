@@ -37,6 +37,11 @@ ariadne doctor   # checks endpoint, memory, tools — start here when stuck
 ariadne          # TUI; or `ariadne web` for Web Mission Control
 ```
 
+<p align="center">
+  <img src="assets/tui-screenshot.png" alt="Ariadne TUI mid-conversation: reasoning card, streamed markdown answer and the live session, engine, tape and tools sidebar (neural skin)" width="960">
+</p>
+<p align="center"><em>The TUI mid-conversation — reasoning cards, streamed answers and the live telemetry sidebar (<code>neural</code> skin). Demo session with synthetic content; no private data in frame.</em></p>
+
 **Status, honestly:** this is an actively developed Rust rewrite chasing
 parity with upstream C++ Ariadne. The core loop, TUI, web UI, cron, gateway
 and learning systems work and are CI-tested on Windows + Linux, but some
