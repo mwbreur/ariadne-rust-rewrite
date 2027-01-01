@@ -57,6 +57,21 @@ pub struct Job {
     pub base_url: Option<String>,
 }
 
+/// Marker a cron run can reply with to suppress user-facing delivery.
+///
+/// Upstream `[SILENT]` semantics (issue #59): when the agent's entire reply
+/// is exactly this marker, the run is still recorded (output file, job
+/// state, learning ledger) so it stays auditable, but no session/history
+/// record is surfaced to the user.
+pub const SILENT_MARKER: &str = "[SILENT]";
+
+/// True only when `output` is exactly [`SILENT_MARKER`] apart from
+/// surrounding whitespace. A report that merely mentions the marker, or
+/// adds any other text, is delivered normally.
+pub fn is_silent_output(output: &str) -> bool {
+    output.trim() == SILENT_MARKER
+}
+
 pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -523,5 +538,15 @@ mod tests {
         assert_eq!(loaded[0].model.as_deref(), Some("qwen-coder"));
         assert_eq!(loaded[0].base_url.as_deref(), Some("http://127.0.0.1:11434/v1"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn silent_output_marker_is_exact() {
+        assert!(is_silent_output("[SILENT]"));
+        assert!(is_silent_output("  [SILENT]\n"));
+        assert!(!is_silent_output("[SILENT] all green"));
+        assert!(!is_silent_output("all green [SILENT]"));
+        assert!(!is_silent_output("[silent]"));
+        assert!(!is_silent_output(""));
     }
 }
