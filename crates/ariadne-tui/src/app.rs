@@ -1,6 +1,6 @@
 //! Shared runtime wiring for interactive TUI, headless mode, and `--serve`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
@@ -18,7 +18,10 @@ use ariadne_exec::{
     CapabilityGrant, CoordinatorOptions, ExecutionCoordinator, ExecutionProfile, ShellSandboxLauncher,
     grants_from_config, narrow_child_grants, parse_execution_profile, sandbox_policy_from_grants,
 };
-use ariadne_know::{Catalogue, EngineeringQuery, RuleAction, TripwireEngine, engineering_task};
+use ariadne_know::{
+    Catalogue, EngineeringQuery, RuleAction, StandingIndex, StandingPin, TripwireEngine,
+    engineering_task, parse_pinned_gists, standing_notice,
+};
 use ariadne_tools::{
     DeferredConfig, DesktopActionBudget, DesktopPerceiver, EnforcementCollector, MazeClient,
     McpClient, SandboxLauncher, ToolEntry, ToolGate, ToolRegistry, WebsitePolicy,
@@ -1597,6 +1600,7 @@ pub fn build_agent_with_interrupt(
         let cwd_str = std::env::current_dir()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
+        let standing = build_standing_index(&cfg.knowledge.standing_memories, client);
         agent.set_recall_hook(Box::new(move |prompt: &str| {
             let trimmed = prompt.trim();
             if trimmed.chars().count() < 12 {
@@ -1612,9 +1616,25 @@ pub fn build_agent_with_interrupt(
             } else {
                 trimmed.to_owned()
             };
-            match c.call_tool("mazemaker_recall", json!({ "query": query, "limit": 5 })) {
+            // #88: standing_memory notices ride ahead of the recall, router-style (upstream f213e3e).
+            let notes: Vec<String> = if standing.is_empty() {
+                Vec::new()
+            } else {
+                standing
+                    .matches(&format!("{cwd_str} {query}"), 3)
+                    .iter()
+                    .map(standing_notice)
+                    .collect()
+            };
+            let recall = match c.call_tool("mazemaker_recall", json!({ "query": query, "limit": 5 })) {
                 Ok(text) if !text.trim().is_empty() && !text.contains("\"count\":0") => Some(text),
                 _ => None,
+            };
+            match (recall, notes.is_empty()) {
+                (Some(text), true) => Some(text),
+                (Some(text), false) => Some(format!("{}\n\n{}", notes.join("\n"), text)),
+                (None, false) => Some(notes.join("\n")),
+                (None, true) => None,
             }
         }));
     }
@@ -1660,6 +1680,29 @@ pub fn build_agent_with_interrupt(
 /// Issue #39: derive capability grants from validated configuration, attenuated for
 /// a delegated child toolset when one is in play. Shared by the coordinator and the
 /// ordinary-shell sandbox launcher so both paths see exactly the same policy.
+/// #88: operator-pinned standing memories. Gists come from one batch `mazemaker_get` at boot and
+/// degrade to empty when the pod does not answer (the notice then carries just the id). Upstream
+/// builds this index locally in MemoryCatalogue (standing_terms, f213e3e); the rewrite has no local
+/// memory catalogue, so pins resolve once per start instead of per publish.
+fn build_standing_index(pins_cfg: &BTreeMap<String, String>, client: &Arc<MazeClient>) -> Arc<StandingIndex> {
+    let ids: Vec<u64> = pins_cfg.keys().filter_map(|k| k.parse().ok()).collect();
+    let mut gists = BTreeMap::new();
+    if !ids.is_empty()
+        && let Ok(text) = client.call_tool("mazemaker_get", json!({ "memory_ids": ids }))
+    {
+        gists = parse_pinned_gists(&text);
+    }
+    let pins: Vec<StandingPin> = pins_cfg
+        .iter()
+        .map(|(id, term)| StandingPin {
+            id: id.clone(),
+            term: term.clone(),
+            gist: gists.get(id).cloned().unwrap_or_default(),
+        })
+        .collect();
+    Arc::new(StandingIndex::new(pins))
+}
+
 fn fabric_grants(
     cfg: &Config,
     workspace: &Path,
