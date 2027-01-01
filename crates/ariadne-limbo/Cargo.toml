@@ -9,6 +9,10 @@ description = "`ariadne limbo`: the machine's own llama.cpp stack (main/aux/vis/
 
 [dependencies]
 reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# manifest.rs: stable stack/process identities are SHA-256 derivations, never random.
+sha2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # spawn.rs / proc.rs: own process group via process_group(0), signals, waitpid, /proc reads.

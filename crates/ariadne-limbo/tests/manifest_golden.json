@@ -1,0 +1,154 @@
+{
+  "ariadne_version": "1.7.5",
+  "compatibility": {
+    "schema_versions_supported": [
+      1,
+      2
+    ],
+    "telemetry": {
+      "format": "prometheus-text",
+      "namespace": "llamacpp:",
+      "version": 1
+    }
+  },
+  "endpoints": [
+    {
+      "address": {
+        "exposure": "loopback",
+        "host": "127.0.0.1",
+        "loopback": true,
+        "port": 8080,
+        "protocol": "http"
+      },
+      "capabilities": [
+        "chat",
+        "health",
+        "metrics",
+        "slots"
+      ],
+      "enabled": true,
+      "id": "main",
+      "metric_scope": "process",
+      "model": {
+        "display": "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF/Qwen3.8-27B-IQ3_XXS.gguf"
+      },
+      "observed": {
+        "available": null,
+        "last_observed": null,
+        "ready": null
+      },
+      "optional": false,
+      "process": {
+        "executable": "llama-server",
+        "generation": 0,
+        "identity": "proc-155d3430dd2e8708",
+        "pid": 4242,
+        "start_ticks": 9876543
+      },
+      "required": true,
+      "role": "main",
+      "slots": 3,
+      "valid": true
+    },
+    {
+      "address": {
+        "exposure": "loopback",
+        "host": "127.0.0.1",
+        "loopback": true,
+        "port": 8080,
+        "protocol": "http"
+      },
+      "capabilities": [
+        "chat",
+        "health",
+        "metrics"
+      ],
+      "enabled": true,
+      "id": "aux",
+      "metric_scope": "endpoint",
+      "model": {
+        "display": "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF/Qwen3.8-27B-IQ3_XXS.gguf"
+      },
+      "observed": {
+        "available": null,
+        "last_observed": null,
+        "ready": null
+      },
+      "optional": true,
+      "process": {
+        "executable": "llama-server",
+        "generation": 0,
+        "identity": "proc-155d3430dd2e8708",
+        "pid": 4242,
+        "start_ticks": 9876543
+      },
+      "required": false,
+      "role": "auxiliary",
+      "valid": true
+    },
+    {
+      "address": {
+        "exposure": "loopback",
+        "host": "127.0.0.1",
+        "loopback": true,
+        "port": 8082,
+        "protocol": "http"
+      },
+      "capabilities": [
+        "vision",
+        "health",
+        "metrics"
+      ],
+      "enabled": false,
+      "id": "vision",
+      "metric_scope": "process",
+      "observed": {
+        "available": null,
+        "last_observed": null,
+        "ready": null
+      },
+      "optional": true,
+      "required": false,
+      "role": "vision",
+      "valid": true
+    },
+    {
+      "address": {
+        "exposure": "loopback",
+        "host": "127.0.0.1",
+        "loopback": true,
+        "port": 8888,
+        "protocol": "http"
+      },
+      "capabilities": [
+        "health",
+        "metrics"
+      ],
+      "enabled": true,
+      "id": "afe",
+      "metric_scope": "process",
+      "model": {
+        "display": "unsloth/Qwen3.6-35B-A3B-MTP-GGUF/Qwen3.6-35B-A3B-UD-IQ3_XXS.gguf"
+      },
+      "observed": {
+        "available": null,
+        "last_observed": null,
+        "ready": null
+      },
+      "optional": true,
+      "process": {
+        "executable": "llama-server",
+        "generation": 0,
+        "identity": "proc-671d40e74e169d07",
+        "pid": 5300,
+        "start_ticks": 9876999
+      },
+      "required": false,
+      "role": "afe",
+      "valid": true
+    }
+  ],
+  "generated_at": 1735689600,
+  "schema_version": 2,
+  "stack_id": "stk-2175b66f1af959ec"
+}
