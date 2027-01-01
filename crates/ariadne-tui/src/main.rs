@@ -2,6 +2,7 @@ mod app;
 mod headless;
 mod markdown;
 mod serve;
+mod server_status;
 mod tui;
 
 use std::io::{self, IsTerminal, Read};

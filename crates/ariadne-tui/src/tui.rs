@@ -33,6 +33,7 @@ use ariadne_learn::{Ledger, RecordKind};
 use ariadne_tools::{
     DesktopActionBudget, MazeClient, ToolGate, redact_desktop_args, write_file_atomic,
 };
+use crate::server_status;
 use ratatui::DefaultTerminal;
 #[cfg(not(windows))]
 use ratatui::crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
@@ -99,6 +100,7 @@ const SLASH_COMMANDS: &[&str] = &[
     "/learn",
     "/log",
     "/maze",
+    "/metrics",
     "/mcp",
     "/model",
     "/new",
@@ -115,6 +117,7 @@ const SLASH_COMMANDS: &[&str] = &[
     "/sidebar",
     "/skills",
     "/skin",
+    "/slots",
     "/status",
     "/tab",
     "/tools",
@@ -160,6 +163,8 @@ enum UiCmd {
     SetWindow(i64),
     ProbeModels { base_url: String, api_key: String, model: String },
     TestProvider { name: String, base_url: String, api_key: String },
+    /// Force one immediate slots+metrics poll round (#61).
+    RefreshServerStatus,
     SetEffort(String),
     SetMaxTurns(usize),
     Compact,
@@ -186,6 +191,10 @@ enum ActiveModal {
         loading: bool,
         err: String,
     },
+    /// Read-only live slot table overlay (#61), fed by the background poller.
+    Slots,
+    /// Read-only live metrics overlay (#61), fed by the background poller.
+    Metrics,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -475,6 +484,8 @@ enum WorkerMsg {
         models: Result<Vec<String>, String>,
     },
     ProviderTestResult(String),
+    /// One live-server poll outcome (slots and/or metrics) from the #61 poller.
+    ServerStatus(server_status::ServerUpdate),
 }
 
 fn fmt_tok(n: u64) -> String {
@@ -758,6 +769,8 @@ enum SlashCmd {
     Log(Option<String>),
     Desktop(Option<String>),
     Mcp,
+    Metrics,
+    Slots,
     Pin(String),
     Plan(Option<String>),
     Rebase(Option<String>),
@@ -806,6 +819,8 @@ fn parse_slash(raw: &str) -> Option<SlashCmd> {
         "/log" => Some(SlashCmd::Log(arg.map(str::to_owned))),
         "/desktop" => Some(SlashCmd::Desktop(arg.map(str::to_owned))),
         "/mcp" => Some(SlashCmd::Mcp),
+        "/metrics" => Some(SlashCmd::Metrics),
+        "/slots" => Some(SlashCmd::Slots),
         "/pin" => arg.map(|n| SlashCmd::Pin(n.to_owned())),
         "/plan" => Some(SlashCmd::Plan(arg.map(str::to_owned))),
         "/rebase" => Some(SlashCmd::Rebase(arg.map(str::to_owned))),
@@ -1162,6 +1177,10 @@ struct TuiState {
     active_model: SharedModelConfig,
     available_models: Vec<String>,
     active_modal: Option<ActiveModal>,
+    slots_snapshot: Option<server_status::Snapshot<Vec<server_status::SlotRow>>>,
+    metrics_snapshot: Option<server_status::Snapshot<Vec<server_status::MetricSample>>>,
+    slots_issue: Option<server_status::PollFailure>,
+    metrics_issue: Option<server_status::PollFailure>,
     history: HistoryBrowserState,
     history_tx: Option<mpsc::Sender<WorkerMsg>>,
 }
@@ -1329,6 +1348,10 @@ impl TuiState {
             active_model,
             available_models: Vec::new(),
             active_modal: None,
+            slots_snapshot: None,
+            metrics_snapshot: None,
+            slots_issue: None,
+            metrics_issue: None,
             history: HistoryBrowserState::default(),
             history_tx: None,
             sessions_dir,
@@ -4231,7 +4254,7 @@ impl TuiState {
                 Line::from("  /effort [level]  /skills [q]  /cron [...]  /gateway [...]"),
                 Line::from("  /sessions  /resume <id>  /reasoning [hide|tail|full]  /verbose"),
                 Line::from("  /skin [name]  /learn  /pin <note>  /maze <q>  /copy  /save <path>"),
-                Line::from("  /web [port]  /retry  /interrupt  /turns [n]  /mcp  /clear  /quit"),
+                Line::from("  /web [port]  /retry  /interrupt  /turns [n]  /mcp  /slots  /metrics  /clear  /quit"),
                 Line::raw(""),
                 Line::from(Span::styled(
                     "Press F12 or Esc to close",
@@ -4273,6 +4296,8 @@ impl TuiState {
     ) {
         let th = &self.theme;
         match modal_state {
+            ActiveModal::Slots => self.draw_slots_panel(frame, area),
+            ActiveModal::Metrics => self.draw_metrics_panel(frame, area),
             ActiveModal::ProviderPicker { selected, note } => {
                 let mw = area.width.saturating_sub(6).clamp(40, 78);
                 let row_count = (self.provider_store.providers.len() + 1) as u16;
@@ -4556,6 +4581,208 @@ impl TuiState {
                 frame.render_widget(overlay, rect);
             }
         }
+    }
+
+    /// Shared status line for the #61 monitoring panels: loading / fresh /
+    /// stale / unsupported / error, derived purely from snapshot age vs the
+    /// configured 2x-interval staleness horizon.
+    fn server_panel_status_line(
+        &self,
+        has_data: bool,
+        issue: Option<&server_status::PollFailure>,
+        age: Option<Duration>,
+    ) -> Line<'static> {
+        let th = &self.theme;
+        let interval = Duration::from_secs(self.cfg.server_status.poll_interval_secs.max(1));
+        let phase = server_status::classify_phase(has_data, issue, age, 2 * interval);
+        let (txt, fg) = match phase {
+            server_status::PanelPhase::Loading => ("polling server…".to_owned(), th.muted),
+            server_status::PanelPhase::Fresh => ("data fresh".to_owned(), th.ok),
+            server_status::PanelPhase::Stale => {
+                let ago = age
+                    .map(|a| fmt_secs(a.as_secs_f32()))
+                    .unwrap_or_else(|| "?".to_owned());
+                (
+                    format!("last refresh {ago} ago — STALE (> 2x interval)"),
+                    th.gold,
+                )
+            }
+            server_status::PanelPhase::Unsupported => {
+                let r = issue.map(|f| f.to_string()).unwrap_or_default();
+                (format!("unsupported — {r}"), th.err)
+            }
+            server_status::PanelPhase::Error => {
+                let m = issue
+                    .map(|f| f.to_string())
+                    .unwrap_or_else(|| "unavailable".to_owned());
+                (format!("error — {m} (will retry)"), th.err)
+            }
+        };
+        Line::from(Span::styled(format!("  {txt}"), Style::default().fg(fg)))
+    }
+
+    /// Read-only live slot table (#61). Renders sanitized fields only: id,
+    /// n_ctx, processing state. Never the URL, never auth material.
+    fn draw_slots_panel(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        let th = &self.theme;
+        let mw = area.width.saturating_sub(6).clamp(48, 84);
+        let mh = 20u16.min(area.height.saturating_sub(4)).max(8);
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(mw) / 2,
+            area.y + area.height.saturating_sub(mh) / 2,
+            mw,
+            mh,
+        );
+        frame.render_widget(Clear, rect);
+        let snap = self.slots_snapshot.as_ref();
+        let mut lines = vec![
+            Line::from(Span::styled(
+                "SLOT TABLE — sanitized view (id · n_ctx · state)",
+                Style::default().fg(th.label),
+            )),
+            Line::raw(""),
+            self.server_panel_status_line(
+                snap.is_some(),
+                self.slots_issue.as_ref(),
+                snap.map(|s| s.fetched_at.elapsed()),
+            ),
+        ];
+        if let Some(snap) = snap {
+            if let Some(issue) = &self.slots_issue {
+                lines.push(Line::from(Span::styled(
+                    format!("  last poll: {issue}"),
+                    Style::default().fg(th.muted),
+                )));
+            }
+            if snap.data.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "  server reports zero slots",
+                    Style::default().fg(th.muted),
+                )));
+            }
+            let max_rows = mh.saturating_sub(8) as usize;
+            for row in snap.data.iter().take(max_rows.max(1)) {
+                let ctx = row
+                    .n_ctx
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "—".to_owned());
+                let (state_txt, state_fg) = if row.is_processing {
+                    ("processing", th.ok)
+                } else {
+                    ("idle", th.muted)
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("#{:<4}", row.id), Style::default().fg(th.text)),
+                    Span::styled(format!("n_ctx={ctx:<9} "), Style::default().fg(th.text)),
+                    Span::styled(state_txt, Style::default().fg(state_fg)),
+                ]));
+            }
+            if snap.data.len() > max_rows.max(1) {
+                lines.push(Line::from(Span::styled(
+                    format!("  … {} more", snap.data.len() - max_rows.max(1)),
+                    Style::default().fg(th.muted),
+                )));
+            }
+        }
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  esc close · polls every {}s · sanitized fields only",
+                self.cfg.server_status.poll_interval_secs.max(1)
+            ),
+            Style::default().fg(th.muted).add_modifier(Modifier::ITALIC),
+        )));
+        let overlay = Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(th.accent))
+                    .title(Span::styled(
+                        " Live Slots (/slots) ",
+                        Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
+                    )),
+            )
+            .wrap(Wrap { trim: false });
+        frame.render_widget(overlay, rect);
+    }
+
+    /// Read-only live metrics list (#61). Renders sanitized named samples
+    /// (metric name + numeric value); labels and any raw exposition text are
+    /// not shown. Never the URL, never auth material.
+    fn draw_metrics_panel(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        let th = &self.theme;
+        let mw = area.width.saturating_sub(6).clamp(48, 84);
+        let mh = 20u16.min(area.height.saturating_sub(4)).max(8);
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(mw) / 2,
+            area.y + area.height.saturating_sub(mh) / 2,
+            mw,
+            mh,
+        );
+        frame.render_widget(Clear, rect);
+        let snap = self.metrics_snapshot.as_ref();
+        let mut lines = vec![
+            Line::from(Span::styled(
+                "METRICS — sanitized samples (name · value)",
+                Style::default().fg(th.label),
+            )),
+            Line::raw(""),
+            self.server_panel_status_line(
+                snap.is_some(),
+                self.metrics_issue.as_ref(),
+                snap.map(|s| s.fetched_at.elapsed()),
+            ),
+        ];
+        if let Some(snap) = snap {
+            if let Some(issue) = &self.metrics_issue {
+                lines.push(Line::from(Span::styled(
+                    format!("  last poll: {issue}"),
+                    Style::default().fg(th.muted),
+                )));
+            }
+            if snap.data.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "  server reports no metrics",
+                    Style::default().fg(th.muted),
+                )));
+            }
+            let max_rows = mh.saturating_sub(8) as usize;
+            for sample in snap.data.iter().take(max_rows.max(1)) {
+                let name = clip_chars(&sample.name, 40);
+                lines.push(Line::from(vec![
+                    Span::styled(name, Style::default().fg(th.text)),
+                    Span::styled(format!("  {}", sample.value), Style::default().fg(th.gold)),
+                ]));
+            }
+            if snap.data.len() > max_rows.max(1) {
+                lines.push(Line::from(Span::styled(
+                    format!("  … {} more", snap.data.len() - max_rows.max(1)),
+                    Style::default().fg(th.muted),
+                )));
+            }
+        }
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  esc close · labels hidden · polls every {}s",
+                self.cfg.server_status.poll_interval_secs.max(1)
+            ),
+            Style::default().fg(th.muted).add_modifier(Modifier::ITALIC),
+        )));
+        let overlay = Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(th.accent))
+                    .title(Span::styled(
+                        " Live Metrics (/metrics) ",
+                        Style::default().fg(th.accent).add_modifier(Modifier::BOLD),
+                    )),
+            )
+            .wrap(Wrap { trim: false });
+        frame.render_widget(overlay, rect);
     }
 }
 
@@ -5866,6 +6093,25 @@ pub fn run_tui(
         }));
     }
 
+    // Background live-server poller (#61): sends channel messages only, so
+    // the render loop stays dirty-driven. The api_key rides inside the
+    // closure and is never emitted into UI state or messages.
+    let server_poll_cfg = server_status::PollerConfig {
+        base_url: cfg.model.base_url.clone(),
+        api_key: cfg.model.api_key.clone(),
+        interval: Duration::from_secs(cfg.server_status.poll_interval_secs.max(1)),
+        timeout: Duration::from_secs(cfg.server_status.request_timeout_secs.max(1)),
+    };
+    {
+        let poll_cfg = server_poll_cfg.clone();
+        let poll_tx = ev_tx.clone();
+        thread::spawn(move || {
+            server_status::run_poll_loop(poll_cfg, move |upd| {
+                poll_tx.send(WorkerMsg::ServerStatus(upd)).is_ok()
+            });
+        });
+    }
+    let worker_server_poll = server_poll_cfg.clone();
     let worker_active_model = Arc::clone(&info.active_model);
     let worker_retry = cfg.agent.retry.clone();
     let worker_ev_tx = ev_tx.clone();
@@ -6004,6 +6250,15 @@ pub fn run_tui(
                 }
                 UiCmd::Reset => {
                     agent.reset();
+                }
+                UiCmd::RefreshServerStatus => {
+                    let tx = worker_ev_tx.clone();
+                    let scfg = worker_server_poll.clone();
+                    thread::spawn(move || {
+                        server_status::poll_round(&scfg, &mut |upd| {
+                            let _ = tx.send(WorkerMsg::ServerStatus(upd));
+                        });
+                    });
                 }
                 UiCmd::Quit => break,
             }
@@ -6226,6 +6481,22 @@ pub fn run_tui(
                         *note = msg;
                     }
                 }
+                WorkerMsg::ServerStatus(update) => match update {
+                    server_status::ServerUpdate::Slots(res) => {
+                        server_status::apply_update(
+                            &mut state.slots_snapshot,
+                            &mut state.slots_issue,
+                            res,
+                        );
+                    }
+                    server_status::ServerUpdate::Metrics(res) => {
+                        server_status::apply_update(
+                            &mut state.metrics_snapshot,
+                            &mut state.metrics_issue,
+                            res,
+                        );
+                    }
+                },
             }
         }
         if state.busy && last_draw.elapsed() >= Duration::from_millis(33) {
@@ -6748,7 +7019,7 @@ fn handle_key(
             if let Some(sc) = parse_slash(trimmed) {
                 match sc {
                     SlashCmd::Help => state.entries.push(Entry::Notice(
-                        "Commands: /help (or F12), F1–F5 / Alt+1–5 / /tab <chat|cpp|agents|history|options>, /history [session], /provider [list|add <name> <url> [model] [key|$ENV]|use <name|default>|remove <name>], /model [name], /web [port], /retry, /interrupt, /turns [n], /mcp, /<server> [tool] [--help], /desktop [status|watch|snapshot], /doctor, /status, /context, /tools [name], /effort [level], /confirm, /compact, /plan [show|clear|<text>], /rebase [note], /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|sable|slate|amber|mint|graphite|paper] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /verbose [off|normal|on], /log [off|error|warn|info|debug|full], /clear (/new), /quit"
+                        "Commands: /help (or F12), F1–F5 / Alt+1–5 / /tab <chat|cpp|agents|history|options>, /history [session], /provider [list|add <name> <url> [model] [key|$ENV]|use <name|default>|remove <name>], /model [name], /web [port], /retry, /interrupt, /turns [n], /mcp, /<server> [tool] [--help], /desktop [status|watch|snapshot], /doctor, /status, /context, /tools [name], /effort [level], /confirm, /compact, /plan [show|clear|<text>], /rebase [note], /skills [q], /cron [list|pause|resume|remove <id>], /gateway [devices|pair <name>|revoke <id>], /sessions, /resume <id>, /learn, /pin <note>, /sidebar (Ctrl+B), /skin [neural|sable|slate|amber|mint|graphite|paper] (Ctrl+L), /maze <q>, /copy, /save <path>, /reasoning (Ctrl+R), /verbose [off|normal|on], /log [off|error|warn|info|debug|full], /clear (/new), /slots, /metrics, /quit"
                             .to_owned(),
                     )),
                     SlashCmd::History(target) => {
@@ -7462,6 +7733,14 @@ fn handle_key(
                         if state.maze_ready { "ok" } else { "off" },
                         if state.desktop_ready { "ready" } else { "off" },
                     ))),
+                    SlashCmd::Slots => {
+                        state.active_modal = Some(ActiveModal::Slots);
+                        let _ = cmd_tx.send(UiCmd::RefreshServerStatus);
+                    }
+                    SlashCmd::Metrics => {
+                        state.active_modal = Some(ActiveModal::Metrics);
+                        let _ = cmd_tx.send(UiCmd::RefreshServerStatus);
+                    }
                     SlashCmd::Sidebar => {
                         let cur = state.sidebar_visible(term_width);
                         state.sidebar_override = Some(!cur);
@@ -7970,6 +8249,10 @@ fn handle_modal_key(
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     match &mut modal {
+        ActiveModal::Slots | ActiveModal::Metrics => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {}
+            _ => state.active_modal = Some(modal),
+        },
         ActiveModal::ProviderPicker { selected, note } => {
             let total = state.provider_store.providers.len() + 1;
             match key.code {
@@ -8520,6 +8803,8 @@ mod tests {
     #[test]
     fn parses_known_slash_commands() {
         assert_eq!(parse_slash("/help"), Some(SlashCmd::Help));
+        assert_eq!(parse_slash("/slots"), Some(SlashCmd::Slots));
+        assert_eq!(parse_slash("/metrics"), Some(SlashCmd::Metrics));
         assert_eq!(parse_slash("/status"), Some(SlashCmd::Status));
         assert_eq!(parse_slash("/sidebar"), Some(SlashCmd::Sidebar));
         assert_eq!(parse_slash("/learn"), Some(SlashCmd::Learn(None)));
