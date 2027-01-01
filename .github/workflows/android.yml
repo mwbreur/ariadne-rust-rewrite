@@ -84,7 +84,7 @@ jobs:
           unzip -l "${APK}" | grep "lib/arm64-v8a/libariadne.so"
           ls -lh "${APK}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ariadne-android-arm64-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
