@@ -674,12 +674,26 @@ fn make_delegate_tool(
             if let Some(arr) = args.get("tasks").and_then(Value::as_array)
                 && !arr.is_empty()
             {
-                let mut specs = Vec::with_capacity(arr.len().min(6));
-                for item in arr.iter().take(6) {
+                // Issue #60 (batch contract): never silently drop requested
+                // tasks. The schema caps batches at 6 parallel lanes, so an
+                // oversized batch is an explicit error the caller can split,
+                // not a partial run reported as complete.
+                if arr.len() > 6 {
+                    return Err(format!(
+                        "'tasks' has {} items; at most 6 parallel subagents per delegate_task call — split the batch",
+                        arr.len()
+                    ));
+                }
+                let mut specs = Vec::with_capacity(arr.len());
+                for item in arr.iter() {
                     let g = item
                         .get("goal")
                         .and_then(Value::as_str)
-                        .ok_or_else(|| "each item in 'tasks' must have string 'goal'".to_owned())?;
+                        .map(str::trim)
+                        .filter(|g| !g.is_empty())
+                        .ok_or_else(|| {
+                            "each item in 'tasks' must have non-empty string 'goal'".to_owned()
+                        })?;
                     let extra = item.get("context").and_then(Value::as_str).unwrap_or("");
                     let max_it = item
                         .get("max_iterations")
@@ -734,7 +748,11 @@ fn make_delegate_tool(
             let goal = args
                 .get("goal")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "missing string 'goal' or non-empty 'tasks' array".to_owned())?;
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+                .ok_or_else(|| {
+                    "missing non-empty string 'goal' or non-empty 'tasks' array".to_owned()
+                })?;
             let extra = args.get("context").and_then(Value::as_str).unwrap_or("");
             let max_iterations = args
                 .get("max_iterations")
@@ -1868,6 +1886,30 @@ mod tests {
         }
 
         let _ = server.join();
+    }
+
+    #[test]
+    fn delegate_task_rejects_oversized_batch_and_empty_goals() {
+        // Issue #60: oversized batches must error, not silently drop tasks.
+        let cfg = Config::default();
+        let entry = make_delegate_tool(
+            cfg.clone(),
+            Arc::new(Mutex::new(cfg.model.clone())),
+            Arc::new(ToolRegistry::new()),
+            Arc::new(AtomicBool::new(false)),
+            new_subagent_store(),
+        );
+        let handler = entry.handler.expect("delegate handler");
+
+        let oversized = json!({
+            "tasks": (0..7).map(|i| json!({ "goal": format!("lane {i}") })).collect::<Vec<_>>()
+        });
+        let err = handler(&oversized).expect_err("7 tasks must be rejected, not truncated");
+        assert!(err.contains("at most 6"), "unexpected error: {err}");
+
+        assert!(handler(&json!({ "goal": "   " })).is_err());
+        assert!(handler(&json!({ "tasks": [{ "goal": "" }] })).is_err());
+        assert!(handler(&json!({ "tasks": [{ "context": "no goal" }] })).is_err());
     }
 
     #[test]
