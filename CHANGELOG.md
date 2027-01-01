@@ -7,8 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added (#59)
+- **Cron execution pipeline (RC-0.3.0 parity)**: the scheduler now executes due jobs through the full upstream contract instead of only recording CRUD state.
+  - **Provider routing**: per-job `provider` selection reuses the interactive policy (global defaults < active profile < `job.provider` < `job.model`/`job.base_url`); unknown providers fail with a distinct recorded error.
+  - **Pre-run scripts** (`ariadne-cron::script`): confined to the scripts directory (traversal/symlink escapes rejected), argv-exact spawn, 1 MiB/stream output bound, process-group cancellation on timeout; a failing or timed-out script gates the model run and is recorded distinctly.
+  - **Prompt composition** (`ariadne-cron::prompt`): cron hint, script output, configured skill bodies, then the verbatim instruction; missing skills are flagged in the audit, never silently dropped.
+  - **`[SILENT]` suppression**: an exact `[SILENT]` reply suppresses the user-facing session record while the output file, job state, and learning ledger keep the run auditable.
+  - **Tick/turn arbitration**: cross-process `TickLock` makes a contended tick a no-op (jobs stay due); serve-mode interactive turns claim an in-process gate so scheduled runs never interleave on a single-sequence endpoint; two-phase `begin_run`/`record_result` bookkeeping survives mid-run crashes.
+  - **Per-job watchdog**: worker-thread execution bounded by `timeout_seconds` (per job or new `cron.timeout_seconds`, default 600s) with an interrupt flag and grace window; timed-out runs are recorded with a distinct `[cron watchdog]` result. New `cron.*` config: `scripts_dir`, `timeout_seconds`, `script_timeout_seconds`, `tick_seconds` (ticker cadence, default 30s).
+- **Tests**: gate parking, tick-lock no-op, watchdog timeout, script gating, prompt composition with skills, provider routing, and silent-suppression coverage in `ariadne-tui`; confinement/execution tests in `ariadne-cron::script`.
+
 ### Added (#60)
 - **Bounded two-hop batch sub-agent delegation**: `delegate_task` now grows a real delegation tree instead of a single non-nesting hop — `delegation` config section (`enabled`, `max_batch=32`, `max_depth=2`, `max_concurrent=4`, `call_timeout_secs`), a LaneGate counting semaphore bounding concurrent lanes, a per-tree watchdog that copies the root interrupt down and enforces the call deadline, stable task-order batch results that keep successful lanes when one fails, parent tool gate + tripwire re-applied at every hop (no laundering through grandchildren), hard depth ceiling with explicit refusal, and full thread joins so no workers outlive a call. Result JSON carries status, summary, duration, API-call, tool-call and token accounting per task.
+
+### Added (#61)
+- **Live server slots & metrics monitoring panel**: the TUI polls the inference server's `/slots` and `/metrics` endpoints in the background (`server_status` config: `poll_interval_secs`, `request_timeout_secs`) and shows live slot occupancy plus key metrics in a side panel; data older than twice the poll interval is marked stale, and every probe is deadline-bound so a wedged server can never stall the UI. 14 dedicated `server_status` tests cover parsing, staleness horizons and timeout handling.
 
 ## [1.7.5] - 2026-12-30
 

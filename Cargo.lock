@@ -68,6 +68,7 @@ name = "ariadne-cron"
 version = "1.7.5"
 dependencies = [
  "fs2",
+ "libc",
  "serde",
  "serde_json",
  "thiserror 2.0.30",
