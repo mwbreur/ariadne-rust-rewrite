@@ -1,6 +1,6 @@
 # Ariadne Ecosystem — Production Readiness Roadmap
 
-**Status:** Proposed programme; work is not complete until linked implementation and verification evidence exists.  
+**Status:** Active tracker (updated 2027-01-01). Ariadne-side Phase 2 anchor has landed: the versioned, secret-free stack manifest (#67) merged via PR #98. Dependency-vulnerability detection landed on the Ariadne side (weekly Dependabot + notify-only cargo-audit, #73). Artifact checksum verification is documented (#77); signing/SBOM deferred. Remaining phases and cross-component evidence are still pending; nothing is complete until its linked implementation and verification evidence exists.  
 **Coordinator:** Ariadne Rust Rewrite (mwbreur/ariadne-rust-rewrite)  
 **Participating components:** Ariadne, Limbo, Realtime Atlas, and the MazeMaker integration boundary.  
 **Approach:** dependency-ordered phases with measurable exit gates; no calendar promises until scope and capacity are agreed.
@@ -39,14 +39,14 @@ Deliver a modular local-AI platform that is reliable, secure, observable, diagno
 - [ ] Document trust boundaries and data-flow for Ariadne, Limbo, Atlas and MazeMaker.
 - [ ] Make remote access and telemetry sharing explicit opt-ins; no LAN scanning or cloud dependency by default.
 - [ ] Add security regression tests for secret leakage, unsafe binds, unauthorized access and malformed/untrusted telemetry.
-- [ ] Define a dependency vulnerability response and disclosure process.
+- [ ] Define a dependency vulnerability response and disclosure process. *(Ariadne-side detection landed 2027-01-01: weekly Dependabot + notify-only cargo-audit workflow, #73; the written response/disclosure procedure is still open.)*
 
 **Exit gate:** privacy/security tests pass; defaults and operator-visible data flows are documented; no sensitive content is exposed by diagnostics.
 
 ### Phase 2 — Stable integration contracts and identity
 
 - [ ] Define a versioned, schema-validated telemetry contract and capability negotiation.
-- [ ] Define Ariadne's read-only, secret-free stack manifest (schema/build version, stack identity, endpoint roles, endpoint/process generation identity, capabilities, readiness, optionality and metric scope).
+- [x] Define Ariadne's read-only, secret-free stack manifest (schema/build version, stack identity, endpoint roles, endpoint/process generation identity, capabilities, readiness, optionality and metric scope). *(Implemented: #67 closed, merged via PR #98 — `ariadne stack` manifest with secret redaction; Atlas-side consumption still pending.)*
 - [ ] Define metric scope explicitly: endpoint, process or host. Specify units, timestamps, staleness and aggregation semantics.
 - [ ] Define stable health/readiness and compatibility behavior, including unknown fields and unsupported schema versions.
 - [ ] Provide golden fixtures and current/previous-version compatibility tests.
@@ -86,7 +86,7 @@ Deliver a modular local-AI platform that is reliable, secure, observable, diagno
 
 - [ ] Add pre-upgrade compatibility and configuration checks.
 - [ ] Back up configuration and state before migrations; define migration rollback/forward-recovery behavior.
-- [ ] Verify artifacts with checksums and publish provenance/SBOM where practical.
+- [ ] Verify artifacts with checksums and publish provenance/SBOM where practical. *(Ariadne side: SHA-256 checksums verified and documented, signing deferred to a future release with recorded rationale — #77/SETUP.md §8; SBOM still open.)*
 - [ ] Run post-upgrade health and smoke checks; provide a documented safe rollback path.
 - [ ] Test interrupted upgrades, failed migrations, incompatible component combinations and recovery after partial failure.
 - [ ] Publish a tested compatibility matrix and reproducible release/install instructions.
@@ -126,7 +126,7 @@ A roadmap item is complete only when:
 
 ## Current tracked entry points
 
-- Ariadne: [#67 — versioned, secret-free stack manifest](https://github.com/mwbreur/ariadne-rust-rewrite/issues/67)
+- Ariadne: [#67 — versioned, secret-free stack manifest](https://github.com/mwbreur/ariadne-rust-rewrite/issues/67) — **closed**, implemented via [PR #98](https://github.com/mwbreur/ariadne-rust-rewrite/pull/98). Also landed on the Ariadne side: dependency scanning (#73), first-run guidance (#76), release-trust documentation (#77).
 - Realtime Atlas: [#12 — versioned telemetry contract](https://github.com/mwbreur/realtime-atlas/issues/12), [#19 — liveness/readiness diagnostics](https://github.com/mwbreur/realtime-atlas/issues/19), [#27 — multiple configured endpoints](https://github.com/mwbreur/realtime-atlas/issues/27), [PR #26 — request correlation](https://github.com/mwbreur/realtime-atlas/pull/26)
 - Limbo: [#9 — NVFP4 correctness across real GPU architectures](https://github.com/mwbreur/Limbo/issues/9) remains a hardware-validation item; it is not an ecosystem telemetry implementation issue.
 

@@ -44,6 +44,8 @@ pub struct Config {
     pub execution: ExecutionConfig,
     /// Bounded two-hop sub-agent delegation limits (#60).
     pub delegation: DelegationConfig,
+    /// Live server slots & metrics monitoring cadence (#61).
+    pub server_status: ServerStatusConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -839,6 +841,30 @@ impl Default for DelegationConfig {
     }
 }
 
+/// Live server slots & metrics monitoring knobs (issue #61, RC-0.3.0 parity).
+/// The TUI polls the inference server's `/slots` and `/metrics` endpoints in
+/// the background; `poll_interval_secs` sets the cadence and doubles as the
+/// staleness horizon (data older than 2x the interval is marked stale), while
+/// `request_timeout_secs` bounds every individual HTTP probe so a wedged
+/// server can never stall the poller or the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerStatusConfig {
+    /// Seconds between background poll rounds (both endpoints, one round).
+    pub poll_interval_secs: u64,
+    /// Per-request deadline applied to every slots/metrics probe.
+    pub request_timeout_secs: u64,
+}
+
+impl Default for ServerStatusConfig {
+    fn default() -> Self {
+        Self {
+            poll_interval_secs: 5,
+            request_timeout_secs: 5,
+        }
+    }
+}
+
 const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "model",
     "agent",
@@ -862,6 +888,7 @@ const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "approvals",
     "execution",
     "delegation",
+    "server_status",
 ];
 
 impl Config {
@@ -1113,6 +1140,20 @@ desktop:
         assert!(cfg.memory.auto_recall);
         assert!(cfg.memory.auto_soak);
         assert!(cfg.learn.enabled && cfg.learn.shared);
+    }
+
+    #[test]
+    fn parses_server_status_config_with_defaults() {
+        let cfg = Config::from_yaml_str("server_status:\n  poll_interval_secs: 7\n").unwrap();
+        assert_eq!(cfg.server_status.poll_interval_secs, 7);
+        assert_eq!(cfg.server_status.request_timeout_secs, 5);
+        assert!(Config::default().server_status.eq(&Default::default()));
+        assert!(
+            Config::unknown_top_level_keys("server_status:\n  poll_interval_secs: 7\n")
+                .unwrap()
+                .is_empty(),
+            "server_status must be a known top-level key"
+        );
     }
 
     #[test]
