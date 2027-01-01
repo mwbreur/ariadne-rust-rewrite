@@ -2074,6 +2074,9 @@ pub fn run_due_cron_jobs(home: &AriadneHome, cfg: &Config) -> Result<usize, Stri
         let finished_unix = ariadne_cron::now_unix();
         let session = ariadne_core::Session {
             id: format!("cron-{}-{finished_unix}", job.id),
+            // Empty key on purpose: save_session backfills a stable dd-... key so every
+            // cron run's transcript is resolvable by `/resume <key>` too.
+            session_key: String::new(),
             created_unix: now,
             updated_unix: finished_unix,
             model: job_cfg.model.name.clone(),
@@ -2462,9 +2465,15 @@ mod tests {
         let sess_file = std::fs::read_dir(home.sessions())
             .unwrap()
             .filter_map(Result::ok)
-            .next()
-            .expect("cron session record should exist")
-            .path();
+            // Skip the keyed index (session-keys.json) and any tmp files: we want
+            // the cron run's own session record.
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("cron-") && n.ends_with(".json"))
+            })
+            .expect("cron session record should exist");
         assert!(std::fs::read_to_string(sess_file).unwrap().contains("[cron] hung"));
 
         let _ = std::fs::remove_dir_all(&root);

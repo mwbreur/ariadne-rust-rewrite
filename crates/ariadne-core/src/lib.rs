@@ -19,8 +19,8 @@ pub use config::{
     ToolsConfig, WebPolicyConfig, expand_tilde, is_loopback_host,
 };
 pub use history::{
-    HistoryField, HistoryIndex, HistoryLoadOptions, HistoryStep, SessionHistory,
-    load_session_history, load_session_history_with_sessions,
+    HistoryField, HistoryIndex, HistoryLoadOptions, HistoryStep, ResumeOutcome, SessionHistory,
+    build_resume_summary, load_session_history, load_session_history_with_sessions, resume_session,
 };
 pub use home::AriadneHome;
 pub use logbook::{LogLevel, Logbook};
@@ -29,6 +29,7 @@ pub use message::{
 };
 pub use providers::{ProviderProfile, ProviderStore, builtin_provider_presets};
 pub use session::{
-    Session, SessionSummary, derive_title, list_sessions, load_session, new_session_id, now_unix,
+    Session, SessionKeyEntry, SessionKeyIndex, SessionSummary, derive_title, find_session_by_key,
+    list_sessions, load_key_index, load_session, new_session_id, new_session_key, now_unix,
     save_session, validate_session_id,
 };

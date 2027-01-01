@@ -10,8 +10,8 @@ use std::path::PathBuf;
 
 use ariadne_agent::fetch_models_list;
 use ariadne_core::{
-    AriadneHome, Config, Logbook, ProviderProfile, ProviderStore, builtin_provider_presets,
-    list_sessions, load_session,
+    AriadneHome, Config, Logbook, ProviderProfile, ProviderStore, Session, builtin_provider_presets,
+    list_sessions,
 };
 use ariadne_cron::JobStore;
 use ariadne_desktop::{MAX_BINARY_BYTES, MAX_METADATA_BYTES, PROTOCOL_VERSION, default_socket_path};
@@ -1291,6 +1291,23 @@ fn print_provider(home: &AriadneHome, cfg: &Config, subargs: &[String]) -> i32 {
     }
 }
 
+/// --resume ID resolution (#63): keyed/local session files first, then the local
+/// harness.jsonl transcript as a resume summary — so a session killed mid-first-turn
+/// (before any snapshot was written) still resumes offline instead of erroring out.
+fn resume_into_session(home: &AriadneHome, id: &str) -> Session {
+    match ariadne_core::resume_session(
+        &home.sessions(),
+        &home.logs().join("harness.jsonl"),
+        id,
+    ) {
+        Ok(ariadne_core::ResumeOutcome::Saved { session, .. }) | Ok(ariadne_core::ResumeOutcome::HistorySummary { session }) => session,
+        Err(e) => {
+            eprintln!("ariadne: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
     let (ov, cmd) = parse_args();
     let home_root = ov.home.clone().unwrap_or_else(AriadneHome::default_home);
@@ -1356,13 +1373,7 @@ fn main() {
         }
         Command::Tui => {
             let cfg = load_config(&home, &ov);
-            let resumed = ov.resume.as_deref().map(|id| match load_session(&home.sessions(), id) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("ariadne: {e}");
-                    std::process::exit(1);
-                }
-            });
+            let resumed = ov.resume.as_deref().map(|id| resume_into_session(&home, id));
             tui::run_tui(&home, &cfg, resumed, ov.confirm)
         }
         Command::Default => {
@@ -1379,13 +1390,7 @@ fn main() {
                     headless::run_headless(&home, &cfg, prompt.trim())
                 }
             } else {
-                let resumed = ov.resume.as_deref().map(|id| match load_session(&home.sessions(), id) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        eprintln!("ariadne: {e}");
-                        std::process::exit(1);
-                    }
-                });
+                let resumed = ov.resume.as_deref().map(|id| resume_into_session(&home, id));
                 tui::run_tui(&home, &cfg, resumed, ov.confirm)
             }
         }

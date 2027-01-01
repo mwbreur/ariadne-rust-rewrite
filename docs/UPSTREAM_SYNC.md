@@ -42,6 +42,11 @@ Keeps the Rust rewrite aligned with the C++ reference. Local mirror: `/home/mich
    #88 ports the rest of `f213e3e`/`63cb367` next and a port-then-remove cycle would churn the
    same lines twice. The replay-cut default holds: cut reasoning rides as `reasoning_content: ""`.
 2. **`ae07a23` (#63)** predates the baseline — no drift; port as cited.
+   **Resolution (wave 10, branch `feat/session-resume`):** landed as cited, with one documented
+   deviation: upstream's final MazeMaker-label resume fallback is replaced by reconstruction from
+   the local `harness.jsonl` transcript, because the Rust MCP memory client exposes no
+   label-prefix lookup. Keyed index → session files → harness.jsonl covers every resumable case
+   offline; the maze path would only add sessions that were never persisted locally anyway.
 3. **Desktop chain (#64)**: `43bbd5a → 62b7b5a → d7a86a3 → 9d90693` are all pre-baseline and cited
    by the issue; `686bac7` is the only post-baseline desktop commit and is tracked above.
 

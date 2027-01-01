@@ -1370,8 +1370,14 @@ impl TuiState {
     }
 
     fn persist_transcript(&self, messages: Vec<Message>) {
+        // Reuse the persisted session's dd-... key across rewrites so repeated turns do
+        // not orphan stale index entries; empty on first save (save_session backfills).
+        let prior_key = load_session(&self.sessions_dir, &self.session_id)
+            .map(|s| s.session_key)
+            .unwrap_or_default();
         let session = Session {
             id: self.session_id.clone(),
+            session_key: prior_key,
             created_unix: self.session_created,
             updated_unix: now_unix(),
             model: self.model.clone(),
@@ -7558,8 +7564,15 @@ fn handle_key(
                         if state.busy {
                             interrupt.store(true, Ordering::SeqCst);
                         }
-                        match load_session(&state.sessions_dir, &id) {
-                            Ok(s) => {
+                        // #63: keyed/local files first, harness.jsonl transcript as the
+                        // offline fallback — sessions killed before any snapshot still resume.
+                        match ariadne_core::resume_session(
+                            &state.sessions_dir,
+                            &state.home.logs().join("harness.jsonl"),
+                            &id,
+                        ) {
+                            Ok(ariadne_core::ResumeOutcome::Saved { session: s, .. })
+                            | Ok(ariadne_core::ResumeOutcome::HistorySummary { session: s }) => {
                                 state.session_id = s.id.clone();
                                 state.session_created = s.created_unix;
                                 state.entries.clear();
