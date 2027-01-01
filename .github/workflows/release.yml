@@ -27,7 +27,7 @@ jobs:
             artifact: ariadne-windows-x86_64.exe
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -55,7 +55,7 @@ jobs:
           cp "${{ matrix.bin }}" "${OUT}"
           echo "Staged ${OUT}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: dist/ariadne-*
@@ -64,13 +64,13 @@ jobs:
     name: ariadne-android-arm64
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 17
@@ -129,7 +129,7 @@ jobs:
           cp target/aarch64-linux-android/release/ariadne "dist/ariadne-${VER}-android-arm64"
           ls -lh dist/ariadne-*
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ariadne-android-arm64
           path: dist/ariadne-*

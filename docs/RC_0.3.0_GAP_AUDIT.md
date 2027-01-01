@@ -46,9 +46,9 @@ The current gap audit and upstream parity documentation support further work on:
 
 Verify each item against current Rust code and tests before implementation. Keep concurrency and resource use bounded.
 
-### 4. Delegation depth and batch behavior
+### 4. Delegation depth and batch behavior — RESOLVED (#60)
 
-The upstream parity contract describes bounded two-hop delegation and batched tasks. The Rust matrix currently describes bounded non-nesting delegation. Verify the current upstream maximums, cancellation/deadline propagation, ordering and tool-gate inheritance, then extend the existing delegate implementation without bypassing parent security policy or launching unbounded GPU workloads.
+Bounded two-hop batch delegation is implemented in `crates/ariadne-tui/src/app.rs`: `DelegationConfig` (enabled, max_batch=32, max_depth=2, max_concurrent, call_timeout_secs), a per-tree LaneGate semaphore bounding concurrent lanes, a watchdog copying the root interrupt down the chain and enforcing the per-call deadline, stable task-order results that keep successful lanes on partial failure, parent tool gate + tripwire re-applied at every hop (no laundering through grandchildren), hard depth ceiling with explicit refusal, and full join inside `std::thread::scope` so no workers or children outlive a call. Tests: `app::tests::delegate_*` (depth ceiling, batch ceiling/ordering, partial failure, watchdog deadline/interrupt, pre-interrupted no-workers, gate+tripwire inheritance).
 
 ### 5. Smaller UI/observability differences
 

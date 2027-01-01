@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Per-job watchdog**: worker-thread execution bounded by `timeout_seconds` (per job or new `cron.timeout_seconds`, default 600s) with an interrupt flag and grace window; timed-out runs are recorded with a distinct `[cron watchdog]` result. New `cron.*` config: `scripts_dir`, `timeout_seconds`, `script_timeout_seconds`, `tick_seconds` (ticker cadence, default 30s).
 - **Tests**: gate parking, tick-lock no-op, watchdog timeout, script gating, prompt composition with skills, provider routing, and silent-suppression coverage in `ariadne-tui`; confinement/execution tests in `ariadne-cron::script`.
 
+### Added (#60)
+- **Bounded two-hop batch sub-agent delegation**: `delegate_task` now grows a real delegation tree instead of a single non-nesting hop — `delegation` config section (`enabled`, `max_batch=32`, `max_depth=2`, `max_concurrent=4`, `call_timeout_secs`), a LaneGate counting semaphore bounding concurrent lanes, a per-tree watchdog that copies the root interrupt down and enforces the call deadline, stable task-order batch results that keep successful lanes when one fails, parent tool gate + tripwire re-applied at every hop (no laundering through grandchildren), hard depth ceiling with explicit refusal, and full thread joins so no workers outlive a call. Result JSON carries status, summary, duration, API-call, tool-call and token accounting per task.
+
 ## [1.7.5] - 2026-12-30
 
 ### Fixed (#57)

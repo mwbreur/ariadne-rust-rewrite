@@ -2,8 +2,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use ariadne_agent::{
@@ -488,7 +488,13 @@ fn run_one_subagent(
         }
     };
 
-    let sys = "You are a focused Ariadne subagent. Complete the assigned goal using tools and return a concise, verified summary. You cannot spawn further subagents.";
+    // Descendants below the depth ceiling keep their own `delegate_task` (#60);
+    // children at the ceiling get the non-nesting prompt as before.
+    let sys = if child_registry.get("delegate_task").is_some() {
+        "You are a focused Ariadne subagent. Complete the assigned goal using tools and return a concise, verified summary. You may delegate bounded subtasks via delegate_task; delegation stops at the depth ceiling."
+    } else {
+        "You are a focused Ariadne subagent. Complete the assigned goal using tools and return a concise, verified summary. You cannot spawn further subagents."
+    };
     let opts = AgentOptions {
         max_iterations,
         vision: cfg.model.vision,
@@ -514,6 +520,9 @@ fn run_one_subagent(
     let mut iterations = 0usize;
     let mut last_err = None;
     let mut in_reasoning = false;
+    let mut tool_calls = 0usize;
+    let mut tokens_prompt = 0u64;
+    let mut tokens_completion = 0u64;
     let outcome = child.run_subagent(&prompt, &mut |ev| match ev {
         AgentEvent::TurnStarted { iteration } => {
             iterations = iteration;
@@ -538,6 +547,10 @@ fn run_one_subagent(
                 append_subagent_output(tile, &chunk);
             });
         }
+        AgentEvent::Metrics(m) => {
+            tokens_prompt += m.prompt_tokens;
+            tokens_completion += m.completion_tokens;
+        }
         AgentEvent::ToolCallStarted { name } => {
             update(&|tile| {
                 tile.current_tool = Some(name.clone());
@@ -545,6 +558,7 @@ fn run_one_subagent(
         }
         AgentEvent::ToolCall { name, arguments, .. } => {
             in_reasoning = false;
+            tool_calls += 1;
             let preview = compact_tool_arg_preview(&arguments);
             let action = if preview.is_empty() {
                 format!("▸ {name}")
@@ -633,22 +647,61 @@ fn run_one_subagent(
         "ok": outcome == RunOutcome::Finished,
         "status": status_str,
         "iterations": iterations,
+        "api_calls": iterations,
+        "tool_calls": tool_calls,
+        "tokens": {
+            "prompt": tokens_prompt,
+            "completion": tokens_completion,
+        },
+        "duration_seconds": (finished_ms as f64) / 1000.0,
         "summary": final_summary,
         "error": last_err,
     }))
 }
 
-fn make_delegate_tool(
-    cfg: Config,
-    active_model: SharedModelConfig,
-    child_registry: Arc<ToolRegistry>,
-    parent_interrupt: Arc<AtomicBool>,
-    subagents: SubagentStore,
-) -> ToolEntry {
+/// Shared spawn context for the bounded delegation tree (#60). Held by every
+/// `delegate_task` handler so children and grandchildren spawn from the same
+/// tripwire-wrapped, gate-applied toolset and share the root interrupt flag.
+pub struct DelegateSpawnCtx {
+    pub cfg: Config,
+    pub active_model: SharedModelConfig,
+    /// Tripwire-wrapped child toolset shared by every depth.
+    pub base_registry: Arc<ToolRegistry>,
+    /// Parent tool policy (disabled tools + read-only) re-applied at every hop.
+    pub gate: ToolGate,
+    /// Root interrupt flag; per-tree watchdogs copy it down the whole chain.
+    pub interrupt: Arc<AtomicBool>,
+    pub subagents: SubagentStore,
+}
+
+/// Build the tool registry handed to children spawned at `depth` (parent = 0).
+/// Children strictly below `delegation.max_depth` receive their own
+/// `delegate_task` pointing one level deeper; children at the ceiling get no
+/// delegation tool at all — the hard two-hop stop from the upstream contract.
+pub fn child_registry_at_depth(ctx: &Arc<DelegateSpawnCtx>, depth: u32) -> Arc<ToolRegistry> {
+    let mut reg = ToolRegistry::new();
+    for entry in ctx.base_registry.all() {
+        reg.register(entry.clone());
+    }
+    // Re-apply the parent's declarative tool gate at every hop so disabled or
+    // mutating-policy tools can never be laundered through a descendant (#60).
+    reg.apply_gate(&ctx.gate);
+    if ctx.cfg.delegation.enabled && depth < ctx.cfg.delegation.max_depth.max(1) {
+        reg.register(make_delegate_tool(Arc::clone(ctx), depth));
+    }
+    Arc::new(reg)
+}
+
+fn make_delegate_tool(ctx: Arc<DelegateSpawnCtx>, depth: u32) -> ToolEntry {
+    let max_batch = ctx.cfg.delegation.max_batch.max(1);
+    let concurrency = ctx.cfg.delegation.max_concurrent.max(1);
+    let max_depth = ctx.cfg.delegation.max_depth.max(1);
     ToolEntry {
         name: "delegate_task".to_owned(),
         toolset: "delegation".to_owned(),
-        description: "Run one bounded subagent (`goal`) or up to 6 parallel subagents (`tasks` array) on focused subtasks; live tiles appear in the AGENTS tab (shares interrupt flag, cannot nest further)".to_owned(),
+        description: format!(
+            "Run one bounded subagent (`goal`) or a batch of up to {max_batch} parallel subagents (`tasks` array, results come back in task order) on focused subtasks; live tiles appear in the AGENTS tab. At most {concurrency} children decode concurrently; delegation ends {max_depth} levels deep."
+        ),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -657,8 +710,8 @@ fn make_delegate_tool(
                 "max_iterations": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Max turns for child (default 12)"},
                 "tasks": {
                     "type": "array",
-                    "maxItems": 6,
-                    "description": "Optional list of up to 6 subtasks to run in parallel subagent lanes",
+                    "maxItems": max_batch,
+                    "description": format!("Optional list of up to {max_batch} subtasks to run in parallel lanes (bounded by {concurrency} concurrent slots); results come back in task order"),
                     "items": {
                         "type": "object",
                         "properties": {
@@ -672,16 +725,25 @@ fn make_delegate_tool(
             }
         }),
         handler: Some(Arc::new(move |args: &Value| {
+            // Hard depth ceiling: a handler registered at `depth` may only spawn
+            // children at `depth + 1`, and never beyond the configured ceiling.
+            if depth + 1 > max_depth {
+                return Err(format!(
+                    "delegation depth ceiling reached: hop {} of {max_depth}",
+                    depth + 1
+                ));
+            }
+            let child_registry = child_registry_at_depth(&ctx, depth + 1);
             if let Some(arr) = args.get("tasks").and_then(Value::as_array)
                 && !arr.is_empty()
             {
                 // Issue #60 (batch contract): never silently drop requested
-                // tasks. The schema caps batches at 6 parallel lanes, so an
+                // tasks. The schema caps batches at `max_batch` lanes, so an
                 // oversized batch is an explicit error the caller can split,
                 // not a partial run reported as complete.
-                if arr.len() > 6 {
+                if arr.len() > max_batch {
                     return Err(format!(
-                        "'tasks' has {} items; at most 6 parallel subagents per delegate_task call — split the batch",
+                        "'tasks' has {} entries but the batch ceiling is {max_batch}; split the work",
                         arr.len()
                     ));
                 }
@@ -703,47 +765,43 @@ fn make_delegate_tool(
                         .clamp(1, 32) as usize;
                     specs.push((g.to_owned(), extra.to_owned(), max_it));
                 }
-                let mut run_cfg = cfg.clone();
-                run_cfg.model = active_model
+                let mut run_cfg = ctx.cfg.clone();
+                run_cfg.model = ctx
+                    .active_model
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .clone();
-                let results: Vec<Result<Value, String>> = std::thread::scope(|scope| {
-                    let handles: Vec<_> = specs
-                        .iter()
-                        .map(|(g, extra, max_it)| {
-                            let cfg = &run_cfg;
-                            let reg = &child_registry;
-                            let intr = &parent_interrupt;
-                            let store = &subagents;
-                            let max_it = *max_it;
-                            scope.spawn(move || {
-                                run_one_subagent(cfg, reg, intr, store, g, extra, max_it)
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().unwrap_or_else(|_| Err("subagent thread panicked".to_owned())))
-                        .collect()
-                });
+                let results = run_delegation_batch(&run_cfg, &ctx, &child_registry, specs);
                 let mut items = Vec::with_capacity(results.len());
                 let mut all_ok = true;
-                for res in results {
+                for (idx, res) in results.into_iter().enumerate() {
                     match res {
-                        Ok(v) => {
+                        Ok(mut v) => {
                             if v.get("ok").and_then(Value::as_bool) != Some(true) {
                                 all_ok = false;
+                            }
+                            if let Some(obj) = v.as_object_mut() {
+                                obj.insert("task_index".to_owned(), json!(idx));
                             }
                             items.push(v);
                         }
                         Err(e) => {
                             all_ok = false;
-                            items.push(json!({ "ok": false, "status": "failed", "error": e }));
+                            items.push(json!({
+                                "ok": false,
+                                "status": "failed",
+                                "task_index": idx,
+                                "error": e,
+                            }));
                         }
                     }
                 }
-                return Ok(json!({ "ok": all_ok, "tasks": items }).to_string());
+                return Ok(json!({
+                    "ok": all_ok,
+                    "count": items.len(),
+                    "tasks": items,
+                })
+                .to_string());
             }
 
             let goal = args
@@ -761,23 +819,198 @@ fn make_delegate_tool(
                 .unwrap_or(12)
                 .clamp(1, 32) as usize;
 
-            let mut run_cfg = cfg.clone();
-            run_cfg.model = active_model
+            let mut run_cfg = ctx.cfg.clone();
+            run_cfg.model = ctx
+                .active_model
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .clone();
-            let v = run_one_subagent(
+            let results = run_delegation_batch(
                 &run_cfg,
+                &ctx,
                 &child_registry,
-                &parent_interrupt,
-                &subagents,
-                goal,
-                extra,
-                max_iterations,
-            )?;
-            Ok(v.to_string())
+                vec![(goal.to_owned(), extra.to_owned(), max_iterations)],
+            );
+            match results.into_iter().next() {
+                Some(Ok(v)) => Ok(v.to_string()),
+                Some(Err(e)) => Err(e),
+                None => Err("delegation produced no result".to_owned()),
+            }
         })),
     }
+}
+
+/// Minimal blocking counting semaphore capping concurrent delegation lanes
+/// (issue #60). No async runtime is available in this layer, so Mutex +
+/// Condvar provides RAII permits; any waiting lane may proceed, which is fine
+/// for capacity capping with stable result ordering handled by the caller.
+struct LaneGate {
+    avail: Mutex<usize>,
+    cv: Condvar,
+}
+
+impl LaneGate {
+    fn new(capacity: usize) -> Self {
+        Self {
+            avail: Mutex::new(capacity),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Block until a permit is free; the returned guard releases it on drop.
+    fn acquire(&self) -> LanePermit<'_> {
+        let mut avail = self.avail.lock().unwrap_or_else(|p| p.into_inner());
+        while *avail == 0 {
+            avail = self.cv.wait(avail).unwrap_or_else(|p| p.into_inner());
+        }
+        *avail -= 1;
+        LanePermit { gate: self }
+    }
+}
+
+struct LanePermit<'a> {
+    gate: &'a LaneGate,
+}
+
+impl Drop for LanePermit<'_> {
+    fn drop(&mut self) {
+        let mut avail = self.gate.avail.lock().unwrap_or_else(|p| p.into_inner());
+        *avail += 1;
+        self.gate.cv.notify_one();
+    }
+}
+
+/// Spawn every lane of one delegation call under the configured concurrency
+/// cap, sharing one stop flag propagated from the root interrupt and enforcing
+/// the per-call deadline. Results keep spec order (stable task ordering) and
+/// partial failures never discard successful lanes. Every thread — workers and
+/// watchdog — is joined inside the scope, so interruption cannot leak workers.
+fn run_delegation_batch(
+    cfg: &Config,
+    ctx: &Arc<DelegateSpawnCtx>,
+    child_registry: &Arc<ToolRegistry>,
+    specs: Vec<(String, String, usize)>,
+) -> Vec<Result<Value, String>> {
+    let capacity = cfg.delegation.max_concurrent.max(1);
+    let sem = Arc::new(LaneGate::new(capacity));
+    // Seed the tree stop flag from the root interrupt so an already-interrupted
+    // turn stops every lane immediately instead of waiting for the watchdog.
+    let stop = Arc::new(AtomicBool::new(ctx.interrupt.load(Ordering::SeqCst)));
+    let active = Arc::new(AtomicUsize::new(specs.len()));
+    let deadline = (cfg.delegation.call_timeout_secs > 0)
+        .then(|| Instant::now() + Duration::from_secs(cfg.delegation.call_timeout_secs));
+    std::thread::scope(|scope| {
+        let watchdog = scope.spawn({
+            let parent = &ctx.interrupt;
+            let stop = &stop;
+            let active = &active;
+            move || delegation_watchdog(parent, stop, active, deadline)
+        });
+        let handles: Vec<_> = specs
+            .iter()
+            .enumerate()
+            .map(|(idx, (g, extra, max_it))| {
+                let reg = child_registry;
+                let sem = &sem;
+                let stop = &stop;
+                let active = &active;
+                let store = &ctx.subagents;
+                let (g, extra) = (g.clone(), extra.clone());
+                let max_it = *max_it;
+                scope.spawn(move || {
+                    // Blocking acquire bounds concurrent decoding to the
+                    // configured capacity; surplus lanes wait here instead of
+                    // spawning unbounded work.
+                    let _permit = sem.acquire();
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_one_subagent(cfg, reg, stop, store, &g, &extra, max_it)
+                    }));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    res.unwrap_or_else(|_| Err(format!("subagent lane {idx} panicked")))
+                })
+            })
+            .collect();
+        let results: Vec<Result<Value, String>> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("subagent thread panicked".to_owned())))
+            .collect();
+        let _ = watchdog.join();
+        results
+    })
+}
+
+/// Watchdog for one delegation tree: copies the root interrupt into this tree's
+/// stop flag and enforces the per-call deadline; exits as soon as every worker
+/// lane has reported done. Workers decrement `active` even when they panic, so
+/// the watchdog can never outlive the batch.
+fn delegation_watchdog(
+    parent: &Arc<AtomicBool>,
+    stop: &Arc<AtomicBool>,
+    active: &Arc<AtomicUsize>,
+    deadline: Option<Instant>,
+) {
+    while active.load(Ordering::SeqCst) > 0 {
+        if parent.load(Ordering::SeqCst) {
+            stop.store(true, Ordering::SeqCst);
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            stop.store(true, Ordering::SeqCst);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Wrap one tool entry with the shared tripwire engine: a veto stops the call,
+/// warnings are appended to its result. `None` passes the entry through
+/// unchanged. Applied once to the child toolset so every descendant depth
+/// inherits the same security policy (#60).
+fn wrap_entry_with_tripwire(
+    mut entry: ToolEntry,
+    tripwire: Option<&Arc<Mutex<TripwireEngine>>>,
+) -> ToolEntry {
+    if let Some(tw) = tripwire
+        && let Some(orig) = entry.handler.take()
+    {
+        let tw_c = Arc::clone(tw);
+        let tool_name = entry.name.clone();
+        entry.handler = Some(Arc::new(move |args: &Value| {
+            let args_json = args.to_string();
+            let mut warnings = Vec::new();
+            let mut veto: Option<String> = None;
+            if let Ok(mut guard) = tw_c.lock() {
+                for rule in guard.check_once(&tool_name, &args_json) {
+                    match rule.action {
+                        RuleAction::Veto => {
+                            veto = Some(format!("tripwire veto [{}]: {}", rule.id, rule.message));
+                            break;
+                        }
+                        RuleAction::Warn => {
+                            warnings.push(format!("[tripwire warn: {}] {}", rule.id, rule.message));
+                        }
+                    }
+                }
+            }
+            if let Some(msg) = veto {
+                return Err(msg);
+            }
+            let mut res = orig(args);
+            if !warnings.is_empty() {
+                let note = warnings.join("\n");
+                match &mut res {
+                    Ok(out) => {
+                        out.push('\n');
+                        out.push_str(&note);
+                    }
+                    Err(err) => {
+                        err.push('\n');
+                        err.push_str(&note);
+                    }
+                }
+            }
+            res
+        }));
+    }
+    entry
 }
 
 fn todo_snapshot_json(items: &[TodoItem]) -> Value {
@@ -1257,65 +1490,35 @@ pub fn build_agent_with_interrupt(
         None
     };
 
-    // Parent gets delegate_task; children get child_registry (no nesting).
-    let mut parent_reg = ToolRegistry::new();
+    // Wrap every child tool with the tripwire engine once. The wrapped toolset
+    // is inherited by children AND grandchildren (#60), so a vetoed or warned
+    // call cannot be laundered through a descendant. The parent's declarative
+    // tool gate travels inside the spawn context and is re-applied at every
+    // hop, so disabled/read-only policy holds for the whole tree. The parent
+    // registry mirrors it and adds `delegate_task` at depth 0 when enabled.
+    let mut children_base = ToolRegistry::new();
     for entry in child_registry.all() {
-        let mut wrapped = entry.clone();
-        if let Some(ref tw) = tripwire
-            && let Some(orig) = wrapped.handler.take()
-        {
-            let tw_c = Arc::clone(tw);
-            let tool_name = wrapped.name.clone();
-            wrapped.handler = Some(Arc::new(move |args: &Value| {
-                let args_json = args.to_string();
-                let mut warnings = Vec::new();
-                let mut veto: Option<String> = None;
-                if let Ok(mut guard) = tw_c.lock() {
-                    for rule in guard.check_once(&tool_name, &args_json) {
-                        match rule.action {
-                            RuleAction::Veto => {
-                                veto = Some(format!("tripwire veto [{}]: {}", rule.id, rule.message));
-                                break;
-                            }
-                            RuleAction::Warn => {
-                                warnings.push(format!("[tripwire warn: {}] {}", rule.id, rule.message));
-                            }
-                        }
-                    }
-                }
-                if let Some(msg) = veto {
-                    return Err(msg);
-                }
-                let mut res = orig(args);
-                if !warnings.is_empty() {
-                    let note = warnings.join("\n");
-                    match &mut res {
-                        Ok(out) => {
-                            out.push('\n');
-                            out.push_str(&note);
-                        }
-                        Err(err) => {
-                            err.push('\n');
-                            err.push_str(&note);
-                        }
-                    }
-                }
-                res
-            }));
-        }
-        parent_reg.register(wrapped);
+        children_base.register(wrap_entry_with_tripwire(entry.clone(), tripwire.as_ref()));
     }
-    parent_reg.register(make_delegate_tool(
-        cfg.clone(),
-        Arc::clone(&info.active_model),
-        child_registry,
-        Arc::clone(&interrupt),
-        Arc::clone(&info.subagents),
-    ));
     let gate = ToolGate {
         disabled: cfg.tools.disabled.iter().cloned().collect(),
         read_only: cfg.tools.read_only,
     };
+    let spawn_ctx = Arc::new(DelegateSpawnCtx {
+        cfg: cfg.clone(),
+        active_model: Arc::clone(&info.active_model),
+        base_registry: Arc::new(children_base),
+        gate: gate.clone(),
+        interrupt: Arc::clone(&interrupt),
+        subagents: Arc::clone(&info.subagents),
+    });
+    let mut parent_reg = ToolRegistry::new();
+    for entry in spawn_ctx.base_registry.all() {
+        parent_reg.register(entry.clone());
+    }
+    if cfg.delegation.enabled {
+        parent_reg.register(make_delegate_tool(Arc::clone(&spawn_ctx), 0));
+    }
     parent_reg.apply_gate(&gate);
 
     let llm = OpenAiClient::new(
@@ -2613,13 +2816,15 @@ mod tests {
         let mut cfg = Config::default();
         cfg.model.base_url = format!("http://{addr}/v1");
         let subagents = new_subagent_store();
-        let entry = make_delegate_tool(
-            cfg.clone(),
-            Arc::new(Mutex::new(cfg.model.clone())),
-            Arc::new(ToolRegistry::new()),
-            Arc::new(AtomicBool::new(false)),
-            Arc::clone(&subagents),
-        );
+        let ctx = Arc::new(DelegateSpawnCtx {
+            cfg: cfg.clone(),
+            active_model: Arc::new(Mutex::new(cfg.model.clone())),
+            base_registry: Arc::new(ToolRegistry::new()),
+            gate: ToolGate::default(),
+            interrupt: Arc::new(AtomicBool::new(false)),
+            subagents: Arc::clone(&subagents),
+        });
+        let entry = make_delegate_tool(Arc::clone(&ctx), 0);
         let handler = entry.handler.expect("delegate handler");
 
         // Single task
@@ -2640,6 +2845,18 @@ mod tests {
         let batch: Value = serde_json::from_str(&batch_raw).unwrap();
         assert_eq!(batch["ok"], json!(true));
         assert_eq!(batch["tasks"].as_array().unwrap().len(), 2);
+        // Stable task ordering plus per-task accounting (#60).
+        let tasks = batch["tasks"].as_array().unwrap();
+        assert_eq!(tasks[0]["task_index"], json!(0));
+        assert_eq!(tasks[1]["task_index"], json!(1));
+        for t in tasks {
+            assert!(t["summary"].as_str().unwrap_or("").contains("ok"));
+            assert!(t["api_calls"].is_number());
+            assert!(t["tool_calls"].is_number());
+            assert!(t["tokens"]["prompt"].is_number());
+            assert!(t["tokens"]["completion"].is_number());
+            assert!(t["duration_seconds"].is_number());
+        }
 
         let tiles = subagents.lock().unwrap();
         assert_eq!(tiles.len(), 3);
@@ -2655,24 +2872,420 @@ mod tests {
         let _ = server.join();
     }
 
+    /// Shared spawn-context builder for delegation policy tests (#60).
+    fn test_spawn_ctx(cfg: Config) -> (Arc<DelegateSpawnCtx>, SubagentStore) {
+        let subagents = new_subagent_store();
+        let ctx = Arc::new(DelegateSpawnCtx {
+            cfg: cfg.clone(),
+            active_model: Arc::new(Mutex::new(cfg.model.clone())),
+            base_registry: Arc::new(ToolRegistry::new()),
+            gate: ToolGate::default(),
+            interrupt: Arc::new(AtomicBool::new(false)),
+            subagents: Arc::clone(&subagents),
+        });
+        (ctx, subagents)
+    }
+
+    /// Read one HTTP request (headers + Content-Length body) as a string.
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let header_end = loop {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => return String::new(),
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                }
+            }
+        };
+        let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+        let content_len = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while raw.len() < header_end + 4 + content_len {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+            }
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
+    /// Minimal valid SSE completion response carrying `content` as the answer.
+    fn sse_completion_response(content: &str) -> String {
+        let stop_chunk = "data: {\"id\":\"t\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+        let chunk = format!(
+            "data: {{\"id\":\"t\",\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{content}\"}},\"finish_reason\":null}}]}}\n\n"
+        );
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{chunk}{stop_chunk}data: [DONE]\n\n"
+        )
+    }
+
+    #[test]
+    fn delegate_depth_ceiling_stops_grandchildren_and_refuses_explicitly() {
+        let mut cfg = Config::default();
+        cfg.delegation.max_depth = 2;
+        let (ctx, _store) = test_spawn_ctx(cfg);
+
+        // A child (depth 1) may still delegate exactly one level further ...
+        assert!(child_registry_at_depth(&ctx, 1)
+            .get("delegate_task")
+            .is_some());
+        // ... but at the ceiling depth no delegate tool exists at all (hard stop).
+        assert!(child_registry_at_depth(&ctx, 2)
+            .get("delegate_task")
+            .is_none());
+        // Even invoked directly past the ceiling, the handler refuses explicitly.
+        let over = make_delegate_tool(Arc::clone(&ctx), 2);
+        let err = (over.handler.expect("handler"))(&json!({ "goal": "x" }))
+            .expect_err("must refuse beyond the ceiling");
+        assert!(err.contains("depth ceiling"), "unexpected refusal: {err}");
+
+        // max_depth = 1 keeps the classic non-nesting behaviour.
+        let mut strict = Config::default();
+        strict.delegation.max_depth = 1;
+        let (strict_ctx, _) = test_spawn_ctx(strict);
+        assert!(child_registry_at_depth(&strict_ctx, 1)
+            .get("delegate_task")
+            .is_none());
+    }
+
+    #[test]
+    fn delegate_batch_ceiling_is_enforced_and_results_keep_task_order() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            for _ in 0..2usize {
+                let (mut s, _) = listener.accept().unwrap();
+                workers.push(std::thread::spawn(move || {
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let req = read_http_request(&mut s);
+                    // Make one lane slower so completion order differs from spec order.
+                    if req.contains("alpha-slow") {
+                        std::thread::sleep(Duration::from_millis(300));
+                        let _ = s.write_all(sse_completion_response("lane-alpha-done").as_bytes());
+                    } else {
+                        let _ = s.write_all(sse_completion_response("lane-beta-done").as_bytes());
+                    }
+                    let _ = s.flush();
+                }));
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let mut cfg = Config::default();
+        cfg.model.base_url = format!("http://{addr}/v1");
+        cfg.delegation.max_batch = 2;
+        let (ctx, store) = test_spawn_ctx(cfg);
+        let handler = make_delegate_tool(Arc::clone(&ctx), 0)
+            .handler
+            .expect("handler");
+
+        // Batch ceiling: more tasks than max_batch is refused outright.
+        let over = handler(&json!({
+            "tasks": [{ "goal": "a" }, { "goal": "b" }, { "goal": "c" }]
+        }))
+        .expect_err("oversized batch must be refused");
+        assert!(over.contains("batch ceiling"), "unexpected refusal: {over}");
+
+        // Deterministic ordering: the fast lane finishes first, yet results keep spec order.
+        let raw = handler(&json!({
+            "tasks": [
+                { "goal": "alpha-slow lane" },
+                { "goal": "beta-fast lane" }
+            ]
+        }))
+        .unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["ok"], json!(true));
+        assert_eq!(v["count"], json!(2));
+        let tasks = v["tasks"].as_array().unwrap();
+        assert_eq!(tasks[0]["task_index"], json!(0));
+        assert_eq!(tasks[1]["task_index"], json!(1));
+        assert!(tasks[0]["summary"].as_str().unwrap_or("").contains("alpha"));
+        assert!(tasks[1]["summary"].as_str().unwrap_or("").contains("beta"));
+        assert_eq!(store.lock().unwrap().len(), 2);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn delegate_partial_child_failure_keeps_successful_lanes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            for _ in 0..2usize {
+                let (mut s, _) = listener.accept().unwrap();
+                workers.push(std::thread::spawn(move || {
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let req = read_http_request(&mut s);
+                    // Non-retryable 4xx so the failing lane errors out immediately.
+                    if req.contains("boom") {
+                        let body = "{\"error\":{\"message\":\"injected lane failure\"}}";
+                        let resp = format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    } else {
+                        let _ = s.write_all(sse_completion_response("lane-fine done ok").as_bytes());
+                    }
+                    let _ = s.flush();
+                }));
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+
+        let mut cfg = Config::default();
+        cfg.model.base_url = format!("http://{addr}/v1");
+        cfg.agent.retry.attempts = 1;
+        let (ctx, store) = test_spawn_ctx(cfg);
+        let handler = make_delegate_tool(Arc::clone(&ctx), 0)
+            .handler
+            .expect("handler");
+
+        // The call itself succeeds structurally; one lane fails inside.
+        let raw = handler(&json!({
+            "tasks": [
+                { "goal": "fine lane" },
+                { "goal": "boom lane" }
+            ]
+        }))
+        .unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["ok"], json!(false));
+        assert_eq!(v["count"], json!(2));
+        let tasks = v["tasks"].as_array().unwrap();
+        // Successful lane survives verbatim ...
+        assert_eq!(tasks[0]["ok"], json!(true));
+        assert_eq!(tasks[0]["status"], json!("completed"));
+        assert_eq!(tasks[0]["task_index"], json!(0));
+        // ... and the failed lane is reported alongside it, not dropped.
+        assert_eq!(tasks[1]["ok"], json!(false));
+        assert_eq!(tasks[1]["status"], json!("failed"));
+        assert_eq!(tasks[1]["task_index"], json!(1));
+        assert!(tasks[1]["error"].as_str().unwrap_or("").contains("400"));
+
+        let tiles = store.lock().unwrap();
+        assert_eq!(tiles.len(), 2);
+        let fine = tiles.iter().find(|t| t.goal.contains("fine")).expect("fine tile");
+        let boom = tiles.iter().find(|t| t.goal.contains("boom")).expect("boom tile");
+        assert_eq!(fine.status, SubagentStatus::Completed);
+        assert_eq!(boom.status, SubagentStatus::Failed);
+        drop(tiles);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn delegate_watchdog_enforces_deadline_and_copies_parent_interrupt() {
+        // Deadline raises the tree stop flag even while workers are busy ...
+        let stop = Arc::new(AtomicBool::new(false));
+        let parent = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicUsize::new(1));
+        let deadline = Some(Instant::now() + Duration::from_millis(50));
+        let (s1, p1, a1) = (Arc::clone(&stop), Arc::clone(&parent), Arc::clone(&active));
+        let h1 = std::thread::spawn(move || delegation_watchdog(&p1, &s1, &a1, deadline));
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(stop.load(Ordering::SeqCst), "deadline must raise the tree stop flag");
+        // ... and the watchdog exits as soon as the last worker reports done,
+        // so it can never outlive the batch (no orphaned bookkeeping thread).
+        active.store(0, Ordering::SeqCst);
+        h1.join().unwrap();
+
+        // Root interrupt copies down immediately, independent of any deadline.
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let parent2 = Arc::new(AtomicBool::new(true));
+        let active2 = Arc::new(AtomicUsize::new(1));
+        let (s2, p2, a2) = (Arc::clone(&stop2), Arc::clone(&parent2), Arc::clone(&active2));
+        let h2 = std::thread::spawn(move || delegation_watchdog(&p2, &s2, &a2, None));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(stop2.load(Ordering::SeqCst), "parent interrupt must propagate down");
+        active2.store(0, Ordering::SeqCst);
+        h2.join().unwrap();
+    }
+
+    #[test]
+    fn delegate_preinterrupted_tree_leaves_no_running_workers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Non-blocking accept loop bounded by wall time: terminates whether or
+        // not lanes ever reach the server, so the test cannot hang on join.
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let started = Instant::now();
+            let mut served = 0usize;
+            while started.elapsed() < Duration::from_millis(1500) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+                        let _ = read_http_request(&mut s);
+                        let _ = s.write_all(sse_completion_response("should-not-be-used").as_bytes());
+                        served += 1;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            served
+        });
+
+        let mut cfg = Config::default();
+        cfg.model.base_url = format!("http://{addr}/v1");
+        let (ctx, store) = test_spawn_ctx(cfg);
+        // Root already interrupted before the batch starts.
+        ctx.interrupt.store(true, Ordering::SeqCst);
+        let handler = make_delegate_tool(Arc::clone(&ctx), 0)
+            .handler
+            .expect("handler");
+
+        let started = Instant::now();
+        let raw = handler(&json!({
+            "tasks": [{ "goal": "lane a" }, { "goal": "lane b" }]
+        }))
+        .unwrap();
+        // Interruption must not hang the call: every lane resolves promptly.
+        assert!(started.elapsed() < Duration::from_secs(10), "interruption stalled the batch");
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["ok"], json!(false));
+        assert_eq!(v["count"], json!(2));
+        for t in v["tasks"].as_array().unwrap() {
+            let status = t["status"].as_str().unwrap_or("");
+            assert_ne!(status, "completed", "interrupted lane must not complete");
+        }
+        // No leaked workers: every tile reached a terminal state with a finish stamp.
+        let tiles = store.lock().unwrap();
+        assert_eq!(tiles.len(), 2);
+        for tile in tiles.iter() {
+            assert_ne!(tile.status, SubagentStatus::Running, "orphaned running worker");
+            assert!(tile.finished_ms.is_some(), "worker never finished");
+        }
+        drop(tiles);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn delegate_tool_gate_and_tripwire_are_inherited_by_descendants() {
+        // Base toolset: a disabled tool, a mutating tool killed by read-only,
+        // an allowed tool, and a tripwire-vetoed tool.
+        let entry = |name: &str| ToolEntry {
+            name: name.to_owned(),
+            toolset: "test".to_owned(),
+            description: String::new(),
+            parameters: json!({}),
+            handler: None,
+        };
+        let vetoed = ToolEntry {
+            name: "dangerous_tool".to_owned(),
+            toolset: "test".to_owned(),
+            description: String::new(),
+            parameters: json!({}),
+            handler: Some(Arc::new(|_args: &Value| -> Result<String, String> {
+                Ok("executed".to_owned())
+            })),
+        };
+        let mut base = ToolRegistry::new();
+        base.register(entry("run_terminal"));
+        base.register(entry("write_file"));
+        base.register(entry("web_fetch"));
+        let mut eng = TripwireEngine::new();
+        eng.add_rule(ariadne_know::TripwireRule {
+            id: "veto-danger".to_owned(),
+            action: RuleAction::Veto,
+            tools: vec!["dangerous_tool".to_owned()],
+            match_terms: Vec::new(),
+            message: "dangerous tool blocked".to_owned(),
+            source: "test".to_owned(),
+        });
+        let tripwire = Arc::new(Mutex::new(eng));
+        base.register(wrap_entry_with_tripwire(vetoed, Some(&tripwire)));
+
+        let mut cfg = Config::default();
+        cfg.tools.disabled = vec!["run_terminal".to_owned()];
+        cfg.tools.read_only = true;
+        let gate = ToolGate {
+            disabled: cfg.tools.disabled.iter().cloned().collect(),
+            read_only: cfg.tools.read_only,
+        };
+        let active_model = Arc::new(Mutex::new(cfg.model.clone()));
+        let subagents = new_subagent_store();
+        let ctx = Arc::new(DelegateSpawnCtx {
+            cfg,
+            active_model,
+            base_registry: Arc::new(base),
+            gate,
+            interrupt: Arc::new(AtomicBool::new(false)),
+            subagents: Arc::clone(&subagents),
+        });
+
+        // Child and grandchild registries both inherit the parent's gate.
+        for depth in 1..=2 {
+            let reg = child_registry_at_depth(&ctx, depth);
+            assert!(reg.get("run_terminal").is_none(), "disabled tool leaked at depth {depth}");
+            assert!(reg.get("write_file").is_none(), "read-only policy leaked at depth {depth}");
+            assert!(reg.get("web_fetch").is_some(), "allowed tool missing at depth {depth}");
+            assert!(reg.get("dangerous_tool").is_some());
+        }
+        // Depth ceiling still applies on top of the gate.
+        assert!(child_registry_at_depth(&ctx, 1).get("delegate_task").is_some());
+        assert!(child_registry_at_depth(&ctx, 2).get("delegate_task").is_none());
+
+        // A disabled tool reached *through* a grandchild-level registry is
+        // simply absent — there is no handler left to invoke.
+        let grandchild_reg = child_registry_at_depth(&ctx, 2);
+        assert!(grandchild_reg.get("run_terminal").is_none());
+
+        // Tripwire veto survives descent: invoking the inherited wrapped entry
+        // through a descendant registry is refused.
+        let child_reg = child_registry_at_depth(&ctx, 1);
+        let err = (child_reg
+            .get("dangerous_tool")
+            .and_then(|e| e.handler.as_ref())
+            .expect("wrapped handler"))
+            (&json!({}))
+            .expect_err("tripwire must veto");
+        assert!(err.contains("tripwire veto"), "unexpected veto: {err}");
+    }
+
     #[test]
     fn delegate_task_rejects_oversized_batch_and_empty_goals() {
         // Issue #60: oversized batches must error, not silently drop tasks.
         let cfg = Config::default();
-        let entry = make_delegate_tool(
-            cfg.clone(),
-            Arc::new(Mutex::new(cfg.model.clone())),
-            Arc::new(ToolRegistry::new()),
-            Arc::new(AtomicBool::new(false)),
-            new_subagent_store(),
-        );
+        let mut cfg = cfg;
+        cfg.delegation.max_batch = 4;
+        let ctx = Arc::new(DelegateSpawnCtx {
+            cfg: cfg.clone(),
+            active_model: Arc::new(Mutex::new(cfg.model.clone())),
+            base_registry: Arc::new(ToolRegistry::new()),
+            gate: ToolGate::default(),
+            interrupt: Arc::new(AtomicBool::new(false)),
+            subagents: new_subagent_store(),
+        });
+        let entry = make_delegate_tool(Arc::clone(&ctx), 0);
         let handler = entry.handler.expect("delegate handler");
 
         let oversized = json!({
-            "tasks": (0..7).map(|i| json!({ "goal": format!("lane {i}") })).collect::<Vec<_>>()
+            "tasks": (0..5).map(|i| json!({ "goal": format!("lane {i}") })).collect::<Vec<_>>()
         });
-        let err = handler(&oversized).expect_err("7 tasks must be rejected, not truncated");
-        assert!(err.contains("at most 6"), "unexpected error: {err}");
+        let err = handler(&oversized).expect_err("5 tasks must be rejected against a ceiling of 4, not truncated");
+        assert!(err.contains("batch ceiling"), "unexpected error: {err}");
 
         assert!(handler(&json!({ "goal": "   " })).is_err());
         assert!(handler(&json!({ "tasks": [{ "goal": "" }] })).is_err());

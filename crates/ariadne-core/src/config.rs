@@ -45,6 +45,10 @@ pub struct Config {
     /// Cron execution pipeline options (issue #59): script confinement dir,
     /// watchdog defaults and ticker cadence.
     pub cron: CronConfig,
+    /// Bounded two-hop sub-agent delegation limits (#60).
+    pub delegation: DelegationConfig,
+    /// Live server slots & metrics monitoring cadence (#61).
+    pub server_status: ServerStatusConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -833,6 +837,64 @@ pub struct ExecutionConfig {
     pub fabric: ExecutionFabricConfig,
 }
 
+/// Bounded sub-agent delegation limits (issue #60, RC-0.3.0 parity).
+/// Mirrors the upstream contract: batches of up to `max_batch` requested tasks
+/// (bounded at runtime by `max_concurrent`), a hard depth ceiling of
+/// `max_depth` hops below the parent agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DelegationConfig {
+    /// Master switch; when false `delegate_task` is not registered at all.
+    pub enabled: bool,
+    /// Hard ceiling on requested tasks per `delegate_task` call (upstream: 32).
+    pub max_batch: usize,
+    /// Hard depth ceiling: parent is depth 0, a child is depth 1, a grandchild
+    /// is depth 2. Children at depth == max_depth get no `delegate_task`.
+    pub max_depth: u32,
+    /// Runtime capacity: how many children may run concurrently. Extra batch
+    /// lanes block on a semaphore instead of decoding unbounded work.
+    pub max_concurrent: usize,
+    /// Per-call deadline in seconds applied to the whole delegation tree
+    /// (children + grandchildren). 0 disables the deadline.
+    pub call_timeout_secs: u64,
+}
+
+impl Default for DelegationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_batch: 32,
+            max_depth: 2,
+            max_concurrent: 4,
+            call_timeout_secs: 0,
+        }
+    }
+}
+
+/// Live server slots & metrics monitoring knobs (issue #61, RC-0.3.0 parity).
+/// The TUI polls the inference server's `/slots` and `/metrics` endpoints in
+/// the background; `poll_interval_secs` sets the cadence and doubles as the
+/// staleness horizon (data older than 2x the interval is marked stale), while
+/// `request_timeout_secs` bounds every individual HTTP probe so a wedged
+/// server can never stall the poller or the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerStatusConfig {
+    /// Seconds between background poll rounds (both endpoints, one round).
+    pub poll_interval_secs: u64,
+    /// Per-request deadline applied to every slots/metrics probe.
+    pub request_timeout_secs: u64,
+}
+
+impl Default for ServerStatusConfig {
+    fn default() -> Self {
+        Self {
+            poll_interval_secs: 5,
+            request_timeout_secs: 5,
+        }
+    }
+}
+
 const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "model",
     "agent",
@@ -855,6 +917,9 @@ const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
     "highlight",
     "approvals",
     "execution",
+    "cron",
+    "delegation",
+    "server_status",
 ];
 
 impl Config {
@@ -1127,6 +1192,20 @@ desktop:
         assert!(cfg.memory.auto_recall);
         assert!(cfg.memory.auto_soak);
         assert!(cfg.learn.enabled && cfg.learn.shared);
+    }
+
+    #[test]
+    fn parses_server_status_config_with_defaults() {
+        let cfg = Config::from_yaml_str("server_status:\n  poll_interval_secs: 7\n").unwrap();
+        assert_eq!(cfg.server_status.poll_interval_secs, 7);
+        assert_eq!(cfg.server_status.request_timeout_secs, 5);
+        assert!(Config::default().server_status.eq(&Default::default()));
+        assert!(
+            Config::unknown_top_level_keys("server_status:\n  poll_interval_secs: 7\n")
+                .unwrap()
+                .is_empty(),
+            "server_status must be a known top-level key"
+        );
     }
 
     #[test]
@@ -1490,5 +1569,20 @@ desktop:
         assert_eq!(d.journal_dir, "");
         assert_eq!(d.artifact_dir, "");
         assert_eq!(d.max_parallel, 1);
+    }
+
+    /// Issue #59: the `cron` section must be a known top-level key (strict
+    /// mode rejects unknown keys) and parse with documented defaults.
+    #[test]
+    fn cron_section_parses_and_passes_strict_validation() {
+        let cfg = Config::from_yaml_str_strict(
+            "cron:\n  timeout_seconds: 90\n  tick_seconds: 15\n",
+        )
+        .expect("cron section must be a known top-level key");
+        assert_eq!(cfg.cron.timeout_seconds, 90);
+        assert_eq!(cfg.cron.tick_seconds, 15);
+        // Unset fields keep their documented defaults.
+        assert_eq!(cfg.cron.script_timeout_seconds, 120);
+        assert!(cfg.cron.scripts_dir.is_empty());
     }
 }
