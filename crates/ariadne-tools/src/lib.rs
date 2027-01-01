@@ -5,6 +5,7 @@
 
 pub mod contract;
 pub mod desktop_tools;
+pub mod desktop_prompt;
 pub mod fs_tools;
 pub mod hygiene;
 pub mod maze;
@@ -31,6 +32,7 @@ pub use desktop_tools::{
     desktop_tool_entries_with_budget, desktop_tool_entries_with_client, is_desktop_action_method,
     redact_desktop_args,
 };
+pub use desktop_prompt::desktop_contract;
 pub use fs_tools::{
     DEFAULT_READ_CAP_BYTES, edit_file_exact, edit_file_with_fuzzy, fs_tool_entries,
     grep_files_bounded, list_dir_entries, read_file_bounded, validate_path_text, write_file_atomic,

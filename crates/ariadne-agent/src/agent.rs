@@ -9,7 +9,7 @@ use ariadne_core::{
     ImageRef, Message, collapse_system_messages, drop_image_parts, extract_tool_images,
 };
 use ariadne_exec::ExecutionCoordinator;
-use ariadne_tools::ToolRegistry;
+use ariadne_tools::{desktop_contract, ToolRegistry};
 
 use crate::llm::{LlmClient, LlmError, LlmEvent};
 use crate::sse::CallMetrics;
@@ -640,6 +640,7 @@ pub fn default_system_prompt(desktop_enabled: bool, maze_enabled: bool) -> Strin
              before any click or scroll and pass its capture_id and revision; a stale_session error \
              means take a new snapshot. DISPATCHED means injected but not verified.",
         );
+        s.push_str(desktop_contract());
     }
     s
 }
@@ -816,6 +817,19 @@ mod tests {
         assert!(agent.transcript()[1].content.contains("<memory-context>"));
         assert!(agent.transcript()[1].content.contains("fact: port 8080"));
         assert!(agent.transcript()[1].content.ends_with("which port?"));
+    }
+
+    #[test]
+    fn desktop_discipline_present_iff_desktop_active() {
+        let on = default_system_prompt(true, false);
+        assert!(on.contains("Calibrate ONCE"));
+        assert!(on.contains("Act, don't larp"));
+        assert!(on.contains("Never repeat a dead coordinate"));
+        assert!(on.contains("execute in batches"));
+        let off = default_system_prompt(false, false);
+        assert!(!off.contains("Calibrate ONCE"));
+        assert!(!off.contains("Act, don't larp"));
+        assert!(!off.contains("desktop_act"));
     }
 
     #[test]
