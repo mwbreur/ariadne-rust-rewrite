@@ -49,20 +49,123 @@ pub fn desktop_specs() -> Vec<(&'static str, &'static str, Value)> {
     let coord = json!({"type": "integer", "minimum": -100000, "maximum": 100000});
 
     let mut click = target_props();
+    click.insert("x".to_owned(), coord.clone());
+    click.insert("y".to_owned(), coord.clone());
     click.insert("dx".to_owned(), coord.clone());
     click.insert("dy".to_owned(), coord.clone());
     grounding_props(&mut click);
     click.insert("right".to_owned(), json!({"type": "boolean"}));
     click.insert("double_click".to_owned(), json!({"type": "boolean"}));
 
+    let mut drag = target_props();
+    for key in ["x1", "y1", "x2", "y2", "dx1", "dy1", "dx2", "dy2"] {
+        drag.insert(key.to_owned(), coord.clone());
+    }
+    drag.insert(
+        "steps".to_owned(),
+        json!({"type": "integer", "minimum": 2, "maximum": 60, "default": 12,
+               "description": "Interpolated move points along the drag path"}),
+    );
+    drag.insert(
+        "duration_ms".to_owned(),
+        json!({"type": "integer", "minimum": 40, "maximum": 3000, "default": 220}),
+    );
+    drag.insert(
+        "right".to_owned(),
+        json!({"type": "boolean", "description": "Hold the right button while dragging"}),
+    );
+    grounding_props(&mut drag);
+
     let mut scroll = target_props();
     scroll.insert(
         "clicks".to_owned(),
         json!({"type": "integer", "minimum": -100, "maximum": 100, "description": ">0 scrolls down"}),
     );
+    scroll.insert("x".to_owned(), coord.clone());
+    scroll.insert("y".to_owned(), coord.clone());
     scroll.insert("dx".to_owned(), coord.clone());
     scroll.insert("dy".to_owned(), coord);
     grounding_props(&mut scroll);
+
+    let mut screenshot = Map::new();
+    for key in ["x", "y", "width", "height"] {
+        screenshot.insert(key.to_owned(), json!({"type": "integer", "minimum": 0, "maximum": 100000}));
+    }
+    screenshot.insert(
+        "window_id".to_owned(),
+        json!({"type": "integer", "minimum": 1, "description": "Capture one window instead of the full screen"}),
+    );
+    screenshot.insert("title".to_owned(), json!({"type": "string"}));
+    screenshot.insert(
+        "grid".to_owned(),
+        json!({"type": "boolean", "description": "Overlay a coordinate grid; use once to calibrate"}),
+    );
+    screenshot.insert(
+        "grid_step".to_owned(),
+        json!({"type": "integer", "minimum": 20, "maximum": 500, "default": 100}),
+    );
+
+    let mut detect_change = Map::new();
+    detect_change.insert(
+        "threshold".to_owned(),
+        json!({"type": "number", "minimum": 0, "maximum": 1, "default": 0.002,
+               "description": "Fraction of differing pixels that counts as a change"}),
+    );
+    detect_change.insert(
+        "timeout_ms".to_owned(),
+        json!({"type": "integer", "minimum": 1, "maximum": 30000,
+               "description": "How long to wait for a change before reporting none"}),
+    );
+    detect_change.insert(
+        "poll_ms".to_owned(),
+        json!({"type": "integer", "minimum": 10, "maximum": 1000, "default": 80}),
+    );
+    detect_change.insert("include_png".to_owned(), json!({"type": "boolean"}));
+
+    let mut extract = Map::new();
+    extract.insert(
+        "mode".to_owned(),
+        json!({"type": "string", "enum": ["clipboard", "ocr"],
+               "description": "Read clipboard text or OCR an on-screen region"}),
+    );
+    for key in ["x", "y", "width", "height"] {
+        extract.insert(key.to_owned(), json!({"type": "integer", "minimum": 0, "maximum": 100000}));
+    }
+    extract.insert("window_id".to_owned(), json!({"type": "integer", "minimum": 1}));
+    extract.insert("title".to_owned(), json!({"type": "string"}));
+
+    let mut find = Map::new();
+    find.insert(
+        "query".to_owned(),
+        json!({"type": "string", "description": "Text to locate via OCR (use this OR color)"}),
+    );
+    find.insert(
+        "color".to_owned(),
+        json!({"type": "string", "pattern": "^#[0-9a-fA-F]{6}$",
+               "description": "Locate the largest blob of an exact #RRGGBB color"}),
+    );
+    for key in ["x", "y", "width", "height"] {
+        find.insert(key.to_owned(), json!({"type": "integer", "minimum": 0, "maximum": 100000}));
+    }
+    find.insert("window_id".to_owned(), json!({"type": "integer", "minimum": 1}));
+    find.insert("title".to_owned(), json!({"type": "string"}));
+
+    let mut wait_for_element = Map::new();
+    wait_for_element.insert(
+        "query".to_owned(),
+        json!({"type": "string", "description": "OCR text whose appearance (or disappearance) is awaited"}),
+    );
+    wait_for_element.insert(
+        "color".to_owned(),
+        json!({"type": "string", "pattern": "^#[0-9a-fA-F]{6}$",
+               "description": "Exact #RRGGBB color whose presence (or absence) is awaited"}),
+    );
+    wait_for_element.insert("gone".to_owned(), json!({"type": "boolean"}));
+    wait_for_element.insert(
+        "timeout_ms".to_owned(),
+        json!({"type": "integer", "minimum": 1, "maximum": 30000, "default": 5000}),
+    );
+    wait_for_element.insert("include_png".to_owned(), json!({"type": "boolean"}));
 
     let mut launch = Map::new();
     launch.insert("app_id".to_owned(), json!({"type": "string"}));
@@ -95,15 +198,21 @@ pub fn desktop_specs() -> Vec<(&'static str, &'static str, Value)> {
     vec![
         ("desktop_status", "Read desktop revision, window count, focus, and capture backend", object(Map::new(), &[])),
         ("desktop_snapshot", "Capture the full window tree plus a PNG screenshot; returns capture_id and revision for grounded actions", object(Map::new(), &[])),
+        ("desktop_screenshot", "Capture a PNG of the screen or a rect/window; grid=true overlays coordinate lines for one-time calibration", object(screenshot, &[])),
         ("desktop_launch", "Launch an application from the desktopd catalog by app_id", object(launch, &["app_id"])),
         ("desktop_focus", "Focus a window by window_id or unique title substring", object(target_props(), &[])),
-        ("desktop_click", "Grounded mouse click at window-relative dx/dy; capture_id and revision must match the latest snapshot", object(click, &["dx", "dy", "capture_id", "revision"])),
+        ("desktop_click", "Grounded mouse click at screen-absolute x/y OR window-relative dx/dy; capture_id and revision must match the latest snapshot", object(click, &[])),
+        ("desktop_drag", "Grounded drag from (x1,y1)->(x2,y2) screen-absolute OR (dx1,dy1)->(dx2,dy2) window-relative; interpolated over steps", object(drag, &[])),
         ("desktop_type", "Type arbitrary Unicode text into the focused window", object(type_text, &["text"])),
         ("desktop_key", "Send a sequence of key chords to the focused window", object(key, &["keys"])),
-        ("desktop_scroll", "Grounded scroll; capture_id and revision must match the latest snapshot", object(scroll, &["clicks", "capture_id", "revision"])),
+        ("desktop_scroll", "Grounded scroll at screen-absolute x/y OR window-relative dx/dy; capture_id and revision must match the latest snapshot", object(scroll, &["clicks"])),
         ("desktop_wait", "Wait for a window title to appear (or disappear with gone=true)", object(wait, &["title"])),
+        ("desktop_wait_for_element", "Wait until OCR query or #RRGGBB color appears (or disappears with gone=true)", object(wait_for_element, &[])),
         ("desktop_close", "Close a window by window_id or unique title substring", object(target_props(), &[])),
         ("desktop_clipboard_set", "Replace the desktop clipboard text", object(clip, &["text"])),
+        ("desktop_detect_change", "Compare live frames against the previous capture; reports changed, change_ratio, changed_pixels, bbox", object(detect_change, &[])),
+        ("desktop_extract", "Extract text from the desktop: mode 'clipboard' reads the clipboard, mode 'ocr' reads a region or window", object(extract, &["mode"])),
+        ("desktop_find", "Find an on-screen element: OCR 'query' text or exact '#RRGGBB' 'color'; returns its bounding box", object(find, &[])),
     ]
 }
 
@@ -175,6 +284,7 @@ pub fn is_desktop_action_method(method: &str) -> bool {
         "desktop_launch"
             | "desktop_focus"
             | "desktop_click"
+            | "desktop_drag"
             | "desktop_type"
             | "desktop_key"
             | "desktop_scroll"
@@ -371,12 +481,30 @@ mod tests {
     }
 
     #[test]
-    fn grounded_tools_require_capture_and_revision() {
+    fn grounded_verbs_declare_grounding_and_dual_coordinates() {
         let specs = desktop_specs();
+        for name in ["desktop_click", "desktop_drag", "desktop_scroll"] {
+            let (_, _, params) = specs.iter().find(|(n, _, _)| *n == name).unwrap();
+            let props = params["properties"].as_object().unwrap();
+            assert!(props.contains_key("capture_id"), "{name} missing capture_id");
+            assert!(props.contains_key("revision"), "{name} missing revision");
+        }
         let (_, _, click) = specs.iter().find(|(n, _, _)| *n == "desktop_click").unwrap();
-        let req = click["required"].as_array().unwrap();
-        assert!(req.contains(&json!("capture_id")));
-        assert!(req.contains(&json!("revision")));
+        let cprops = click["properties"].as_object().unwrap();
+        for key in ["dx", "dy", "x", "y"] {
+            assert!(cprops.contains_key(key), "click missing {key}");
+        }
+        let (_, _, drag) = specs.iter().find(|(n, _, _)| *n == "desktop_drag").unwrap();
+        let dprops = drag["properties"].as_object().unwrap();
+        assert_eq!(dprops["steps"]["minimum"], 2);
+        assert_eq!(dprops["steps"]["maximum"], 60);
+        assert_eq!(dprops["steps"]["default"], 12);
+        assert_eq!(dprops["duration_ms"]["minimum"], 40);
+        assert_eq!(dprops["duration_ms"]["maximum"], 3000);
+        assert_eq!(dprops["duration_ms"]["default"], 220);
+        for key in ["x1", "y1", "x2", "y2", "dx1", "dy1", "dx2", "dy2"] {
+            assert!(dprops.contains_key(key), "drag missing {key}");
+        }
     }
 
     #[test]

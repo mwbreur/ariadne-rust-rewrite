@@ -390,14 +390,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registers_all_eleven_desktop_tools() {
+    fn registers_all_seventeen_desktop_tools() {
         let mut reg = ToolRegistry::new();
         for e in desktop_tool_entries() {
             reg.register(e);
         }
-        assert_eq!(reg.names().len(), 11);
+        assert_eq!(reg.names().len(), 17);
         assert!(reg.get("desktop_snapshot").is_some());
         assert!(reg.get("desktop_clipboard_set").is_some());
+        assert!(reg.get("desktop_drag").is_some());
+        assert!(reg.get("desktop_screenshot").is_some());
+        assert!(reg.get("desktop_detect_change").is_some());
+        assert!(reg.get("desktop_extract").is_some());
+        assert!(reg.get("desktop_find").is_some());
+        assert!(reg.get("desktop_wait_for_element").is_some());
         // Handler-less entries are listed but never offered to the model.
         assert!(reg.openai_tools().is_empty());
     }
