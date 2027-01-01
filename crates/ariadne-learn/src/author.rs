@@ -642,6 +642,17 @@ impl Curator {
                 out.push_str(&format!("| {name} | {} | {} | {avg} |\n", ts.ok, ts.calls));
             }
         }
+
+        // Call rhythm with wait budget (port of upstream guidance.cpp @ 94a8a95/890f301): the
+        // median is what a normal call costs; the agent is told to look again at a few times the
+        // observed tail rather than sitting out the whole timeout, capped at the wait ceiling.
+        let rhythm = crate::guidance::call_rhythm(stats);
+        if !rhythm.is_empty() {
+            out.push_str("\n## Call Rhythm\n\n");
+            for adv in &rhythm {
+                out.push_str(&format!("- {}\n", adv.text));
+            }
+        }
         out
     }
 
