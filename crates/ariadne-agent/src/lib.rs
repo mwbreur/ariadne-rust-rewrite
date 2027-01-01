@@ -7,8 +7,9 @@ pub mod sse;
 pub mod tape;
 
 pub use agent::{
-    Agent, AgentEvent, AgentOptions, ApprovalHook, RunOutcome, TOOL_OUTPUT_CAP_BYTES,
-    default_system_prompt, redact_secrets,
+   Agent, AgentEvent, AgentOptions, ApprovalHook, RunOutcome, TOOL_OUTPUT_CAP_BYTES,
+    VerifiedOutcomeHook,
+   default_system_prompt, redact_secrets,
 };
 pub use anchoring::{anchor_query, continuation, normalized_reply, squash, trivial_prompt};
 pub use llm::{

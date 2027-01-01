@@ -11,6 +11,7 @@ pub mod credit;
 pub mod episode;
 pub mod guidance;
 pub mod inspect;
+pub mod task_outcome;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -89,6 +90,8 @@ pub enum LearnError {
     RecordTooLarge(usize),
     #[error("failed to remove PENDING_MERGE marker: {0}")]
     RemovePending(std::io::Error),
+    #[error("ingestion rejected: {0}")]
+    IngestionRejected(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
