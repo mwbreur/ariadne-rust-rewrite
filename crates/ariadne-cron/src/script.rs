@@ -359,6 +359,7 @@ mod tests {
         assert_eq!(outcome.exit_code, None);
     }
 
+    #[cfg(unix)] // spawns via /bin/sh; on Windows the confinement tests still cover resolve_script_path
     #[test]
     fn keeps_stdout_and_stderr_distinct() {
         let outcome = run_job_script(
@@ -375,6 +376,7 @@ mod tests {
         assert_eq!(outcome.stderr.trim(), "err");
     }
 
+    #[cfg(unix)] // shell pipeline (`yes | head`) is POSIX-only
     #[test]
     fn bounds_output_per_stream() {
         // ~3 MiB of stdout: capped at MAX_SCRIPT_OUTPUT_BYTES with drops counted.
@@ -392,6 +394,7 @@ mod tests {
         assert!(outcome.dropped_bytes > 0);
     }
 
+    #[cfg(unix)] // exit codes via /bin/sh -c
     #[test]
     fn non_zero_exit_is_reported_as_failure() {
         let outcome = run_job_script(
