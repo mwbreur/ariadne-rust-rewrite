@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/mwbreur/ariadne-rust-rewrite/security/advisories/new
+    about: Report privately via GitHub Security Advisories — not as a public issue.
+  - name: Setup help
+    url: https://github.com/mwbreur/ariadne-rust-rewrite/blob/main/docs/SETUP.md
+    about: Connecting Ariadne to limbo/MazeMaker or another OpenAI-compatible endpoint.

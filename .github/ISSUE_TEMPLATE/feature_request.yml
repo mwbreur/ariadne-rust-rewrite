@@ -1,0 +1,22 @@
+name: Feature request
+description: Suggest an improvement or an upstream-parity item
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or gap
+      description: What are you trying to do, and what is missing or awkward today? Check docs/PARITY_MATRIX.md first if this is upstream parity.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behaviour
+      description: What should happen instead? Note any config/UX surface it touches.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
