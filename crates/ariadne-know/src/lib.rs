@@ -4,6 +4,7 @@
 //! `src/skills/registry.cpp`, `src/core/yaml.cpp`).
 
 pub mod engineering;
+pub mod deep;
 pub mod recall;
 pub mod standing;
 pub mod trigger;

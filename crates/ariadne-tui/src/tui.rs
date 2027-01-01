@@ -6119,6 +6119,10 @@ pub fn run_tui(
     }
     let worker_server_poll = server_poll_cfg.clone();
     let worker_active_model = Arc::clone(&info.active_model);
+    // #95: the deep-recall state machine and the ledger ride into the worker so the turn can
+    // prefetch the NEXT question's memory at its end (upstream end-of-turn proactive leg).
+    let worker_deep = info.deep.clone();
+    let worker_todos = Arc::clone(&info.todos);
     let worker_retry = cfg.agent.retry.clone();
     let worker_ev_tx = ev_tx.clone();
     let history_tx = ev_tx.clone();
@@ -6129,6 +6133,21 @@ pub fn run_tui(
                     let outcome = agent.run(&prompt, &mut |ev| {
                         let _ = ev_tx.send(WorkerMsg::Event(ev));
                     });
+                    // #95 end-of-turn prefetch: with an open ledger, ask the pod about the work in
+                    // flight while nothing waits on it — the answer rides the NEXT turn's recall.
+                    if let Some(deep) = &worker_deep {
+                        let open: Vec<String> = worker_todos
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .iter()
+                            .filter(|t| !matches!(t.status, TodoStatus::Done | TodoStatus::Dropped))
+                            .map(|t| format!("{}: {}", t.id, t.content))
+                            .collect();
+                        if !open.is_empty() {
+                            deep.lock().unwrap_or_else(|p| p.into_inner())
+                                .end_turn_prefetch(&prompt, &open.join("\n"));
+                        }
+                    }
                     let snapshot = agent.transcript().to_vec();
                     let est = agent.est_tokens();
                     let epoch = agent.epoch();
@@ -8916,6 +8935,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            deep: None,
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
@@ -9020,6 +9040,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            deep: None,
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
@@ -9165,6 +9186,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            deep: None,
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
@@ -9266,6 +9288,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            deep: None,
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
@@ -9315,6 +9338,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            deep: None,
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
@@ -9382,6 +9406,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            deep: None,
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
@@ -9450,6 +9475,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            deep: None,
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
@@ -9597,6 +9623,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            deep: None,
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
@@ -9722,6 +9749,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            deep: None,
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
@@ -9838,6 +9866,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            deep: None,
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
@@ -9956,6 +9985,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            deep: None,
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
@@ -10067,6 +10097,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            deep: None,
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,
@@ -10232,6 +10263,7 @@ mod tests {
             read_only: false,
             subagents: new_subagent_store(),
             todos: new_todo_store(),
+            deep: None,
             agents_md: Vec::new(),
             active_model: Arc::new(Mutex::new(ModelConfig::default())),
             desktop_budget: None,

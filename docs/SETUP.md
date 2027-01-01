@@ -34,6 +34,12 @@ memory:
   mazemaker_url: "http://127.0.0.1:8765"
   auto_recall: true
   auto_soak: true
+  deep:                      # optional — layered & deferred recall (#95); defaults shown
+    deep_ms: 8000            # turn-start wait ceiling for the pod's recall
+    deep_recall_ms: 20000    # past-questions / measured-patience ceiling / before-final budget
+    shift_deep_per_turn: 2   # max mid-turn topic-shift recalls per turn
+    proactive: true          # end-of-turn prefetch when the ledger is open
+    deep_required: true      # wait before finalizing when a turn's recall is pending
 ```
 
 ### Remote homelab / SSH tunnel

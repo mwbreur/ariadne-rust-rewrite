@@ -65,6 +65,15 @@ pub type TurnPerceptionHook = Box<dyn Fn(&str, bool) -> Option<(String, Vec<Imag
 pub type SteerHook = Box<dyn Fn() -> Vec<String> + Send>;
 pub type SoakHook = Box<dyn Fn(&str, &str) + Send>;
 pub type ApprovalHook = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+/// #95 (upstream `before_final`): asked when a reply with no tool calls would become the final
+/// answer. Some(note) rides the note onto the tape and the model answers again — once per turn.
+pub type BeforeFinalHook = Box<dyn Fn() -> Option<String> + Send>;
+/// #95: every executed tool call reported `(tool, arguments_json, ok)` — feeds the trigger
+/// tracker that decides mid-turn shift recalls.
+pub type CallObserverHook = Box<dyn Fn(&str, &str, bool) + Send>;
+/// #95: at each round boundary after tools ran, Some(note) rides a deep-recall answer that landed
+/// while the turn was working (upstream AfterTools placement).
+pub type DeepDeliveryHook = Box<dyn Fn() -> Option<String> + Send>;
 
 pub struct Agent {
     llm: Box<dyn LlmClient>,
@@ -78,6 +87,9 @@ pub struct Agent {
     steer_hook: Option<SteerHook>,
     soak_hook: Option<SoakHook>,
     approval_hook: Option<ApprovalHook>,
+    before_final_hook: Option<BeforeFinalHook>,
+    call_observer_hook: Option<CallObserverHook>,
+    deep_delivery_hook: Option<DeepDeliveryHook>,
     coordinator: Option<Arc<ExecutionCoordinator>>,
 }
 
@@ -237,6 +249,9 @@ impl Agent {
             steer_hook: None,
             soak_hook: None,
             approval_hook: None,
+            before_final_hook: None,
+            call_observer_hook: None,
+            deep_delivery_hook: None,
             coordinator: None,
         }
     }
@@ -266,6 +281,21 @@ impl Agent {
     /// Attach an optional pre-execution approval hook `(tool_name, args_json) -> allow`.
     pub fn set_approval_hook(&mut self, hook: ApprovalHook) {
         self.approval_hook = Some(hook);
+    }
+    /// Attach the #95 before-final hook: deep-recall answers owed to this turn ride here (upstream
+    /// `Engine::before_final` — wait, note, answer again; the hook owns the once-per-turn guard).
+    pub fn set_before_final_hook(&mut self, hook: BeforeFinalHook) {
+        self.before_final_hook = Some(hook);
+    }
+    /// Attach the #95 call observer: every executed tool `(name, args_json, ok)` feeds the trigger
+    /// tracker (shift / failure / stall decisions) that issues bounded mid-turn recalls.
+    pub fn set_call_observer_hook(&mut self, hook: CallObserverHook) {
+        self.call_observer_hook = Some(hook);
+    }
+    /// Attach the #95 round-boundary delivery hook: a deep answer that landed while tools ran is
+    /// handed over here, before the next model call (upstream AfterTools placement).
+    pub fn set_deep_delivery_hook(&mut self, hook: DeepDeliveryHook) {
+        self.deep_delivery_hook = Some(hook);
     }
 
     /// Attach an optional `ExecutionCoordinator` for validated/journaled batch dispatch.
@@ -468,6 +498,8 @@ impl Agent {
         self.tape.push(user_msg);
         let tools = self.tools.openai_tools();
         let max = self.opts.max_iterations.max(1);
+        // #95: the memory is owed once per turn — after a held answer rides, the model answers again.
+        let mut deep_reasked = false;
 
         for iteration in 1..=max {
             if self.interrupted() {
@@ -484,6 +516,19 @@ impl Agent {
                     }
                     sink(AgentEvent::Steered(folded));
                 }
+            }
+            // #95: a deep-recall answer that landed while the turn was working rides here, ahead of
+            // the next model call (upstream AfterTools placement — bounded, once delivered).
+            if iteration > 1
+                && let Some(hook) = &self.deep_delivery_hook
+                && let Some(note) = hook()
+                && !note.trim().is_empty()
+            {
+                self.tape.push(Message::user(note.clone()));
+                sink(AgentEvent::MemoryRecalled {
+                    chars: note.len(),
+                    summary: note.clone(),
+                });
             }
             if self.tape.keep_within() {
                 sink(AgentEvent::WindowAdjusted { window: self.tape.window() });
@@ -553,6 +598,22 @@ impl Agent {
             };
             self.tape.push(reply);
             if let Some(ans) = final_reply {
+                // #95 (upstream `before_final`): before the draft becomes the answer, a held or late
+                // deep-recall answer rides onto the tape and the model answers again — once per turn.
+                let held = if !deep_reasked {
+                    self.before_final_hook.as_ref().and_then(|h| h())
+                } else {
+                    None
+                };
+                if let Some(note) = held.filter(|n| !n.trim().is_empty()) {
+                    deep_reasked = true;
+                    self.tape.push(Message::user(note.clone()));
+                    sink(AgentEvent::MemoryRecalled {
+                        chars: note.len(),
+                        summary: note.clone(),
+                    });
+                    continue;
+                }
                 if let Some(hook) = &self.soak_hook
                     && ans.trim().len() >= 40
                 {
@@ -614,6 +675,11 @@ impl Agent {
                     continue;
                 }
                 let outcome = self.tools.execute(&tc.name, &tc.arguments);
+                // #95: the trigger tracker sees every call — shift / failure / stall decisions issue
+                // bounded mid-turn recalls through the observer closure (app-owned state).
+                if let Some(hook) = &self.call_observer_hook {
+                    hook(&tc.name, &tc.arguments, outcome.ok);
+                }
                 let mut msg = Message::tool(tc.id.clone(), outcome.output);
                 extract_tool_images(&mut msg);
                 msg.content = redact_secrets(&msg.content);
@@ -1136,7 +1202,52 @@ mod tests {
         assert_eq!(roles, ["system", "user", "assistant", "tool", "user", "assistant"]);
         assert_eq!(agent.transcript()[4].content, "focus on tests only");
     }
-
+    #[test]
+    fn before_final_hook_rides_the_memory_and_asks_once() {
+        let llm = FakeLlm::boxed(vec![
+            Ok(Message::assistant("draft without memory")),
+            Ok(Message::assistant("reply informed by memory")),
+        ]);
+        let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
+        agent.set_before_final_hook(Box::new(|| Some("[memory]\nhold this".to_owned())));
+        assert_eq!(agent.run("q", &mut |_| {}), RunOutcome::Finished);
+        let transcript = agent.transcript();
+        let roles: Vec<&str> = transcript.iter().map(|m| m.role.as_str()).collect();
+        // the held answer rides, then the model answers again — exactly once
+        assert_eq!(roles, ["system", "user", "assistant", "user", "assistant"]);
+        assert_eq!(transcript[3].content, "[memory]\nhold this");
+        assert_eq!(transcript.last().unwrap().content, "reply informed by memory");
+    }
+    #[test]
+    fn call_observer_sees_every_executed_tool() {
+        let seen = Arc::new(Mutex::new(vec![]));
+        let s = Arc::clone(&seen);
+        let llm = FakeLlm::boxed(vec![
+            Ok(call("echo", r#"{"text":"x"}"#)),
+            Ok(Message::assistant("done")),
+        ]);
+        let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
+        agent.set_call_observer_hook(Box::new(move |name: &str, args: &str, ok: bool| {
+            s.lock().unwrap().push((name.to_owned(), args.to_owned(), ok));
+        }));
+        assert_eq!(agent.run("q", &mut |_| {}), RunOutcome::Finished);
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(got, vec![("echo".to_owned(), r#"{"text":"x"}"#.to_owned(), true)]);
+    }
+    #[test]
+    fn deep_delivery_hook_rides_between_tool_rounds() {
+        let llm = FakeLlm::boxed(vec![
+            Ok(call("echo", r#"{"text":"step1"}"#)),
+            Ok(Message::assistant("after the note")),
+        ]);
+        let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
+        agent.set_deep_delivery_hook(Box::new(|| Some("[memory]\nlanded".to_owned())));
+        assert_eq!(agent.run("q", &mut |_| {}), RunOutcome::Finished);
+        let transcript = agent.transcript();
+        // system, user, assistant(call), tool result, note, final — ahead of the next model call
+        assert_eq!(transcript.len(), 6);
+        assert_eq!(transcript[4].content, "[memory]\nlanded");
+    }
     #[test]
     fn set_llm_hot_swaps_client_while_preserving_transcript() {
         let llm1 = FakeLlm::boxed(vec![Ok(Message::assistant("from first provider"))]);

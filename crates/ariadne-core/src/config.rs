@@ -477,6 +477,8 @@ pub struct MemoryConfig {
     pub enrich_timeout_ms: u64,
     pub recall_timeout_ms: u64,
     pub recall_chars: usize,
+    /// #95 layered & deferred deep-recall behavior (upstream `knowledge.deep*` / policy defaults).
+    pub deep: MemoryDeepConfig,
     pub soak: MemorySoakConfig,
 }
 
@@ -489,7 +491,50 @@ impl Default for MemoryConfig {
             enrich_timeout_ms: 20_000,
             recall_timeout_ms: 120_000,
             recall_chars: 2_400,
+            deep: MemoryDeepConfig::default(),
             soak: MemorySoakConfig::default(),
+        }
+    }
+}
+
+/// #95 deep-recall configuration. The defaults mirror `ariadne_know::deep::DeepConfig` (the engine's
+/// own defaults) — the two must stay in step; app.rs maps this section onto DeepConfig at build time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryDeepConfig {
+    /// rows one recall brings back (upstream Recaller limit).
+    pub limit: usize,
+    /// how much of each row ONE recall brings back (memory.recall_chars).
+    pub max_chars: usize,
+    /// a turn start waits UP TO this long for the pod's recall (knowledge.deep_ms).
+    pub deep_ms: u64,
+    /// ... and this long when the question is about the past; also the ceiling measured patience
+    /// climbs to and the before-final budget (knowledge.deep_recall_ms).
+    pub deep_recall_ms: u64,
+    /// the pod's recall block room, in tokens (knowledge.budget.deep_tokens).
+    pub deep_tokens: usize,
+    /// the turn's total room (knowledge.budget.max_turn_tokens).
+    pub max_turn_tokens: usize,
+    /// at most this many shift recalls per turn (knowledge.mid_turn.shift_deep_per_turn).
+    pub shift_deep_per_turn: usize,
+    /// ask the pod about the work in flight when a turn ends with an open ledger.
+    pub proactive: bool,
+    /// the memory is owed to the turn that asked: wait before finalizing.
+    pub deep_required: bool,
+}
+
+impl Default for MemoryDeepConfig {
+    fn default() -> Self {
+        Self {
+            limit: 24,
+            max_chars: 2_400,
+            deep_ms: 8_000,
+            deep_recall_ms: 20_000,
+            deep_tokens: 6_500,
+            max_turn_tokens: 4_000,
+            shift_deep_per_turn: 2,
+            proactive: true,
+            deep_required: true,
         }
     }
 }

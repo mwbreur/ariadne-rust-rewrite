@@ -72,7 +72,7 @@ pub fn is_bookkeeping(label: &str) -> bool {
     label.starts_with("derived:cluster:") || label.starts_with("ariadne:plan:")
 }
 
-fn row_of<'a>(row: &'a Value) -> &'a Value {
+fn row_of(row: &Value) -> &Value {
     // get()'s shape nests the row under "memory"; recall() rows are flat.
     row.get("memory").filter(|m| m.is_object()).unwrap_or(row)
 }
