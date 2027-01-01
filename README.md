@@ -258,6 +258,10 @@ Read [docs/PODS.md](docs/PODS.md) for how `ariadne` connects to:
 - **MazeMaker** (external long-term semantic memory graph)
 - **MCP servers** (external Streamable HTTP tool servers)
 
+## Support
+
+This is a hobby project and free to use. If you find it useful and would like to chip in toward the time and hosting behind it, you can do so via [PayPal](https://paypal.me/MichielBreur) — entirely optional, and appreciated.
+
 ## License
 
 [AGPL-3.0-or-later](LICENSE) (matching upstream [`ITERFORM/Ariadne`](https://github.com/ITERFORM/Ariadne) and `ariadne-desktop`).
