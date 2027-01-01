@@ -156,6 +156,7 @@ dependencies = [
 name = "ariadne-tools"
 version = "1.7.5"
 dependencies = [
+ "ariadne-core",
  "ariadne-desktop",
  "base64 0.23.1",
  "reqwest",

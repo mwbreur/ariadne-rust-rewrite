@@ -20,8 +20,9 @@ use ariadne_exec::{
 };
 use ariadne_know::{Catalogue, EngineeringQuery, RuleAction, TripwireEngine, engineering_task};
 use ariadne_tools::{
-    DeferredConfig, DesktopActionBudget, EnforcementCollector, MazeClient, McpClient, SandboxLauncher,
-    ToolEntry, ToolGate, ToolRegistry, WebsitePolicy, desktop_tool_entries_with_budget,
+    DeferredConfig, DesktopActionBudget, DesktopPerceiver, EnforcementCollector, MazeClient,
+    McpClient, SandboxLauncher, ToolEntry, ToolGate, ToolRegistry, WebsitePolicy,
+    desktop_tool_entries_full,
     fs_tool_entries, maze_tool_entries, mcp_tool_entries_with_cache, patch_tool_entries,
     shell_tool_entries_sandboxed, vision_tool_entries, web_tool_entries_with_policy,
 };
@@ -258,6 +259,10 @@ pub type SharedModelConfig = Arc<Mutex<ariadne_core::ModelConfig>>;
 pub struct RuntimeInfo {
     pub desktop_ready: bool,
     pub desktop_budget: Option<DesktopActionBudget>,
+    /// W20 always-aware perceiver shared between the registry's grounded tools
+    /// and the agent's turn-start perception hook.
+    pub desktop_perceiver: Option<Arc<DesktopPerceiver>>,
+    pub desktop_client: Option<Arc<dyn DesktopClient>>,
     pub maze_ready: bool,
     pub maze_client: Option<Arc<MazeClient>>,
     pub catalogue: Arc<Catalogue>,
@@ -1373,6 +1378,8 @@ pub fn build_registry_with_interrupt(
 
     let mut desktop_ready = false;
     let mut desktop_budget = None;
+    let mut desktop_perceiver = None;
+    let mut desktop_client = None;
     if cfg.desktop.enabled
         && cfg.desktop.validate().is_ok()
         && let Some(client) = make_desktop_client(cfg)
@@ -1381,14 +1388,18 @@ pub fn build_registry_with_interrupt(
         && resp.data.get("health").and_then(|v| v.as_str()) == Some("READY")
     {
         let budget = DesktopActionBudget::new(cfg.desktop.limits.max_actions_per_task);
-        for entry in desktop_tool_entries_with_budget(
-            client,
+        let perceiver = Arc::new(DesktopPerceiver::new());
+        for entry in desktop_tool_entries_full(
+            client.clone(),
             budget.clone(),
             cfg.desktop.capture.max_bytes,
+            Some(Arc::clone(&perceiver)),
         ) {
             reg.register(entry);
         }
         desktop_budget = Some(budget);
+        desktop_perceiver = Some(perceiver);
+        desktop_client = Some(client);
         desktop_ready = true;
     }
 
@@ -1451,6 +1462,8 @@ pub fn build_registry_with_interrupt(
     let info = RuntimeInfo {
         desktop_ready,
         desktop_budget,
+        desktop_perceiver,
+        desktop_client,
         maze_ready,
         maze_client,
         catalogue,
@@ -1603,6 +1616,21 @@ pub fn build_agent_with_interrupt(
                 Ok(text) if !text.trim().is_empty() && !text.contains("\"count\":0") => Some(text),
                 _ => None,
             }
+        }));
+    }
+    // W20: always-aware desktop perception — a compact <desktop-live> block plus
+    // one fresh frame when the screen changed, sharing the registry's perceiver.
+    if let Some(ref perc) = info.desktop_perceiver
+        && let Some(ref dc) = info.desktop_client
+    {
+        let c = Arc::clone(dc);
+        let p = Arc::clone(perc);
+        agent.set_turn_perception(Box::new(move |prompt: &str, has_vision: bool| {
+            if prompt.trim().chars().count() < 12 {
+                return None;
+            }
+            let (block, image) = p.perceive_turn(c.as_ref(), has_vision)?;
+            Some((block, image.into_iter().collect()))
         }));
     }
     if cfg.memory.auto_soak
