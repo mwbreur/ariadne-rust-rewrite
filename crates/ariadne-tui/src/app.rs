@@ -1347,6 +1347,12 @@ pub fn build_registry_with_interrupt(
     for entry in web_tool_entries_with_policy(policy) {
         reg.register(entry);
     }
+    // W17 (#94): expose the proposal tool when the execution fabric is enabled;
+    // the agent loop intercepts it before registry dispatch, so it never runs
+    // as an ordinary tool call.
+    if cfg.execution.fabric.enabled {
+        reg.register(ariadne_exec::proposal_tool_entry());
+    }
 
     let catalogue = if cfg.skills.enabled {
         let mut roots = vec![home.skills()];
@@ -1600,6 +1606,13 @@ pub fn build_agent_with_interrupt(
         None,
     ) {
         agent.set_execution_coordinator(coord);
+        agent.set_verified_outcome_hook(verified_outcome_feed(
+            home.skills(),
+            home.learn(),
+            cfg.learn.enabled,
+            cfg.learn.author,
+            cfg.learn.max_drafts_per_day,
+        ));
     }
     if let Some(n_ctx) = probed_props.and_then(|p| p.n_ctx)
         && n_ctx > 0
@@ -1814,6 +1827,65 @@ fn build_standing_index(pins_cfg: &BTreeMap<String, String>, client: &Arc<MazeCl
         })
         .collect();
     Arc::new(StandingIndex::new(pins))
+}
+
+/// W17 (#94) Phase 4: producer-side verified-outcome learn feed. The agent thread
+/// only pushes (upstream I9); ingestion rejects records without a verification
+/// reference, and authoring / kill switch / daily caps ride the existing
+/// SkillSink safety path. Errors are logged, never fatal to the turn.
+fn verified_outcome_feed(
+    skills_root: std::path::PathBuf,
+    learn_dir: std::path::PathBuf,
+    enabled: bool,
+    author_enabled: bool,
+    max_drafts_per_day: usize,
+) -> ariadne_agent::VerifiedOutcomeHook {
+    Arc::new(move |pr: &ariadne_exec::ProposalResult| {
+        if !enabled {
+            return;
+        }
+        let criteria = pr
+            .verification
+            .iter()
+            .filter_map(|v| {
+                Some(ariadne_learn::task_outcome::CriterionResult {
+                    criterion: v["criterion"].as_str()?.to_owned(),
+                    ok: v["ok"].as_bool().unwrap_or(false),
+                    evidence: v["evidence"].as_str().unwrap_or("").to_owned(),
+                })
+            })
+            .collect();
+        let tools = pr.payload["nodes"]
+            .as_array()
+            .map(|nodes| {
+                nodes
+                    .iter()
+                    .filter_map(|n| n["tool"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let outcome = ariadne_learn::task_outcome::VerifiedTaskOutcome {
+            task_id: pr.task_id.clone(),
+            graph_digest: pr.graph_digest.clone(),
+            task_state: pr.task_state.clone(),
+            criteria,
+            tools,
+        };
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Err(e) = ariadne_learn::task_outcome::ingest_verified_outcome(
+            &outcome,
+            &skills_root,
+            &learn_dir,
+            author_enabled,
+            max_drafts_per_day,
+            now_unix,
+        ) {
+            eprintln!("ariadne: verified-outcome learn feed skipped: {e}");
+        }
+    })
 }
 
 fn fabric_grants(

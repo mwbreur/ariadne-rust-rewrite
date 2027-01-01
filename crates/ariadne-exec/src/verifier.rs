@@ -630,6 +630,302 @@ pub fn commit_gate(
     }
 }
 
+// ---- W17 (Phase 2): task-level acceptance criteria ----
+
+/// A parsed task acceptance criterion (upstream `verifier.cpp`
+/// `parse_task_criterion`). Task criteria are machine-checkable and shell-free:
+/// a free-prose criterion, a build/test/runtime command, or an
+/// `invariant:command_succeeds:` expression is OUTSIDE the grammar — that is a
+/// validation error, so "no arbitrary shell as a task verifier" is structural.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum TaskCriterionKind {
+    #[default]
+    AllCommitted,
+    NodeResult,
+    Invariant,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskCriterion {
+    pub kind: TaskCriterionKind,
+    /// Set for [`TaskCriterionKind::NodeResult`] (`result:<node_id>:ok`).
+    pub node_id: String,
+    /// Set for [`TaskCriterionKind::Invariant`] (the expression after `invariant:`).
+    pub invariant: String,
+}
+
+/// Parse one criterion against the shell-free grammar. Mirrors upstream
+/// `parse_task_criterion` exactly:
+/// - `task:all_committed` — every node committed;
+/// - `result:<node_id>:ok` — the referenced node committed (predicate must be
+///   exactly `ok`, node id non-empty and colon-free);
+/// - `invariant:file_exists:<path>` (path non-empty) or
+///   `invariant:file_contains:<path>||<needle>` (both sides non-empty);
+/// - anything else → `None` (validation error upstream).
+pub fn parse_task_criterion(criterion: &str) -> Option<TaskCriterion> {
+    if criterion == "task:all_committed" {
+        return Some(TaskCriterion::default());
+    }
+    if let Some(rest) = criterion.strip_prefix("result:") {
+        let colon = rest.find(':')?;
+        if colon == 0 {
+            return None;
+        }
+        let (node_id, predicate) = (&rest[..colon], &rest[colon + 1..]);
+        if predicate != "ok" {
+            return None;
+        }
+        return Some(TaskCriterion {
+            kind: TaskCriterionKind::NodeResult,
+            node_id: node_id.to_owned(),
+            invariant: String::new(),
+        });
+    }
+    if let Some(expr) = criterion.strip_prefix("invariant:") {
+        // "file_exists:" is 12 bytes — the path must be non-empty.
+        let exists = expr.starts_with("file_exists:") && expr.len() > 12;
+        // "file_contains:" is 14 bytes — sep > 14 keeps the path non-empty and
+        // sep + 2 < len keeps the needle non-empty.
+        let contains = expr.starts_with("file_contains:")
+            && expr
+                .find("||")
+                .is_some_and(|sep| sep > 14 && sep + 2 < expr.len());
+        if exists || contains {
+            return Some(TaskCriterion {
+                kind: TaskCriterionKind::Invariant,
+                node_id: String::new(),
+                invariant: expr.to_owned(),
+            });
+        }
+        return None;
+    }
+    None
+}
+
+/// One evaluated criterion. `criterion` + `ok` + `evidence` are the fields the
+/// round-result payload carries back to the agent (upstream `task_verification`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskCriterionResult {
+    pub criterion: String,
+    pub ok: bool,
+    pub evidence: String,
+}
+
+/// Independent evaluation of task acceptance criteria after execution (upstream
+/// `verify_task_criteria`). `commitment` is `(node_id, committed)` pairs in
+/// graph order. Evaluation never trusts the executor's own verdict: invariants
+/// re-examine the workspace, commitments come from the journal chain. A
+/// criterion outside the grammar that reaches here (hand-built graph) fails
+/// closed rather than being trusted.
+pub fn evaluate_task_criteria(
+    criteria: &[String],
+    commitment: &[(String, bool)],
+    workspace: &Path,
+) -> Vec<TaskCriterionResult> {
+    let mut results = Vec::with_capacity(criteria.len());
+    let any_uncommitted = !commitment.iter().all(|(_, ok)| *ok);
+    for criterion in criteria {
+        let Some(parsed) = parse_task_criterion(criterion) else {
+            results.push(TaskCriterionResult {
+                criterion: criterion.clone(),
+                ok: false,
+                evidence: format!("criterion outside grammar: {criterion}"),
+            });
+            continue;
+        };
+        match parsed.kind {
+            TaskCriterionKind::AllCommitted => {
+                let ok = !any_uncommitted;
+                results.push(TaskCriterionResult {
+                    criterion: criterion.clone(),
+                    ok,
+                    evidence: if ok {
+                        "all nodes committed".to_owned()
+                    } else {
+                        "not every node committed".to_owned()
+                    },
+                });
+            }
+            TaskCriterionKind::NodeResult => {
+                match commitment.iter().find(|(id, _)| id == &parsed.node_id) {
+                    Some((_, ok)) => results.push(TaskCriterionResult {
+                        criterion: criterion.clone(),
+                        ok: *ok,
+                        evidence: if *ok {
+                            format!("node '{}' committed", parsed.node_id)
+                        } else {
+                            format!("node '{}' did not commit", parsed.node_id)
+                        },
+                    }),
+                    None => results.push(TaskCriterionResult {
+                        criterion: criterion.clone(),
+                        ok: false,
+                        evidence: format!("node '{}' has no commitment record", parsed.node_id),
+                    }),
+                }
+            }
+            TaskCriterionKind::Invariant => {
+                let (ok, evidence) = workspace_file_invariant(&parsed.invariant, workspace);
+                results.push(TaskCriterionResult {
+                    criterion: criterion.clone(),
+                    ok,
+                    evidence,
+                });
+            }
+        }
+    }
+    results
+}
+
+/// Shell-free file invariant resolved against the workspace (upstream
+/// `workspace_file_invariant`). `file_exists:<path>` and
+/// `file_contains:<path>||<needle>`; paths must be relative and stay inside
+/// the workspace — anything else fails closed.
+fn workspace_file_invariant(invariant: &str, workspace: &Path) -> (bool, String) {
+    if let Some(rel) = invariant.strip_prefix("file_exists:") {
+        return match resolve_under_workspace(workspace, rel) {
+            None => (false, format!("invariant path is not inside the workspace: '{rel}'")),
+            Some(path) => {
+                let ok = path.is_file();
+                (
+                    ok,
+                    format!(
+                        "file_exists:{} — {}",
+                        rel,
+                        if ok { "present" } else { "missing" }
+                    ),
+                )
+            }
+        };
+    }
+    if let Some(rest) = invariant.strip_prefix("file_contains:") {
+        let Some(sep) = rest.find("||") else {
+            return (
+                false,
+                format!("file_contains requires '<path>||<needle>': {invariant}"),
+            );
+        };
+        let (rel, needle) = (&rest[..sep], &rest[sep + 2..]);
+        let Some(path) = resolve_under_workspace(workspace, rel) else {
+            return (
+                false,
+                format!("invariant path is not inside the workspace: '{rel}'"),
+            );
+        };
+        return match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let ok = text.contains(needle);
+                (
+                    ok,
+                    format!(
+                        "file_contains:{} — {}",
+                        rel,
+                        if ok { "needle found" } else { "needle missing" }
+                    ),
+                )
+            }
+            Err(e) => (false, format!("file_contains:{} unreadable: {e}", rel)),
+        };
+    }
+    (false, format!("unknown invariant: {invariant}"))
+}
+
+/// Relative, traversal-free resolution of `rel` under `workspace`.
+fn resolve_under_workspace(workspace: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() {
+        return None;
+    }
+    let p = Path::new(rel);
+    if !p.is_relative() {
+        return None;
+    }
+    if p
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(workspace.join(p))
+}
+
+#[cfg(test)]
+mod task_criteria_tests {
+    use super::*;
+
+    #[test]
+    fn grammar_accepts_only_the_shell_free_forms() {
+        assert!(parse_task_criterion("task:all_committed").is_some());
+        let nr = parse_task_criterion("result:n1:ok").expect("node result");
+        assert_eq!(nr.kind, TaskCriterionKind::NodeResult);
+        assert_eq!(nr.node_id, "n1");
+        let inv = parse_task_criterion("invariant:file_exists:out.txt").expect("exists");
+        assert_eq!(inv.kind, TaskCriterionKind::Invariant);
+        assert!(parse_task_criterion("invariant:file_contains:out.txt||done").is_some());
+    }
+
+    #[test]
+    fn grammar_rejects_everything_else() {
+        // free prose and commands are outside the grammar (W17 Phase 2)
+        assert!(parse_task_criterion("the task is complete").is_none());
+        assert!(parse_task_criterion("invariant:command_succeeds:true").is_none());
+        assert!(parse_task_criterion("result::ok").is_none()); // empty node id
+        assert!(parse_task_criterion("result:n1:done").is_none()); // predicate must be ok
+        assert!(parse_task_criterion("invariant:file_exists:").is_none()); // empty path
+        assert!(parse_task_criterion("invariant:file_contains:a||").is_none()); // empty needle
+        assert!(parse_task_criterion("invariant:file_contains:nosep").is_none());
+    }
+
+    #[test]
+    fn all_committed_and_node_results_evaluate_from_commitment() {
+        let ws = std::env::temp_dir();
+        let all = |_ok: bool| vec!["task:all_committed".to_owned()];
+        let r = evaluate_task_criteria(&all(true), &[("n1".into(), true)], &ws);
+        assert!(r[0].ok && r[0].evidence == "all nodes committed");
+        let r = evaluate_task_criteria(
+            &all(false),
+            &[("n1".to_string(), true), ("n2".to_string(), false)],
+            &ws,
+        );
+        assert!(!r[0].ok);
+        let r = evaluate_task_criteria(
+            &[ "result:n1:ok".to_owned(), "result:ghost:ok".to_owned()],
+            &[("n1".into(), true)],
+            &ws,
+        );
+        assert!(r[0].ok && !r[1].ok); // unknown node fails closed
+    }
+
+    #[test]
+    fn invariants_re_examine_the_workspace() {
+        let dir = std::env::temp_dir().join(format!("ariadne-w17-inv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("out.txt"), "all done here").unwrap();
+
+        let ok = evaluate_task_criteria(
+            &[
+                "invariant:file_exists:out.txt".to_owned(),
+                "invariant:file_contains:out.txt||done".to_owned(),
+                "invariant:file_exists:missing.txt".to_owned(),
+                "invariant:file_contains:out.txt||absent".to_owned(),
+            ],
+            &[],
+            &dir,
+        );
+        assert!(ok[0].ok && ok[1].ok);
+        assert!(!ok[2].ok && !ok[3].ok);
+
+        // traversal and absolute paths fail closed
+        let esc = evaluate_task_criteria(
+            &["invariant:file_exists:../escape.txt".to_owned()],
+            &[],
+            &dir,
+        );
+        assert!(!esc[0].ok && esc[0].evidence.contains("not inside the workspace"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

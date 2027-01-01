@@ -17,6 +17,7 @@
 //! Exit codes: `0` success, `1` operational failure, `2` usage/refusal.
 
 pub mod corpus;
+pub mod derive;
 pub mod runner;
 pub mod scorecard;
 pub mod store;
@@ -105,6 +106,7 @@ fn dispatch(args: &[String], home: &Path) -> Result<i32, LabError> {
         "run" => cmd_run(rest, home),
         "score" => cmd_score(rest, home),
         "promote" => cmd_promote(rest, home),
+        "derive" => cmd_derive(rest, home),
         "rollback" => cmd_rollback(rest, home),
         "show" => cmd_show(rest, home),
         "--help" | "-h" | "help" => {
@@ -115,6 +117,40 @@ fn dispatch(args: &[String], home: &Path) -> Result<i32, LabError> {
             "unknown subcommand '{other}'; try `ariadne lab --help`"
         ))),
     }
+}
+
+/// `ariadne lab derive` — fold verified journaled bottlenecks into seq-cited
+/// hypotheses (W17 #94 Phase 5). Pure fold over journal bytes; nothing cached.
+fn cmd_derive(rest: &[String], _home: &Path) -> Result<i32, LabError> {
+    let mut journal: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--journal" => {
+                journal = Some(PathBuf::from(
+                    rest
+                        .get(i + 1)
+                        .ok_or_else(|| LabError::Usage("--journal needs a directory".to_owned()))?,
+                ));
+                i += 2;
+            }
+            other => return Err(LabError::Usage(format!("unknown derive argument '{other}'"))),
+        }
+    }
+    let journal =
+        journal.ok_or_else(|| LabError::Usage("derive needs --journal <dir>".to_owned()))?;
+    let hypotheses = crate::derive::derive(&journal)?;
+    if hypotheses.is_empty() {
+        println!("no journaled bottlenecks found in {}", journal.display());
+        return Ok(0);
+    }
+    for h in &hypotheses {
+        let cites: Vec<String> = h.cites.iter().map(u64::to_string).collect();
+        println!("- [{}] {}", h.signature, h.pattern);
+        println!("  tasks: {} | cited seqs: {}", h.task_ids.join(", "), cites.join(", "));
+        println!("  suggestion: {}", h.suggestion);
+    }
+    Ok(0)
 }
 
 fn now_unix() -> u64 {

@@ -82,6 +82,51 @@ pub enum JournalEntryKind {
     BatchRefused {
         reason: String,
     },
+    // ---- W17 (#94): autonomous execution loop records ----
+    /// A model-proposed graph revision was accepted and persisted (upstream
+    /// `GraphRevisionAccepted`). `revision_number` is 0 for a fresh task and
+    /// `max(1, next_revision)` for a resume; the digest anchors immutability.
+    GraphRevisionAccepted {
+        revision_number: u64,
+        graph_digest: String,
+        workspace: String,
+        source_revision: String,
+        requested_outcome: String,
+        acceptance_criteria: Vec<String>,
+    },
+    /// Per-node definition digest recorded before the node executes (upstream
+    /// per-node `definition_digest`); resume immutability compares these.
+    NodeDigestRecorded {
+        node_id: String,
+        digest: String,
+    },
+    /// Task-level verification opened (upstream `VerificationStarted`).
+    TaskVerifying {
+        verification_id: String,
+        checks: Vec<String>,
+        verifier: String,
+    },
+    /// One task acceptance criterion passed under independent evaluation.
+    TaskCheckPassed {
+        verification_id: String,
+        criterion: String,
+        evidence: String,
+        verifier: String,
+    },
+    /// One task acceptance criterion failed; the task may not claim Succeeded.
+    TaskCheckFailed {
+        verification_id: String,
+        criterion: String,
+        evidence: String,
+        verifier: String,
+    },
+    /// The task reached a terminal state (upstream `TaskTerminal`).
+    TaskTerminal {
+        committed: usize,
+        total: usize,
+        state: String,
+        graph_digest: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +215,12 @@ impl Journal {
 
     pub fn last_hash(&self) -> &str {
         &self.last_hash
+    }
+
+    /// The journal directory — resume reconstruction scans it (upstream
+    /// `journal_->dir()`).
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     pub fn last_seq(&self) -> u64 {
@@ -404,6 +455,151 @@ pub fn scan_records(dir: &Path) -> Result<Vec<JournalRecord>, ExecError> {
         )));
     }
     Ok(scan.records)
+}
+
+// ---- W17 (Phase 3): resume reconstruction from the durable journal ----
+
+/// What a prior round left behind for one node (upstream `NodeState` projection).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconstructedNodeState {
+    /// Committed with its definition digest — never re-executed on resume.
+    Committed { digest: String },
+    /// Finished but not committed (failed / refused / cancelled / gate-rejected).
+    Failed,
+    /// A pre-effect barrier exists with no terminal record: effects are
+    /// uncertain and an operator must decide (upstream `NeedsRecovery`).
+    NeedsRecovery,
+    /// Started but never reached a terminal record.
+    Pending,
+}
+
+/// One reconstructed task: its trusted metadata plus per-node states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconstructedTask {
+    pub workspace: String,
+    pub source_revision: String,
+    pub requested_outcome: String,
+    pub acceptance_criteria: Vec<String>,
+    /// Revision number the next accepted revision should carry (upstream
+    /// `next_revision`): one past the highest accepted number, 0 when none.
+    pub next_revision: u64,
+    pub nodes: std::collections::BTreeMap<String, ReconstructedNodeState>,
+}
+
+/// The whole-journal reconstruction. `clean` is false when any node sits in
+/// `NeedsRecovery`; a resume of an unclean journal is refused (fail-closed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reconstruction {
+    pub clean: bool,
+    pub tasks: std::collections::BTreeMap<String, ReconstructedTask>,
+}
+
+/// Rebuild task state from the verified journal chain (upstream `reconstruct`).
+/// Only chain-verified records count; a corrupt journal errs rather than
+/// guessing. Tasks are keyed by the `task_id` carried on each record.
+pub fn reconstruct(dir: &Path) -> Result<Reconstruction, ExecError> {
+    let records = scan_records(dir)?;
+    let mut tasks: std::collections::BTreeMap<String, ReconstructedTask> =
+        std::collections::BTreeMap::new();
+    // Barrier bookkeeping per task: node ids with effects possibly in flight.
+    let mut barriers: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    // Digests recorded before execution, keyed "task:node".
+    let mut digests: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    // Terminal markers per task+node.
+    let mut committed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut failed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut succeeded_uncommitted: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    for rec in &records {
+        let key = |node: &str| format!("{}:{node}", rec.task_id);
+        match &rec.kind {
+            JournalEntryKind::GraphRevisionAccepted {
+                revision_number,
+                workspace,
+                source_revision,
+                requested_outcome,
+                acceptance_criteria,
+                graph_digest: _,
+            } => {
+                let entry = tasks.entry(rec.task_id.clone()).or_insert_with(|| ReconstructedTask {
+                    workspace: String::new(),
+                    source_revision: String::new(),
+                    requested_outcome: String::new(),
+                    acceptance_criteria: Vec::new(),
+                    next_revision: 0,
+                    nodes: std::collections::BTreeMap::new(),
+                });
+                entry.workspace = workspace.clone();
+                entry.source_revision = source_revision.clone();
+                entry.requested_outcome = requested_outcome.clone();
+                entry.acceptance_criteria = acceptance_criteria.clone();
+                entry.next_revision = (revision_number + 1).max(entry.next_revision);
+            }
+            JournalEntryKind::PreEffectBarrier { node_ids } => {
+                let set = barriers.entry(rec.task_id.clone()).or_default();
+                for id in node_ids {
+                    set.insert(id.clone());
+                }
+            }
+            JournalEntryKind::NodeDigestRecorded { node_id, digest } => {
+                digests.insert(key(node_id), digest.clone());
+            }
+            JournalEntryKind::NodeCompleted { node_id, status, .. } => {
+                if status == "succeeded" {
+                    succeeded_uncommitted.insert(key(node_id));
+                } else {
+                    failed.insert(key(node_id));
+                }
+            }
+            JournalEntryKind::NodeCheckFailed { node_id, .. } => {
+                failed.insert(key(node_id));
+            }
+            JournalEntryKind::NodeCommitted { node_id } => {
+                committed.insert(key(node_id));
+            }
+            _ => {}
+        }
+    }
+
+    let mut clean = true;
+    for (task_id, task) in tasks.iter_mut() {
+        // Every node this task touched: committed, failed, barrier-listed, or
+        // succeeded-without-commit.
+        let mut ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for set in [&committed, &failed, &succeeded_uncommitted] {
+            for k in set {
+                if let Some((t, n)) = k.split_once(':') && t == *task_id {
+                    ids.insert(n.to_owned());
+                }
+            }
+        }
+        if let Some(set) = barriers.get(task_id) {
+            ids.extend(set.iter().cloned());
+        }
+        for id in ids {
+            let k = format!("{task_id}:{id}");
+            let state = if committed.contains(&k) {
+                ReconstructedNodeState::Committed {
+                    digest: digests.get(&k).cloned().unwrap_or_default(),
+                }
+            } else if failed.contains(&k) {
+                ReconstructedNodeState::Failed
+            } else if barriers
+                .get(task_id)
+                .is_some_and(|s| s.contains(&id))
+                && !succeeded_uncommitted.contains(&k)
+            {
+                clean = false;
+                ReconstructedNodeState::NeedsRecovery
+            } else {
+                ReconstructedNodeState::Pending
+            };
+            task.nodes.insert(id, state);
+        }
+    }
+
+    Ok(Reconstruction { clean, tasks })
 }
 
 fn chain_hash(seq: u64, prev_hash: &str, task_id: &str, ts_unix: u64, kind_json: &str) -> String {

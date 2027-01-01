@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ariadne_core::{
     ImageRef, Message, collapse_system_messages, drop_image_parts, extract_tool_images,
 };
-use ariadne_exec::ExecutionCoordinator;
+use ariadne_exec::{PROPOSAL_TOOL_NAME, ExecutionCoordinator};
 use ariadne_tools::{desktop_contract, ToolRegistry};
 
 use crate::llm::{LlmClient, LlmError, LlmEvent};
@@ -74,6 +74,9 @@ pub type CallObserverHook = Box<dyn Fn(&str, &str, bool) + Send>;
 /// #95: at each round boundary after tools ran, Some(note) rides a deep-recall answer that landed
 /// while the turn was working (upstream AfterTools placement).
 pub type DeepDeliveryHook = Box<dyn Fn() -> Option<String> + Send>;
+/// W17 (#94) Phase 4: producer-side verified-outcome learning hook (upstream
+/// push-only invariant I9 — only the agent thread calls in; never blocking).
+pub type VerifiedOutcomeHook = Arc<dyn Fn(&ariadne_exec::ProposalResult) + Send + Sync>;
 
 pub struct Agent {
     llm: Box<dyn LlmClient>,
@@ -91,6 +94,7 @@ pub struct Agent {
     call_observer_hook: Option<CallObserverHook>,
     deep_delivery_hook: Option<DeepDeliveryHook>,
     coordinator: Option<Arc<ExecutionCoordinator>>,
+    verified_outcome_hook: Option<VerifiedOutcomeHook>,
 }
 
 fn is_tools_unsupported_error(status: u16, body: &str) -> bool {
@@ -253,6 +257,7 @@ impl Agent {
             call_observer_hook: None,
             deep_delivery_hook: None,
             coordinator: None,
+            verified_outcome_hook: None,
         }
     }
 
@@ -301,6 +306,16 @@ impl Agent {
     /// Attach an optional `ExecutionCoordinator` for validated/journaled batch dispatch.
     pub fn set_execution_coordinator(&mut self, coordinator: Arc<ExecutionCoordinator>) {
         self.coordinator = Some(coordinator);
+    }
+
+    /// W17 (#94) Phase 4: producer-side hook for verified-outcome learning.
+    /// Called on the agent thread after a NON-refused proposal round result —
+    /// only verified outcomes may feed the learn pipeline (upstream push-only, I9).
+    pub fn set_verified_outcome_hook(
+        &mut self,
+        hook: VerifiedOutcomeHook,
+    ) {
+        self.verified_outcome_hook = Some(hook);
     }
 
     /// Share an external interrupt flag (e.g. parent agent's `Esc` / `Ctrl+C` flag).
@@ -626,6 +641,34 @@ impl Agent {
             if self.approval_hook.is_none()
                 && let Some(ref coord) = self.coordinator
             {
+                // W17 (#94): a proposal submission is intercepted before batch
+                // dispatch — it is never executed as an ordinary tool call, and
+                // the structured round result rides back on the ORIGINAL call id.
+                if let [tc] = calls.as_slice()
+                    && tc.name == PROPOSAL_TOOL_NAME
+                {
+                    let pr = coord.run_proposal(&tc.arguments);
+                    sink(AgentEvent::ToolCall {
+                        id: tc.id.clone(),
+                        name: tc.name.clone(),
+                        arguments: tc.arguments.clone(),
+                    });
+                    let mut content = redact_secrets(&pr.payload.to_string());
+                    cap_text(&mut content, TOOL_OUTPUT_CAP_BYTES);
+                    sink(AgentEvent::ToolResult {
+                        id: tc.id.clone(),
+                        name: tc.name.clone(),
+                        ok: !pr.refused,
+                        output: content.clone(),
+                    });
+                    self.tape.push(Message::tool(tc.id.clone(), content));
+                    // W17 (#94) Phase 4: only VERIFIED outcomes feed the learn pipeline;
+                    // refused proposals were never executed and carry no verification reference.
+                    if !pr.refused && let Some(hook) = &self.verified_outcome_hook {
+                        hook(&pr);
+                    }
+                    continue;
+                }
                 let cr = coord.run(&calls);
                 if cr.handled {
                     for (tc, outcome) in calls.into_iter().zip(cr.results) {
@@ -1062,6 +1105,160 @@ mod tests {
         assert!(!results[1].1 && results[1].2.contains("execution fabric refused"));
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn proposal_tool_is_intercepted_and_answered_on_the_original_call_id() {
+        let base =
+            std::env::temp_dir().join(format!("ariadne-agent-proposal-{}", std::process::id()));
+        let ws = base.join("ws");
+        let jdir = base.join("jnl");
+        let _ = std::fs::create_dir_all(&ws);
+        let _ = std::fs::create_dir_all(&jdir);
+
+        let mut reg = ToolRegistry::new();
+        reg.register(ToolEntry {
+            name: ariadne_exec::PROPOSAL_TOOL_NAME.to_owned(),
+            toolset: "exec".to_owned(),
+            description: "submit an execution graph proposal".to_owned(),
+            parameters: json!({"type": "object"}),
+            // If this ever reaches registry dispatch the test fails loudly.
+            handler: Some(Arc::new(|_| panic!("proposal must be intercepted before dispatch"))),
+        });
+        let reg = Arc::new(reg);
+
+        let coord = Arc::new(ariadne_exec::ExecutionCoordinator::new(
+            Arc::clone(&reg),
+            ariadne_exec::CoordinatorOptions {
+                enabled: true,
+                workspace: ws.clone(),
+                journal_dir: Some(jdir.clone()),
+                ..Default::default()
+            },
+        ));
+
+        let mut call_p = Message::assistant("");
+        call_p.tool_calls = vec![ToolCall {
+            id: "p1".to_owned(),
+            name: ariadne_exec::PROPOSAL_TOOL_NAME.to_owned(),
+            arguments: "{not json}".to_owned(),
+        }];
+        let llm = FakeLlm::boxed(vec![Ok(call_p), Ok(Message::assistant("done"))]);
+        let mut agent = Agent::new(llm, reg, "sys", AgentOptions::default());
+        agent.set_execution_coordinator(coord);
+
+        let mut result_ids = Vec::new();
+        let out = agent.run("test proposal intercept", &mut |ev| {
+            if let AgentEvent::ToolResult { id, ok, output, .. } = ev {
+                result_ids.push(id);
+                assert!(!ok, "refused proposal reports failure");
+                assert!(
+                    output.contains("invalid proposal JSON"),
+                    "refusal must explain itself: {output}"
+                );
+            }
+        });
+        assert_eq!(out, RunOutcome::Finished);
+        assert_eq!(
+            result_ids,
+            vec!["p1".to_owned()],
+            "the round result rides back on the original call id"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn verified_outcome_hook_fires_only_for_executed_rounds() {
+        // W17 (#94) Phase 4: refused proposals carry no verified outcome and must
+        // not feed the learn pipeline; executed rounds fire the hook with journal refs.
+        let base = std::env::temp_dir().join(format!("ariadne-agent-feed-{}", std::process::id()));
+        let ws = base.join("ws");
+        let jdir = base.join("jnl");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&jdir).unwrap();
+
+        let mut reg = ToolRegistry::new();
+        reg.register(ToolEntry {
+            name: ariadne_exec::PROPOSAL_TOOL_NAME.to_owned(),
+            toolset: "exec".to_owned(),
+            description: "submit an execution graph proposal".to_owned(),
+            parameters: json!({"type": "object"}),
+            handler: Some(Arc::new(|_| panic!("proposal must be intercepted before dispatch"))),
+        });
+        reg.register(ToolEntry {
+            name: "read_file".to_owned(),
+            toolset: "fs".to_owned(),
+            description: "read a file".to_owned(),
+            parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
+            handler: Some(Arc::new(|a| Ok(format!("content-of-{}", a["path"].as_str().unwrap_or(""))))),
+        });
+        let reg = Arc::new(reg);
+
+        let coord = Arc::new(ariadne_exec::ExecutionCoordinator::new(
+            Arc::clone(&reg),
+            ariadne_exec::CoordinatorOptions {
+                enabled: true,
+                workspace: ws.clone(),
+                journal_dir: Some(jdir.clone()),
+                grants: vec![ariadne_exec::CapabilityGrant {
+                    capability: "fs.read".to_owned(),
+                    scope: ws.display().to_string(),
+                    issuer: "local_policy".to_owned(),
+                    budget: 5,
+                    expires_unix: 0,
+                }],
+                ..Default::default()
+            },
+        ));
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let s = Arc::clone(&seen);
+        let hook: VerifiedOutcomeHook = Arc::new(move |pr| {
+            s.lock()
+                .unwrap()
+                .push(format!("{}:{}", pr.task_id, pr.task_state));
+        });
+
+        // Round 1: malformed proposal -> refused -> never executed -> no feed.
+        let mut call_bad = Message::assistant("");
+        call_bad.tool_calls = vec![ToolCall {
+            id: "b1".to_owned(),
+            name: ariadne_exec::PROPOSAL_TOOL_NAME.to_owned(),
+            arguments: "{bad}".to_owned(),
+        }];
+        let llm1 = FakeLlm::boxed(vec![Ok(call_bad), Ok(Message::assistant("done"))]);
+        let mut agent1 = Agent::new(llm1, Arc::clone(&reg), "sys", AgentOptions::default());
+        agent1.set_execution_coordinator(Arc::clone(&coord));
+        agent1.set_verified_outcome_hook(Arc::clone(&hook));
+        assert_eq!(agent1.run("feed refused", &mut |_| {}), RunOutcome::Finished);
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "refused proposals carry no verified outcome"
+        );
+
+        // Round 2: valid proposal -> executed + verified -> feed fires with journal refs.
+        let good = json!({
+            "task": {"requested_outcome": "read", "acceptance_criteria": ["task:all_committed"]},
+            "nodes": [{"id": "n1", "tool": "read_file", "arguments": {"path": ws.join("a.txt")}}],
+        });
+        let mut call_ok = Message::assistant("");
+        call_ok.tool_calls = vec![ToolCall {
+            id: "g1".to_owned(),
+            name: ariadne_exec::PROPOSAL_TOOL_NAME.to_owned(),
+            arguments: good.to_string(),
+        }];
+        let llm2 = FakeLlm::boxed(vec![Ok(call_ok), Ok(Message::assistant("done"))]);
+        let mut agent2 = Agent::new(llm2, reg, "sys", AgentOptions::default());
+        agent2.set_execution_coordinator(coord);
+        agent2.set_verified_outcome_hook(hook);
+        assert_eq!(agent2.run("feed accepted", &mut |_| {}), RunOutcome::Finished);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "exactly one verified feed: {seen:?}");
+        assert!(seen[0].ends_with(":succeeded"), "terminal state must ride along: {}", seen[0]);
+        assert!(!seen[0].starts_with(":") && !seen[0].contains(": "), "journal task id present");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
