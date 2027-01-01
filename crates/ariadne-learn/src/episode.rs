@@ -48,6 +48,35 @@ impl Episode {
     }
 }
 
+/// Navigation / shell-utility vocabulary that must never name a learned flow.
+///
+/// Mirrors the upstream `dd/learn/vocab.hpp` blocklist (issue #62): a long
+/// run of `cd`/`grep`/`echo`-style steps is navigation, not a reusable
+/// workflow, so detectors, `TemplateAuthor`, and `Reviewer` all refuse
+/// drafts whose flow name is exactly one of these utilities.
+pub const NAVIGATION_VOCAB: &[&str] = &[
+    "cd", "ls", "pwd", "echo", "cat", "grep", "find", "head", "tail", "which", "where", "dir",
+    "type", "more", "less", "clear", "cls", "history", "env", "set", "export", "alias", "whoami",
+    "hostname", "date", "true", "false", "test", "printf", "touch", "mkdir", "rmdir", "cp", "mv",
+    "rm", "chmod", "chown", "ln", "stat", "file", "wc", "sort", "uniq", "cut", "tr", "xargs",
+    "tee", "diff", "tar", "zip", "unzip", "curl", "wget", "ping", "ps", "kill", "jobs", "fg",
+    "bg", "sleep", "open", "start", "explorer", "xdg-open",
+];
+
+/// True when `name` is exactly a navigation/utility word, ignoring any
+/// directory prefix, a trailing `.exe`, surrounding whitespace, and case.
+pub fn is_navigation_vocab(name: &str) -> bool {
+    let leaf = name
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let leaf = leaf.strip_suffix(".exe").unwrap_or(&leaf);
+    NAVIGATION_VOCAB.contains(&leaf)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DetectionKind {
@@ -197,6 +226,11 @@ impl LongSuccess {
         } else {
             window.topic.trim().to_owned()
         };
+        // Issue #62: a utility-named flow (e.g. a long `cd`/`grep` run with
+        // no topic) is navigation, not a learnable workflow.
+        if is_navigation_vocab(&sig) {
+            return None;
+        }
         Some(Detection {
             kind: DetectionKind::LongSuccess,
             signature: sig,
@@ -340,5 +374,26 @@ mod tests {
         assert!((d.score - 1.0).abs() < 1e-9);
         assert!(!pinned.is_armed());
         assert!(pinned.detect(&ep).is_none());
+    }
+
+    #[test]
+    fn navigation_vocab_is_refused_as_flow_name() {
+        assert!(is_navigation_vocab("cd"));
+        assert!(is_navigation_vocab("  GREP "));
+        assert!(is_navigation_vocab("/usr/bin/echo"));
+        assert!(is_navigation_vocab(r"C:\Windows\System32\find.exe"));
+        assert!(!is_navigation_vocab("cargo"));
+        assert!(!is_navigation_vocab("grep-then-fix"));
+        assert!(!is_navigation_vocab(""));
+
+        // A long clean run of a utility binary with no topic must not be
+        // detected as a learnable flow, while a named topic still can be.
+        let mut ep = Episode::new("");
+        for r in 1..=8 {
+            ep.push_bounded(step(r, "run_terminal", "grep", true, ""), 16);
+        }
+        assert!(LongSuccess::default().detect(&ep).is_none());
+        ep.topic = "triage-logs".to_owned();
+        assert!(LongSuccess::default().detect(&ep).is_some());
     }
 }

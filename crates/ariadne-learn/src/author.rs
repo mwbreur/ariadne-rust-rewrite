@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::episode::Detection;
+use crate::episode::{Detection, is_navigation_vocab};
 use crate::{LearnError, Ledger, RecordKind, Stats};
 
 pub const KILL_SWITCH_FILE: &str = "OFF";
@@ -124,6 +124,11 @@ impl TemplateAuthor {
         } else {
             "episode"
         };
+        // Issue #62: refuse utility-named flow drafts at authoring time too,
+        // not only in the detector (detections can arrive from other paths).
+        if is_navigation_vocab(raw_title) {
+            return None;
+        }
         let slug = slugify(&format!("{}-{raw_title}", det.kind.as_str()));
         if slug.is_empty() {
             return None;
@@ -201,6 +206,17 @@ impl Reviewer {
         let name = draft.name.trim();
         if name.is_empty() || !is_safe_skill_name(name) {
             return ReviewVerdict::Rejected("invalid or empty skill name".to_owned());
+        }
+        // Issue #62: last line of defence — refuse drafts whose flow name
+        // (after any generated kind prefix) is navigation vocabulary.
+        let flow_name = ["fixed-", "long-", "pinned-"]
+            .iter()
+            .find_map(|prefix| name.strip_prefix(prefix))
+            .unwrap_or(name);
+        if is_navigation_vocab(flow_name) {
+            return ReviewVerdict::Rejected(format!(
+                "draft name '{name}' is navigation vocabulary, not a workflow"
+            ));
         }
         if draft.body.trim().len() < 24 {
             return ReviewVerdict::Rejected("draft body too short (< 24 chars)".to_owned());
@@ -1047,6 +1063,29 @@ mod tests {
             ReviewVerdict::Rejected(_)
         ));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn utility_named_flows_are_refused_by_author_and_reviewer() {
+        // Issue #62: `cd`/`grep`/`echo`-named drafts are navigation, not skills.
+        let mut det = sample_detection();
+        det.signature = "grep".to_owned();
+        det.slice.topic = "grep".to_owned();
+        assert!(TemplateAuthor::author(&det).is_none());
+
+        let root = temp_dir("vocab");
+        let mut draft = TemplateAuthor::author(&sample_detection()).unwrap();
+        for name in ["cd", "long-grep", "pinned-echo"] {
+            draft.name = name.to_owned();
+            assert!(
+                matches!(Reviewer::review(&draft, &root), ReviewVerdict::Rejected(_)),
+                "expected {name} to be refused"
+            );
+        }
+        // A workflow that merely mentions a utility is still allowed.
+        draft.name = "fixed-grep-then-verify".to_owned();
+        assert_eq!(Reviewer::review(&draft, &root), ReviewVerdict::Approved);
         let _ = fs::remove_dir_all(&root);
     }
 
