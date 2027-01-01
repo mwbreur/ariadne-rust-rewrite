@@ -89,8 +89,14 @@ impl Default for LoggingConfig {
 #[serde(default)]
 pub struct ContextConfig {
     pub payload_tape: bool,
+    /// Newest reasoning blocks kept whole at an epoch start; older ones are dropped
+    /// from the prompt (soaked into MazeMaker when the memory hook is attached).
     pub reasoning_window: usize,
     pub tool_group_ttl: usize,
+    /// Newest image-bearing messages kept whole at an epoch start (< 0 keeps all).
+    /// Payloads are only ever dropped at an epoch boundary — never per request —
+    /// so the KV-cache prefix survives new screenshots (upstream 68c3752).
+    pub image_window: i64,
 }
 
 impl Default for ContextConfig {
@@ -99,6 +105,7 @@ impl Default for ContextConfig {
             payload_tape: true,
             reasoning_window: 3,
             tool_group_ttl: 8,
+            image_window: 4,
         }
     }
 }
@@ -1323,6 +1330,7 @@ context:
   payload_tape: true
   reasoning_window: 5
   tool_group_ttl: 12
+  image_window: 6
 compression:
   fast_layer_tokens: 65536
   watermarks:
@@ -1362,6 +1370,8 @@ command_denylist: ["mkfs", "dd"]
         assert_eq!(cfg.logging.level, "debug");
         assert_eq!(cfg.context.reasoning_window, 5);
         assert_eq!(cfg.context.tool_group_ttl, 12);
+        assert_eq!(cfg.context.image_window, 6);
+        assert_eq!(Config::default().context.image_window, 4);
         assert_eq!(cfg.compression.fast_layer_tokens, 65_536);
         assert_eq!(cfg.compression.watermarks.high, 0.85);
         assert!(!cfg.compression.prewarm);

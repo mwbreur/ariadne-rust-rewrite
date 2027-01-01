@@ -501,6 +501,7 @@ fn run_one_subagent(
     };
     let mut child = Agent::new(Box::new(llm), Arc::clone(child_registry), sys, opts)
         .with_interrupt(Arc::clone(parent_interrupt));
+    child.set_context_policies(cfg.context.reasoning_window, cfg.context.image_window);
     if let Some(coord) = build_coordinator(
         None,
         cfg,
@@ -1575,6 +1576,7 @@ pub fn build_agent_with_interrupt(
     {
         agent.set_window(n_ctx as i64);
     }
+    agent.set_context_policies(cfg.context.reasoning_window, cfg.context.image_window);
     if cfg.memory.auto_recall
         && let Some(ref client) = info.maze_client
     {
