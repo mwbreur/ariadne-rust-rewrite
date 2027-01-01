@@ -1074,8 +1074,7 @@ mod tests {
         let loaded = crate::session::load_session(&dir, "s-legacy2").unwrap();
         assert!(
             loaded.session_key.starts_with("dd-"),
-            "key backfilled: {}",
-            loaded.session_key
+            "legacy session gets a dd- key backfilled"
         );
         let idx = crate::session::load_key_index(&dir);
         assert_eq!(

@@ -165,7 +165,9 @@ pub fn save_session(sessions_dir: &Path, session: &Session) -> Result<PathBuf, S
             updated_unix: stored.updated_unix,
         },
     ) {
-        eprintln!("warning: session '{}' saved but keyed index not updated: {e}", session.id);
+        // Cleartext-logging guard (CodeQL rust/cleartext-logging): never echo the
+        // session id/key into logs; the io error already carries the path context.
+        eprintln!("warning: session persisted but keyed index not updated: {e}");
     }
     Ok(target)
 }
@@ -446,7 +448,7 @@ mod tests {
         // Phase A ("process 1"): build + save a keyed session into a fresh dir.
         let dir = temp_dir("ddkey");
         let key = new_session_key();
-        assert!(key.starts_with("dd-"), "keys carry the dd- prefix: {key}");
+        assert!(key.starts_with("dd-"), "keys carry the dd- prefix");
         let transcript = vec![
             Message::system("sys"),
             Message::user("play chess"),
