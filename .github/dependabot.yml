@@ -1,11 +1,12 @@
-# Monthly, grouped updates to keep PR noise low for a solo maintainer.
+# Weekly, grouped updates; minor/patch grouping keeps PR noise low for a
+# solo maintainer (issue #73 acceptance: weekly cadence).
 # Major-version bumps stay ungrouped so they get individual review.
 version: 2
 updates:
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     open-pull-requests-limit: 5
     groups:
       cargo-minor-patch:
@@ -15,5 +16,5 @@ updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     open-pull-requests-limit: 3

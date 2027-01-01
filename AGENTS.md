@@ -41,3 +41,5 @@ cargo build --release --bin ariadne
 - Releases use annotated semver tags (`vX.Y.Z`) matching `[workspace.package].version` in `Cargo.toml` and an entry in `CHANGELOG.md`.
 - Never commit API keys, tokens, SSH/VNC passwords, or private host credentials.
 - Avoid killing or overwriting a user's running Desktop `ariadne.exe` unless explicitly asked.
+- Dependency policy (issue #73, decided 2027-01-01): Dependabot runs **weekly** for `cargo` and `github-actions`, with minor/patch updates grouped and major-version bumps kept separate for individual review. GitHub Actions are referenced by moving major tags (`actions/checkout@v4`) — tag pinning is the recorded decision because SHA pinning adds a manual update burden a solo maintainer cannot reliably keep current; Dependabot's github-actions ecosystem keeps the tags fresh instead. Revisit SHA pinning after a supply-chain incident or if Dependabot noise becomes a problem.
+- The scheduled `cargo audit` job (`.github/workflows/audit.yml`) is **notify-only**: it runs on schedule/dispatch, never on push/PR, so findings never block merges. Triage advisories manually.
