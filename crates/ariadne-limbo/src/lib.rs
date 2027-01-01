@@ -12,6 +12,7 @@
 //! and `run_limbo` reports an honest refusal (exit code 2).
 
 pub mod bench;
+pub mod manifest;
 pub mod proc;
 #[cfg(unix)]
 pub mod spawn;

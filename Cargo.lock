@@ -146,6 +146,9 @@ version = "1.7.5"
 dependencies = [
  "libc",
  "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
