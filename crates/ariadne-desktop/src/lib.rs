@@ -9,6 +9,7 @@
 //! - `binary` bytes (optional; used only for PNG screenshots on `desktop_snapshot`)
 
 pub mod transport;
+pub mod frame_watcher;
 
 use std::path::PathBuf;
 
@@ -19,6 +20,7 @@ use thiserror::Error;
 pub use transport::{TcpProxyClient, exchange_stream};
 #[cfg(unix)]
 pub use transport::UnixSocketClient;
+pub use frame_watcher::{DEFAULT_POLL_INTERVAL, DesktopFrameWatcher, WarmFrame};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const HEADER_BYTES: usize = 8;

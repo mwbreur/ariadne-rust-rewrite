@@ -13,7 +13,7 @@ use ariadne_agent::{
 use ariadne_core::{AriadneHome, Config};
 use ariadne_core::providers::ProviderStore;
 use ariadne_cron::{JobStore, TickLock, TurnGate};
-use ariadne_desktop::{DesktopClient, TcpProxyClient};
+use ariadne_desktop::{DesktopClient, DesktopFrameWatcher, TcpProxyClient};
 use ariadne_exec::{
     CapabilityGrant, CoordinatorOptions, ExecutionCoordinator, ExecutionProfile, ShellSandboxLauncher,
     grants_from_config, narrow_child_grants, parse_execution_profile, sandbox_policy_from_grants,
@@ -1389,6 +1389,12 @@ pub fn build_registry_with_interrupt(
     {
         let budget = DesktopActionBudget::new(cfg.desktop.limits.max_actions_per_task);
         let perceiver = Arc::new(DesktopPerceiver::new());
+        // W21 (#90): warm-frame poller — perception reads a fresh frame from the poller
+        // instead of paying a desktop_snapshot round-trip on every turn boundary. The
+        // perceiver owns it from here; Drop stops+joins the poller thread at shutdown.
+        let watcher = Arc::new(DesktopFrameWatcher::new(Arc::clone(&client)));
+        watcher.start();
+        perceiver.set_watcher(watcher);
         for entry in desktop_tool_entries_full(
             client.clone(),
             budget.clone(),

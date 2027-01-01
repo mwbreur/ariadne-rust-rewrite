@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use ariadne_core::ImageRef;
-use ariadne_desktop::{DesktopClient, DesktopError, ErrorCode, ResponseEnvelope};
+use ariadne_desktop::{
+    DesktopClient, DesktopError, DesktopFrameWatcher, ErrorCode, ResponseEnvelope, WarmFrame,
+};
 use base64::Engine;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -534,10 +536,6 @@ fn json_i64(v: &Value, key: &str) -> i64 {
     v.get(key).and_then(Value::as_i64).unwrap_or(0)
 }
 
-fn str_field(v: &Value, key: &str) -> String {
-    v.get(key).and_then(Value::as_str).unwrap_or("").to_owned()
-}
-
 /// The trailing `[[IMAGE ...]]` marker line for one attached PNG frame.
 fn image_marker_line(png: &[u8]) -> String {
     let hex = sha256_hex(png);
@@ -557,15 +555,21 @@ struct PerceiverState {
     last_capture_id: i64,
 }
 
-/// Always-aware turn-start desktop perception (upstream d7a86a3).
+/// Always-aware turn-start desktop perception (upstream d7a86a3; warm-frame poller 686bac7).
 ///
 /// One `desktop_snapshot` per user turn builds a compact `<desktop-live>` block
 /// (screen size, focused app, window list) and attaches the live PNG frame only
 /// when it actually changed since the previous turn — an unchanged screen costs
 /// no tokens. The same state doubles as the auto-grounding anchor for
-/// coordinate verbs (capture_id/revision).
+/// coordinate verbs (capture_id/revision). With a warm-frame poller attached via
+/// `set_watcher`, the turn reads the poller's fresh frame instead of paying a capture
+/// round-trip on the turn boundary; the live snapshot stays the fallback.
 pub struct DesktopPerceiver {
     state: Mutex<PerceiverState>,
+    /// The warm-frame poller. When set, perceive_turn() reads the freshest frame from this
+    /// watcher instead of calling the daemon (upstream 686bac7). Owned by the app wiring;
+    /// the perceiver borrows it via Arc. None = live-snapshot path only.
+    watcher: Mutex<Option<Arc<DesktopFrameWatcher>>>,
 }
 
 impl Default for DesktopPerceiver {
@@ -578,7 +582,14 @@ impl DesktopPerceiver {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(PerceiverState::default()),
+            watcher: Mutex::new(None),
         }
+    }
+
+    /// Attach the warm-frame poller. The perceiver borrows it; the clone held here keeps the
+    /// poller thread alive for the perceiver's lifetime, and Drop stops+joins it.
+    pub fn set_watcher(&self, watcher: Arc<DesktopFrameWatcher>) {
+        *self.watcher.lock().unwrap() = Some(watcher);
     }
 
     pub fn last_capture_id(&self) -> i64 {
@@ -606,55 +617,36 @@ impl DesktopPerceiver {
 
     /// Perceive one turn start: returns the `<desktop-live>` block plus the PNG
     /// frame to attach (Some only when `has_vision`, apps are visible, and the
-    /// frame changed). `None` when desktopd is unreachable — turns still run.
+    /// frame changed). Prefers the warm frame the poller keeps fresh; falls back
+    /// to a live snapshot when the watcher is absent or has not captured yet.
+    /// `None` when desktopd is unreachable — turns still run.
     pub fn perceive_turn(
         &self,
         client: &dyn DesktopClient,
         has_vision: bool,
     ) -> Option<(String, Option<ImageRef>)> {
-        let (resp, binary) = client.call("desktop_snapshot", json!({})).ok()?;
-        if !resp.ok {
-            return None;
-        }
-        let sw = json_i64(&resp.data, "screen_width");
-        let sh = json_i64(&resp.data, "screen_height");
-        let capture_id = json_i64(&resp.data, "capture_id");
-        let revision = resp.revision;
-        let mut focused = str_field(&resp.data, "focused_window_title");
-        if focused.is_empty() {
-            focused = str_field(&resp.data, "focus");
-        }
-        let mut win_lines = String::new();
-        let mut app_count: i64 = 0;
-        if let Some(windows) = resp.data.get("windows").and_then(Value::as_array) {
-            for wp in windows {
-                let title = str_field(wp, "title");
-                if title.contains("i3bar") {
-                    continue;
+        // Prefer the warm frame the poller keeps fresh; fall back to a live snapshot when
+        // the watcher is absent or has not captured yet (daemon still booting, or off).
+        let warm = self.watcher.lock().unwrap().clone().and_then(|w| w.latest());
+        let frame: Arc<WarmFrame> = match warm {
+            Some(f) => f,
+            None => {
+                let (resp, binary) = client.call("desktop_snapshot", json!({})).ok()?;
+                if !resp.ok {
+                    return None;
                 }
-                if wp.get("visible").and_then(Value::as_bool) == Some(false) {
-                    continue;
-                }
-                app_count += 1;
-                let focused_flag = wp.get("focused").and_then(Value::as_bool).unwrap_or(false);
-                win_lines.push_str(&format!(
-                    "- id={}{} \"{}\" ({} {} {}x{})\n",
-                    json_i64(wp, "id"),
-                    if focused_flag { " [FOCUSED]" } else { "" },
-                    title,
-                    json_i64(wp, "x"),
-                    json_i64(wp, "y"),
-                    json_i64(wp, "w"),
-                    json_i64(wp, "h"),
-                ));
+                Arc::new(DesktopFrameWatcher::parse_snapshot(&resp, &binary))
             }
-        }
-        if app_count == 0 && !focused.is_empty() && !focused.contains("i3bar") {
-            app_count = 1;
-            win_lines.push_str(&format!("- [FOCUSED] \"{focused}\"\n"));
-        }
-
-        let sha = has_png_magic(&binary).then(|| sha256_hex(&binary));
+        };
+        let sw = frame.screen_width;
+        let sh = frame.screen_height;
+        let capture_id = frame.capture_id;
+        let revision = frame.revision;
+        let focused = frame.focused_window_title.as_str();
+        let win_lines = frame.window_lines.as_str();
+        let app_count = frame.app_count;
+        // parse_snapshot sets the sha exactly when the PNG magic check passed.
+        let sha = (!frame.sha256_hex.is_empty()).then(|| frame.sha256_hex.clone());
         let state_sig = format!("{sw}x{sh}|{focused}|{win_lines}");
         let mut st = self.state.lock().unwrap();
         let frame_changed = sha.is_some() && sha.as_deref() != Some(st.last_image_sha256.as_str());
@@ -676,7 +668,7 @@ impl DesktopPerceiver {
             if app_count == 0 {
                 block.push_str("(no application windows open; use desktop_launch to start one)\n");
             } else {
-                block.push_str(&win_lines);
+                block.push_str(win_lines);
             }
             block.push_str("</desktop-live>");
         }
@@ -696,7 +688,7 @@ impl DesktopPerceiver {
         let image = attach.then(|| ImageRef {
             digest: sha.unwrap_or_default(),
             mime: "image/png".to_owned(),
-            b64: base64::engine::general_purpose::STANDARD.encode(&binary),
+            b64: base64::engine::general_purpose::STANDARD.encode(&frame.png),
         });
         Some((block, image))
     }
@@ -1022,6 +1014,7 @@ mod tests {
     use std::sync::Mutex;
 
     use ariadne_desktop::{DesktopError, ErrorCode, PROTOCOL_VERSION, ResponseEnvelope};
+    use ariadne_desktop::DesktopFrameWatcher;
 
     use super::*;
 
@@ -1296,6 +1289,110 @@ mod tests {
         });
         let (_, image2) = perc.perceive_turn(&*pod.client, true).expect("perception");
         assert_eq!(image2.unwrap().digest, digest_of_png(&png_fixture(2, 2)));
+    }
+
+    struct SnapshotFake {
+        binary: Vec<u8>,
+    }
+
+    impl DesktopClient for SnapshotFake {
+        fn call(
+            &self,
+            _method: &str,
+            _params: Value,
+        ) -> Result<(ResponseEnvelope, Vec<u8>), DesktopError> {
+            Ok((ok_envelope(snapshot_data(), 5), self.binary.clone()))
+        }
+    }
+
+    #[test]
+    fn warm_frame_parse_snapshot_extracts_perceive_fields() {
+        // A synthetic desktop_snapshot reply with a known window set and a tiny PNG — the
+        // Rust mirror of upstream tests/desktop_tools_test.cpp section N.
+        let resp = ok_envelope(
+            json!({
+                "screen_width": 1920, "screen_height": 1080, "capture_id": 99,
+                "focused_window_title": "chess.com",
+                "windows": [
+                    {"id": 5, "title": "chess.com - Chromium", "visible": true, "focused": true,
+                     "x": 0, "y": 0, "w": 1920, "h": 1080},
+                    {"id": 1, "title": "i3bar", "visible": true, "focused": false,
+                     "x": 0, "y": 0, "w": 1920, "h": 30}
+                ]
+            }),
+            77,
+        );
+        let binary = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        let f = DesktopFrameWatcher::parse_snapshot(&resp, &binary);
+        assert_eq!(f.revision, 77, "watcher frame carries the daemon revision");
+        assert_eq!(f.capture_id, 99, "watcher frame carries the capture id");
+        assert_eq!(
+            (f.screen_width, f.screen_height),
+            (1920, 1080),
+            "watcher frame carries screen size"
+        );
+        assert_eq!(
+            f.focused_window_title, "chess.com",
+            "watcher frame carries the focused title"
+        );
+        assert_eq!(f.app_count, 1, "watcher frame counts only visible non-i3bar windows");
+        assert!(
+            f.window_lines.contains("chess.com - Chromium"),
+            "watcher frame renders the window line"
+        );
+        assert!(!f.window_lines.contains("i3bar"), "bar windows must be filtered out");
+        assert_eq!(f.sha256_hex, digest_of_png(&binary), "frame sha covers the PNG bytes");
+
+        // focus fallback + focused-only line, matching the live path exactly.
+        let resp2 = ok_envelope(json!({"focus": "term", "windows": []}), 3);
+        let f2 = DesktopFrameWatcher::parse_snapshot(&resp2, &[]);
+        assert_eq!(f2.focused_window_title, "term", "focus falls back to the short key");
+        assert_eq!(f2.app_count, 1, "a focused window with no visible apps still counts");
+        assert!(
+            f2.window_lines.contains("- [FOCUSED] \"term\""),
+            "focused-only line matches the live path"
+        );
+        assert!(f2.sha256_hex.is_empty(), "no PNG magic means no sha");
+    }
+
+    #[test]
+    fn watcher_poll_once_publishes_and_stop_is_idempotent() {
+        let client: Arc<dyn DesktopClient> = Arc::new(SnapshotFake { binary: png_fixture(1, 1) });
+        let watcher = Arc::new(DesktopFrameWatcher::new(client));
+        assert!(!watcher.has_frame(), "no frame before the first poll");
+        assert!(watcher.poll_once(), "poll_once publishes on a healthy daemon");
+        assert!(watcher.has_frame());
+        let f = watcher.latest().expect("published frame");
+        assert_eq!(f.capture_id, 42);
+        assert_eq!(f.app_count, 1);
+        assert!(!f.png.is_empty(), "PNG bytes ride along in the warm frame");
+        assert_eq!(watcher.captured_count(), 1);
+        assert_eq!(watcher.interval(), ariadne_desktop::DEFAULT_POLL_INTERVAL);
+        watcher.start();
+        watcher.start(); // idempotent: a second start is a no-op
+        watcher.stop();
+        watcher.stop(); // safe to call twice, and when never started again
+    }
+
+    #[test]
+    fn perceive_turn_reads_warm_frame_without_touching_the_client() {
+        let client: Arc<dyn DesktopClient> = Arc::new(SnapshotFake { binary: png_fixture(1, 1) });
+        let watcher = Arc::new(DesktopFrameWatcher::new(client));
+        assert!(watcher.poll_once());
+        let perc = DesktopPerceiver::new();
+        perc.set_watcher(Arc::clone(&watcher));
+        // The live client fails outright — the warm path must not need it at all.
+        let dead: Arc<dyn DesktopClient> = Arc::new(FakeDesktop {
+            seen: Mutex::new(Vec::new()),
+            binary: Vec::new(),
+            fail: true,
+        });
+        let (block, image) = perc.perceive_turn(&*dead, true).expect("warm perception");
+        assert!(block.contains("<desktop-live screen=\"1920x1080\""));
+        assert!(block.contains("Firefox"));
+        let img = image.expect("fresh warm frame attaches with vision");
+        assert_eq!(img.digest, digest_of_png(&png_fixture(1, 1)));
+        assert_eq!(perc.last_capture_id(), 42);
     }
 
     #[test]
