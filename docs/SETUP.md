@@ -324,3 +324,14 @@ verify before running it — full commands and the exact SmartScreen /
 Gatekeeper click-paths are in the README's
 [Verify your download](../README.md#verify-your-download-checksums--os-trust-prompts)
 section. If a checksum does not match, do not run the file.
+
+**Signing & distribution decision (recorded 2027-01-01, issue #77):** code
+signing and Apple notarization are **explicitly deferred**. A code-signing
+certificate plus the $99/year Apple Developer account and a notarization
+pipeline cost more than this hobbyist project's distribution warrants at its
+current size. The trust anchors are the published SHA-256 checksums and
+building from source (Rust 1.85+; `cargo install --git` works today). Revisit
+if the user base grows, if binaries start circulating outside this repo's
+Releases page, or if store/distro distribution becomes a goal. Scoop/winget
+manifests are deferred for the same reason — until release cadence proves
+stable.
