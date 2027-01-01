@@ -2,18 +2,29 @@
 //!
 //! Uses `fs2::FileExt::lock_exclusive` on `<dir>/LOCK` and atomic PID-unique
 //! temp+`sync_all`+`rename` writes for `<dir>/jobs.json` and outputs.
+//!
+//! Issue #59 adds the execution-pipeline contracts: per-job provider/script/skills/
+//! timeout fields (all backward compatible via `serde(default)`), a non-blocking
+//! cross-process tick lock (`TICK_LOCK`), two-phase run bookkeeping so a crash
+//! mid-run never marks a job successful nor loses its schedule advancement, safe
+//! pre-run scripts (`script` module), and the cron prompt composer with `[SILENT]`
+//! handling (`prompt` module).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod prompt;
+pub mod script;
+
 const LOCK_FILE: &str = "LOCK";
+const TICK_LOCK_FILE: &str = "TICK_LOCK";
 const JOBS_FILE: &str = "jobs.json";
 const OUTPUTS_DIR: &str = "outputs";
 const MIN_INTERVAL_SECS: u64 = 10;
@@ -55,6 +66,57 @@ pub struct Job {
     pub model: Option<String>,
     #[serde(default)]
     pub base_url: Option<String>,
+    /// Saved provider profile name (issue #59). Resolved through the same
+    /// `ProviderStore` routing policy interactive turns use. Precedence:
+    /// global defaults < active/default config < `job.provider` < `job.model`/`job.base_url`.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Pre-run script name, confined to the configured scripts directory.
+    #[serde(default)]
+    pub script: Option<String>,
+    /// Explicitly configured skill names injected into the cron prompt.
+    #[serde(default)]
+    pub skills: Vec<String>,
+    /// Per-job wall-clock watchdog in seconds; `None` uses the configured default.
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+}
+
+/// In-process arbitration between interactive turns and cron runs on single-sequence
+/// endpoints (issue #59). Interactive turns mark themselves busy; the cron runner
+/// parks (leaves jobs due) while the gate is claimed, so a scheduled run can never
+/// interleave an interactive turn. Cross-process serialization of scheduler ticks is
+/// handled separately by [`TickLock`].
+#[derive(Debug, Default)]
+pub struct TurnGate {
+    claimed: AtomicBool,
+}
+
+impl TurnGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// True while an interactive turn holds the gate.
+    pub fn is_busy(&self) -> bool {
+        self.claimed.load(Ordering::Acquire)
+    }
+
+    /// Mark an interactive turn as active. Idempotent (concurrent interactive turns
+    /// simply share the claim); clears on [`TurnGate::release`] from any holder.
+    pub fn interactive_begin(&self) {
+        self.claimed.store(true, Ordering::Release);
+    }
+
+    /// Mark an interactive turn as finished.
+    pub fn release(&self) {
+        self.claimed.store(false, Ordering::Release);
+    }
+
+    /// A cron run may start only when no interactive turn holds the gate.
+    pub fn cron_may_run(&self) -> bool {
+        !self.is_busy()
+    }
 }
 
 /// Marker a cron run can reply with to suppress user-facing delivery.
@@ -191,6 +253,42 @@ impl Drop for FileLock {
     }
 }
 
+/// Non-blocking, cross-process scheduler tick lock (issue #59). A tick that finds
+/// the lock busy skips instead of queueing, so two schedulers can never claim the
+/// same due jobs at once. Held for the whole tick pass on `<dir>/TICK_LOCK`.
+pub struct TickLock {
+    file: File,
+}
+
+impl TickLock {
+    /// Try to claim the tick lock. Returns `Ok(None)` when another process holds it.
+    pub fn try_acquire(dir: &Path) -> Result<Option<Self>, CronError> {
+        fs::create_dir_all(dir).map_err(|source| CronError::Io {
+            path: dir.display().to_string(),
+            source,
+        })?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(TICK_LOCK_FILE))
+            .map_err(|source| CronError::Io {
+                path: dir.join(TICK_LOCK_FILE).display().to_string(),
+                source,
+            })?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Some(Self { file })),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+impl Drop for TickLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
 fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), CronError> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let fname = target
@@ -291,6 +389,25 @@ impl JobStore {
         model: Option<String>,
         base_url: Option<String>,
     ) -> Result<Job, CronError> {
+        self.create_with_options(name, schedule, prompt, model, base_url, None, None, Vec::new(), None)
+    }
+
+    /// Full job creation surface (issue #59): provider selection, pre-run script,
+    /// configured skills, and a per-job watchdog timeout. All optional fields are
+    /// backward compatible with the routing-only constructor above.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_options(
+        &self,
+        name: &str,
+        schedule: &str,
+        prompt: &str,
+        model: Option<String>,
+        base_url: Option<String>,
+        provider: Option<String>,
+        script: Option<String>,
+        skills: Vec<String>,
+        timeout_seconds: Option<u64>,
+    ) -> Result<Job, CronError> {
         if name.trim().is_empty() {
             return Err(CronError::InvalidInput("job name must not be empty".to_owned()));
         }
@@ -317,6 +434,14 @@ impl JobStore {
             last_error: None,
             model: clean_opt(model),
             base_url: clean_opt(base_url),
+            provider: clean_opt(provider),
+            script: clean_opt(script),
+            skills: skills
+                .into_iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            timeout_seconds,
         };
         self.ensure_dir()?;
         let _lk = FileLock::acquire(&self.dir.join(LOCK_FILE))?;
@@ -403,6 +528,45 @@ impl JobStore {
         error: Option<String>,
         now: u64,
     ) -> Result<Option<Job>, CronError> {
+        // Legacy one-shot behaviour (advance + record together). The cron pipeline
+        // uses the two-phase `begin_run` / `record_result` pair instead so a crash
+        // mid-run leaves the schedule advanced but the job unmarked successful.
+        self.begin_run(id, now)?;
+        self.record_result(id, ok, error, now)
+    }
+
+    /// Phase 1 of a run (issue #59): advance `next_run_unix` BEFORE executing. A
+    /// crash or shutdown mid-run therefore never re-fires the same occurrence and
+    /// never loses the schedule advancement. Does not touch run bookkeeping.
+    pub fn begin_run(&self, id: &str, now: u64) -> Result<Option<Job>, CronError> {
+        validate_job_id(id)?;
+        self.ensure_dir()?;
+        let _lk = FileLock::acquire(&self.dir.join(LOCK_FILE))?;
+        let mut jobs = self.load_locked()?;
+        let mut updated = None;
+        for j in &mut jobs {
+            if j.id == id {
+                j.next_run_unix = compute_next_run(&j.schedule, now).ok().flatten();
+                updated = Some(j.clone());
+                break;
+            }
+        }
+        if updated.is_some() {
+            self.save_locked(&jobs)?;
+        }
+        Ok(updated)
+    }
+
+    /// Phase 2 of a run (issue #59): record the outcome after execution. The
+    /// schedule was already advanced by [`JobStore::begin_run`], so this only
+    /// writes bookkeeping and retires `once:` schedules.
+    pub fn record_result(
+        &self,
+        id: &str,
+        ok: bool,
+        error: Option<String>,
+        now: u64,
+    ) -> Result<Option<Job>, CronError> {
         validate_job_id(id)?;
         self.ensure_dir()?;
         let _lk = FileLock::acquire(&self.dir.join(LOCK_FILE))?;
@@ -413,7 +577,6 @@ impl JobStore {
                 j.last_run_unix = Some(now);
                 j.run_count += 1;
                 j.last_error = if ok { None } else { error };
-                j.next_run_unix = compute_next_run(&j.schedule, now).ok().flatten();
                 if j.schedule.starts_with("once:") {
                     j.enabled = false;
                 }
@@ -548,5 +711,142 @@ mod tests {
         assert!(!is_silent_output("all green [SILENT]"));
         assert!(!is_silent_output("[silent]"));
         assert!(!is_silent_output(""));
+    }
+    /// Issue #59 acceptance: all existing job files remain backward compatible.
+    /// A jobs.json written before the provider/script/skills/timeout fields existed
+    /// must deserialize with defaults, and a round-trip must preserve every field.
+    #[test]
+    fn legacy_jobs_json_migrates_and_round_trips() {
+        let dir = temp_dir("migration");
+        fs::create_dir_all(&dir).unwrap();
+        // Pre-issue-#59 job file: no provider/script/skills/timeout keys at all.
+        let legacy = r#"[{
+            "id": "job-legacy-1",
+            "name": "old digest",
+            "schedule": "hourly",
+            "prompt": "check health",
+            "enabled": true,
+            "paused_reason": null,
+            "created_unix": 100,
+            "next_run_unix": 3700,
+            "last_run_unix": null,
+            "run_count": 0,
+            "last_error": null,
+            "model": null,
+            "base_url": null
+        }]"#;
+        fs::write(dir.join(JOBS_FILE), legacy).unwrap();
+
+        let store = JobStore::new(&dir);
+        let jobs = store.list(true).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].provider, None);
+        assert_eq!(jobs[0].script, None);
+        assert!(jobs[0].skills.is_empty());
+        assert_eq!(jobs[0].timeout_seconds, None);
+
+        // Unknown future fields are tolerated too (forward compatibility).
+        let mut v: serde_json::Value = serde_json::from_str(legacy).unwrap();
+        v[0]["future_field"] = serde_json::json!(42);
+        fs::write(dir.join(JOBS_FILE), serde_json::to_vec(&v).unwrap()).unwrap();
+        assert_eq!(store.list(true).unwrap().len(), 1);
+
+        // Round-trip with every new field set: values survive a save/load cycle.
+        let job = store
+            .create_with_options(
+                "full",
+                "every:60",
+                "do work",
+                Some("m1".to_owned()),
+                Some("http://h:1/v1".to_owned()),
+                Some("pod-a".to_owned()),
+                Some("collect.sh".to_owned()),
+                vec!["healthcheck".to_owned(), " digest ".to_owned()],
+                Some(45),
+            )
+            .unwrap();
+        assert_eq!(job.skills, vec!["healthcheck".to_owned(), "digest".to_owned()]);
+        let reloaded = store
+            .list(true)
+            .unwrap()
+            .into_iter()
+            .find(|j| j.id == job.id)
+            .unwrap();
+        assert_eq!(reloaded.provider.as_deref(), Some("pod-a"));
+        assert_eq!(reloaded.script.as_deref(), Some("collect.sh"));
+        assert_eq!(reloaded.skills, job.skills);
+        assert_eq!(reloaded.timeout_seconds, Some(45));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two-phase bookkeeping: `begin_run` advances the schedule before execution, so
+    /// a crash between phases leaves the schedule moved on and the run unrecorded
+    /// (never marked successful).
+    #[test]
+    fn begin_run_advances_before_record_and_crash_is_not_success() {
+        let dir = temp_dir("twophase");
+        let store = JobStore::new(&dir);
+        let job = store.create("health", "every:60", "ping").unwrap();
+        let due = job.next_run_unix.unwrap();
+
+        // Simulated crash: advance only, never record.
+        store.begin_run(&job.id, due).unwrap();
+        let mid = store.list(true).unwrap().remove(0);
+        assert_eq!(mid.next_run_unix, Some(due + 60));
+        assert_eq!(mid.run_count, 0);
+        assert_eq!(mid.last_run_unix, None);
+
+        // The advanced schedule means the same occurrence does not re-fire.
+        assert!(store.due_jobs(due + 30).unwrap().is_empty());
+
+        // Completing the run records the outcome without advancing again.
+        let done = store.record_result(&job.id, false, Some("interrupted".to_owned()), due).unwrap().unwrap();
+        assert_eq!(done.run_count, 1);
+        assert_eq!(done.last_error.as_deref(), Some("interrupted"));
+        assert_eq!(done.next_run_unix, Some(due + 60));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #59 acceptance: only one scheduler tick can claim due jobs at a time
+    /// across processes (non-blocking lock: a busy tick skips, it does not queue).
+    #[test]
+    fn tick_lock_is_non_blocking_and_mutually_exclusive() {
+        let dir = temp_dir("ticklock");
+        fs::create_dir_all(&dir).unwrap();
+        let held = TickLock::try_acquire(&dir).unwrap().expect("first acquire");
+        // Same process: second attempt must skip, not block.
+        assert!(TickLock::try_acquire(&dir).unwrap().is_none());
+        drop(held);
+        assert!(TickLock::try_acquire(&dir).unwrap().is_some());
+
+        // A second independent descriptor holding the lock behaves exactly like another
+        // scheduler process holding it (flock is per open file description): the tick
+        // skips instead of queueing.
+        let lock_path = dir.join(TICK_LOCK_FILE);
+        let f2 = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false) // same as TickLock::try_acquire: a lock file keeps its (empty) content
+            .open(&lock_path)
+            .unwrap();
+        f2.lock_exclusive().unwrap();
+        assert!(TickLock::try_acquire(&dir).unwrap().is_none());
+        drop(f2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Interactive-turn arbitration: while the gate is claimed, cron may not run;
+    /// once released, it may.
+    #[test]
+    fn turn_gate_parks_cron_while_interactive_turn_holds_it() {
+        let gate = TurnGate::new();
+        assert!(gate.cron_may_run());
+        gate.interactive_begin();
+        assert!(gate.is_busy());
+        assert!(!gate.cron_may_run());
+        gate.release();
+        assert!(!gate.is_busy());
+        assert!(gate.cron_may_run());
     }
 }

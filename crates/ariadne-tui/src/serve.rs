@@ -614,7 +614,39 @@ fn handle_conn(
             let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim();
             let schedule = body.get("schedule").and_then(Value::as_str).unwrap_or("").trim();
             let prompt = body.get("prompt").and_then(Value::as_str).unwrap_or("").trim();
-            match JobStore::new(home.cron()).create(name, schedule, prompt) {
+            // Issue #59: the endpoint mirrors the cron_create tool surface —
+            // provider, pre-run script, skills and watchdog timeout optional.
+            let opt_str = |key: &str| {
+                body.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            };
+            let skills: Vec<String> = body
+                .get("skills")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let timeout_seconds = body.get("timeout_seconds").and_then(Value::as_u64);
+            match JobStore::new(home.cron()).create_with_options(
+                name,
+                schedule,
+                prompt,
+                opt_str("model"),
+                opt_str("base_url"),
+                opt_str("provider"),
+                opt_str("script"),
+                skills,
+                timeout_seconds,
+            ) {
                 Ok(job) => {
                     logbook.info("cron", &format!("created {} ({})", job.id, job.schedule));
                     write_json(&mut stream, "200 OK", &serde_json::to_value(job).unwrap_or_default());
@@ -1171,6 +1203,11 @@ fn handle_conn(
                     return;
                 }
                 let _ = stream.flush();
+                // Issue #59: hold the cron turn gate for the duration of this
+                // interactive turn so a due scheduled job parks instead of
+                // interleaving on the single-sequence endpoint.
+                let gate = crate::app::cron_turn_gate();
+                gate.interactive_begin();
                 let outcome = agent.run_with_images(&prompt, images, &mut |ev| match ev {
                     AgentEvent::Content(chunk) => {
                         let line = format_sse_chunk(&req_id, &active_model, Some(&chunk), None);
@@ -1231,6 +1268,7 @@ fn handle_conn(
                     }
                     _ => {}
                 });
+                gate.release();
                 if save_flag {
                     maybe_save_session(&home, &eff, &body, agent.transcript());
                 }
@@ -1244,11 +1282,15 @@ fn handle_conn(
 
             let mut reply = String::new();
             let mut last_err = None;
+            // Issue #59: same gate arbitration as the streaming path above.
+            let gate = crate::app::cron_turn_gate();
+            gate.interactive_begin();
             let outcome = agent.run_with_images(&prompt, images, &mut |ev| match ev {
                 AgentEvent::Content(chunk) => reply.push_str(&chunk),
                 AgentEvent::Error(e) => last_err = Some(e),
                 _ => {}
             });
+            gate.release();
             if save_flag {
                 maybe_save_session(&home, &eff, &body, agent.transcript());
             }
@@ -1374,12 +1416,14 @@ fn serve_loop(
     let live = Arc::new(AtomicUsize::new(0));
     logbook.info("serve", &format!("started on http://{actual} model={}", cfg.model.name));
 
-    // Background cron ticker (checks due jobs every 30s).
+    // Background cron ticker at the configured cadence (`cron.tick_seconds`,
+    // default 30s; issue #59).
     let cron_home = Arc::clone(&home);
     let cron_cfg = Arc::clone(&cfg);
     let cron_log = Arc::clone(&logbook);
+    let tick_secs = cron_cfg.cron.tick_seconds.max(1);
     let _cron_thread = thread::Builder::new().spawn(move || loop {
-        thread::sleep(Duration::from_secs(30));
+        thread::sleep(Duration::from_secs(tick_secs));
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::app::run_due_cron_jobs(&cron_home, &cron_cfg)
         }));

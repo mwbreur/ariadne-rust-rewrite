@@ -42,6 +42,9 @@ pub struct Config {
     pub highlight: HighlightConfig,
     pub approvals: ApprovalsConfig,
     pub execution: ExecutionConfig,
+    /// Cron execution pipeline options (issue #59): script confinement dir,
+    /// watchdog defaults and ticker cadence.
+    pub cron: CronConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -502,6 +505,33 @@ impl Default for SkillsConfig {
     }
 }
 
+/// Issue #59: cron execution pipeline options (parity with upstream `cron.*` +
+/// `DD_CRON_*`). Every field has a default, so existing configs stay valid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CronConfig {
+    /// Directory pre-run scripts must live in. Empty means `<home>/cron/scripts`.
+    pub scripts_dir: String,
+    /// Per-job wall-clock watchdog default in seconds; jobs may override via
+    /// `timeout_seconds`. 0 disables the limit.
+    pub timeout_seconds: u64,
+    /// Wall-clock bound for pre-run scripts, in seconds.
+    pub script_timeout_seconds: u64,
+    /// Background ticker cadence in seconds (serve mode).
+    pub tick_seconds: u64,
+}
+
+impl Default for CronConfig {
+    fn default() -> Self {
+        Self {
+            scripts_dir: String::new(),
+            timeout_seconds: 600,
+            script_timeout_seconds: 120,
+            tick_seconds: 30,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KnowledgeBudgetConfig {
@@ -946,6 +976,27 @@ impl Config {
             && let Ok(n) = v.parse::<usize>()
         {
             self.agent.max_iterations = n.max(1);
+        }
+        // Cron pipeline overrides (issue #59, parity with upstream `DD_CRON_*`).
+        if let Ok(v) = std::env::var("DD_CRON_SCRIPTS_DIR")
+            && !v.is_empty()
+        {
+            self.cron.scripts_dir = v;
+        }
+        if let Ok(v) = std::env::var("DD_CRON_TIMEOUT_SECONDS")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            self.cron.timeout_seconds = n;
+        }
+        if let Ok(v) = std::env::var("DD_CRON_SCRIPT_TIMEOUT_SECONDS")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            self.cron.script_timeout_seconds = n;
+        }
+        if let Ok(v) = std::env::var("DD_CRON_TICK_SECONDS")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            self.cron.tick_seconds = n.max(1);
         }
         if let Ok(v) = std::env::var("DD_REASONING_EFFORT")
             && !v.is_empty()
