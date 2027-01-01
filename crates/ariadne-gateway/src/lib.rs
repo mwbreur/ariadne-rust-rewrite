@@ -136,7 +136,7 @@ pub fn verify_timestamp_skew(ts: i64, now: i64, max_skew_s: i64) -> bool {
 
 fn random_bytes<const N: usize>() -> Result<[u8; N], GatewayError> {
     let mut buf = [0u8; N];
-    getrandom::getrandom(&mut buf).map_err(|e| GatewayError::Random(e.to_string()))?;
+    getrandom::fill(&mut buf).map_err(|e| GatewayError::Random(e.to_string()))?;
     Ok(buf)
 }
 
