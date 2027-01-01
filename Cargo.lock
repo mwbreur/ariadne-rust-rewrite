@@ -153,7 +153,7 @@ name = "ariadne-tools"
 version = "1.7.5"
 dependencies = [
  "ariadne-desktop",
- "base64 0.22.1",
+ "base64 0.23.1",
  "reqwest",
  "serde",
  "serde_json",
@@ -175,7 +175,7 @@ dependencies = [
  "ariadne-learn",
  "ariadne-limbo",
  "ariadne-tools",
- "base64 0.22.1",
+ "base64 0.23.1",
  "pulldown-cmark",
  "ratatui",
  "serde_json",
