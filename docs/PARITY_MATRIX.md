@@ -40,7 +40,7 @@ This matrix maps every user-facing subsystem, CLI/slash command, config key, too
 | `/props` probing (auto vision gating + `n_ctx` window sizing) | Equivalent | — | `crates/ariadne-agent/src/llm.rs`, `crates/ariadne-tui/src/app.rs` | `llm::tests::parses_server_props_and_applies_request_options` |
 | Reasoning effort ladder (`off`–`ultra`), OpenRouter attribution, `model.extra` | Equivalent | — | `crates/ariadne-agent/src/llm.rs`, `crates/ariadne-core/src/config.rs` | `config::tests::parses_model_effort_attribution_extra_and_retry_total`, `llm::tests::parses_server_props_and_applies_request_options` |
 | API key CTL header validation | Equivalent | — | `crates/ariadne-agent/src/llm.rs` | `llm::tests::rejects_control_characters_in_api_key` |
-| Live `/slots` + `/metrics` polling panel | Missing | Minor gap | — | Not yet ported |
+| Live `/slots` + `/metrics` polling panel | Equivalent | Landed via #61 (PR #102); fixture tests cover parsing/tolerance/rejection, but a live-server probe remains required at release sign-off | `crates/ariadne-tui/src/server_status.rs`, polling in `serve.rs` | `server_status::tests::parses_slots_fixture`, `slots_tolerates_missing_optional_fields`, `slots_rejects_malformed_input`, `parses_metrics_fixture` |
 
 ---
 

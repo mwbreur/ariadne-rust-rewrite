@@ -20,10 +20,10 @@ Keeps the Rust rewrite aligned with the C++ reference. Local mirror: `/home/mich
 | `2e32ba5` | build(install): make install whole tree | C++ build system only — N/A to Cargo. |
 | `94a8a95` | feat(learn): call rhythm gains a wait budget | **Landed** — `ariadne-learn::guidance` (`call_rhythm`, duration ring in `ToolStats`) under #89. |
 | `890f301` | fix(learn): wait budget stops at timeout ceiling | **Landed** — same module, ceiling fallback (median alone at ≥120 s tail) under #89. |
-| `686bac7` | feat(desktop): warm-frame poller so perceive_turn() reads a fresh frame | Builds on the `<desktop-live>` perception being ported under **#64** (worktree `arw-desktop`, branch `feat/desktop-w20`). #64 cites only `43bbd5a, 62b7b5a, d7a86a3, 9d90693`; the poller is a declared follow-up once #64 lands (fresh-frame source for `DesktopPerceiver`). |
-| `f213e3e` | refactor(context,know): continuation-aware anchoring, scored recall, standing terms | Large context/know refactor (engine anchoring, scored recall floor, standing-term BM25 index, prompt rewrites). **Supersedes part of `660c59a`** (below). Needs its own wave — proposed issue "Wave 12: context/know anchoring + standing memories". |
+| `686bac7` | feat(desktop): warm-frame poller so perceive_turn() reads a fresh frame | **Landed** — issue **#90**, PR #110 (`f062edd`): `frame_watcher`, shared parse, perceiver wiring, probe example. Builds on the `<desktop-live>` perception ported under #64 (PR #109). |
+| `f213e3e` | refactor(context,know): continuation-aware anchoring, scored recall, standing terms | Large context/know refactor (engine anchoring, scored recall floor, standing-term BM25 index, prompt rewrites). **Supersedes part of `660c59a`** (below). **Landed** — Wave 12, issue **#88**, PR #111 (`9e8237b`). |
 | `8607751` | docs+config: drop preserve_thinking, document standing_memories | Completes the removal started by `f213e3e`: the endpoint no longer forces `chat_template_kwargs.preserve_thinking`, prior reasoning spills by `reasoning_window` alone. Directly affects the #62 port of `660c59a` — see drift note. |
-| `63cb367` | Config update (examples/ariadne/config.yaml) | Reference config refresh; fold into the Wave 12 config surface work. |
+| `63cb367` | Config update (examples/ariadne/config.yaml) | **Landed** with Wave 12 (issue #88, PR #111) — config surface refreshed alongside the anchoring/standing-memory port. |
 
 ## Drift notes (must-resolve items)
 
@@ -50,30 +50,38 @@ Keeps the Rust rewrite aligned with the C++ reference. Local mirror: `/home/mich
 3. **Desktop chain (#64)**: `43bbd5a → 62b7b5a → d7a86a3 → 9d90693` are all pre-baseline and cited
    by the issue; `686bac7` is the only post-baseline desktop commit and is tracked above.
 
-## Open-issue ↔ upstream citation map
+## Issue ↔ upstream citation map (all closed except the umbrella)
 
-| Issue | Cites | Status branch |
+| Issue | Cites | Status |
 |---|---|---|
-| #59 cron pipeline | (parity, no single cite) | `feat/cron-pipeline` |
-| #60 delegation | RC-0.3.0 delegate contract | `feat/delegation-slots-metrics` @ `0359783` ✅ |
-| #61 slots/metrics | RC-0.3.0 monitoring | `feat/delegation-slots-metrics` @ `f9828ab` ✅ |
-| #62 wave 9 | `aaf0d30`, `68c3752`, `660c59a`(→ end state) | `feat/62-demand-tape-context` |
-| #63 wave 10 | `ae07a23` | `feat/session-resume` |
-| #64 wave 11 | `43bbd5a`, `62b7b5a`, `d7a86a3`, `9d90693` | `feat/desktop-w20` |
-| #67 stack manifest | integration programme | `feat/stack-manifest` @ `9f3b1b0` ✅ |
-| #68 roadmap | programme umbrella | tracking |
-| #73 dependabot/audit | improvement pass | `feat/ci-release-trust` |
-| #75 README screenshots | UX | `feat/readme-screenshots` |
-| #76 first-run guidance | UX | `feat/first-run-guidance` |
-| #77 release-binary trust | Release | `feat/ci-release-trust` |
+| #59 cron pipeline | (parity, no single cite) | ✅ Closed — PR #104 (`27286b7`) + PR #70 (`007240f`) |
+| #60 delegation | RC-0.3.0 delegate contract | ✅ Closed — PR #98 |
+| #61 slots/metrics | RC-0.3.0 monitoring | ✅ Closed — PR #102 (`server_status.rs`) |
+| #62 wave 9 | `aaf0d30`, `68c3752`, `660c59a`(→ end state) | ✅ Closed — PR #107 (`3c7379c`) |
+| #63 wave 10 | `ae07a23` | ✅ Closed — PR #108 (`a89650c`) |
+| #64 wave 11 | `43bbd5a`, `62b7b5a`, `d7a86a3`, `9d90693` | ✅ Closed — PR #109 (`ecfe148`) |
+| #67 stack manifest | integration programme | ✅ Closed — PR @ `9f3b1b0` |
+| #68 roadmap | programme umbrella | Open (umbrella, tracking only) |
+| #73 dependabot/audit | improvement pass | ✅ Closed — `c254b86` direct to main |
+| #75 README screenshots | UX | ✅ Closed |
+| #76 first-run guidance | UX | ✅ Closed |
+| #77 release-binary trust | Release | ✅ Closed (signing deferred, SETUP.md §8) |
+| #88 wave 12 | `f213e3e` + `63cb367` | ✅ Closed — PR #111 (`9e8237b`) |
+| #89 learn rhythm budget | `94a8a95`, `890f301` | ✅ Closed — PR #106 (`5ca3f0b`) |
+| #90 warm-frame poller | `686bac7` | ✅ Closed — PR #110 (`f062edd`) |
+| #94 W17 autonomous loop | upstream PLAN-AUTONOMOUS-LOOP.md | ✅ Closed — PR #116 (`1706832`); deviations → #117/#118 |
+| #95 layered/deferred deep recall | upstream PARITY.md deep-recall contract | ✅ Closed — PR #114 (`d6e81b5`) |
+| #112 tools schema modal | RC-0.3.0 tool details surface | ✅ Closed — PR #115 (`74ac437`) |
 
 ## Follow-up backlog created from this sync
 
-- Wave 12 — issue **#88**: `f213e3e` + `63cb367` (continuation-aware anchoring, scored recall,
-  standing terms/memories, config refresh). Ports after #62 lands.
-- Learn rhythm/wait budget — issue **#89**: `94a8a95` + `890f301` (needs a Rust guidance module
-  first; after #62's learn lifecycle work).
-- Desktop warm-frame poller — issue **#90**: `686bac7` (after #64).
+- Wave 12 — issue **#88**: `f213e3e` + `63cb367`. **Landed** (PR #111, `9e8237b`).
+- Learn rhythm/wait budget — issue **#89**: `94a8a95` + `890f301`. **Landed** (PR #106, `5ca3f0b`).
+- Desktop warm-frame poller — issue **#90**: `686bac7`. **Landed** (PR #110, `f062edd`).
+- Verified-outcome queue sink — deviation from #94: feed runs synchronously on the agent thread.
+  Tracked as issue **#117**.
+- Lab hypothesis publication — derive prints seq-cited hypotheses but does not journal
+  `ExperimentProposed` events. Tracked as issue **#118**.
 - Panel binary parity: `539f98c` (optional; upstream ships a separate C++ tool — no issue filed;
   revisit if the ecosystem roadmap calls for it).
 
@@ -95,7 +103,7 @@ This file is the source-of-truth for parity audit baselines. `ITERFORM/Ariadne`'
 | Repository | Ref | Commit | Commit subject |
 |---|---|---|---|
 | Upstream | `ITERFORM/Ariadne:RC-0.3.0` | `4b02cc65b4608f86d259c442492efe9878ebd68c` | Complete the autonomous execution loop |
-| Rust rewrite | `mwbreur/ariadne-rust-rewrite:main` | `476025a14fd1761b0ffbcdf333ca423d55b4fcf4` | docs: add discussion templates and README invitation (#93) |
+| Rust rewrite | `mwbreur/ariadne-rust-rewrite:main` | `170683251333fdd964da48e85e3f7f8e770dd8fa` | feat(#94): W17 autonomous execution loop (#116) |
 
 **Audit date:** 2027-01-01
 
@@ -121,3 +129,4 @@ This file is the source-of-truth for parity audit baselines. `ITERFORM/Ariadne`'
 | Date | Upstream SHA | Rust SHA | Notes |
 |---|---|---|---|
 | 2027-01-01 | `4b02cc65b4608f86d259c442492efe9878ebd68c` | `476025a14fd1761b0ffbcdf333ca423d55b4fcf4` | Refreshed W17 and deep-recall review; corrected provider-routing and `[SILENT]` classifications. No build/test suite run. |
+| 2027-01-01 (late) | `4b02cc65b4608f86d259c442492efe9878ebd68c` (unchanged) | `170683251333fdd964da48e85e3f7f8e770dd8fa` | Post-wave reconciliation: #59/#61/#62–#64/#88–#90/#94/#95/#112 all merged; GAP_AUDIT rewritten with per-item evidence; PARITY §7 requirement→test table shipped. Per-PR workspace gates (clippy -D warnings + cargo test --workspace) green on every merge. |
