@@ -9,7 +9,8 @@ Keeps the Rust rewrite aligned with the C++ reference. Local mirror: `/home/mich
 | When (UTC) | Upstream RC-0.3.0 tip | Notes |
 |---|---|---|
 | 2026-12-31 ~17:00 | `358f664` feat(learn): call-rhythm fold | Baseline the rewrite's open issues were filed against |
-| 2027-01-01 ~14:00 | `63cb367` Config update | Current tip; 9 commits ahead of baseline |
+| 2027-01-01 ~14:00 | `63cb367` Config update | Historical checkpoint |
+| 2027-01-02 | `4b02cc6` Complete the autonomous execution loop | Current reviewed RC-0.3.0 tip (see snapshot table below) |
 
 ## Delta since baseline (`358f664..63cb367`) and disposition
 
@@ -103,9 +104,9 @@ This file is the source-of-truth for parity audit baselines. `ITERFORM/Ariadne`'
 | Repository | Ref | Commit | Commit subject |
 |---|---|---|---|
 | Upstream | `ITERFORM/Ariadne:RC-0.3.0` | `4b02cc65b4608f86d259c442492efe9878ebd68c` | Complete the autonomous execution loop |
-| Rust rewrite | `mwbreur/ariadne-rust-rewrite:main` | `170683251333fdd964da48e85e3f7f8e770dd8fa` | feat(#94): W17 autonomous execution loop (#116) |
+| Rust rewrite | `mwbreur/ariadne-rust-rewrite:main` | `1328d0d5b8999bd139b2f4826906bae7d7d7ac74` | fix(parity): RC-0.3.0 security, fabric, tool, memory, transport & cron fixes (#130) |
 
-**Audit date:** 2027-01-01
+**Audit date:** 2027-01-02
 
 - [Upstream branch](https://github.com/ITERFORM/Ariadne/tree/RC-0.3.0)
 - [Upstream W17 plan](https://github.com/ITERFORM/Ariadne/blob/RC-0.3.0/docs/PLAN-AUTONOMOUS-LOOP.md)
