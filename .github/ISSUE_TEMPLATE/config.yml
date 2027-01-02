@@ -6,3 +6,6 @@ contact_links:
   - name: Setup help
     url: https://github.com/mwbreur/ariadne-rust-rewrite/blob/main/docs/SETUP.md
     about: Connecting Ariadne to limbo/MazeMaker or another OpenAI-compatible endpoint.
+  - name: Questions & ideas
+    url: https://github.com/mwbreur/ariadne-rust-rewrite/discussions
+    about: Ask setup questions, share your setup, or propose ideas in Discussions.

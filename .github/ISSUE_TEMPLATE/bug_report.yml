@@ -7,7 +7,7 @@ body:
     attributes:
       label: Ariadne version and platform
       description: Release tag or commit, and Windows/Linux/Android/macOS
-      placeholder: "v1.7.5, Linux x86_64"
+      placeholder: "v1.8.1, Linux x86_64"
     validations:
       required: true
   - type: dropdown

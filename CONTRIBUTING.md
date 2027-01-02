@@ -34,8 +34,19 @@ primary platforms — a change that only works on one needs a stated reason.
 - Never commit API keys, tokens, or private host details. Redact them from
   logs and screenshots too.
 - Behaviour changes should update the README/docs in the same PR.
-- Changelog entries are per-release with the version bump; do not add an
-  entry for an unreleased PR unless the maintainer asks.
+- User-visible changes get a short entry under `## [Unreleased]` in
+  [`CHANGELOG.md`](CHANGELOG.md) in the same PR; the maintainer renames that
+  section to the version number when cutting a release.
+
+## Questions, and how fast things move
+
+Setup questions, ideas and "is this just me?" belong in
+[Discussions](https://github.com/mwbreur/ariadne-rust-rewrite/discussions);
+reproducible bugs and concrete proposals belong in issues. This is a hobby
+project maintained in spare time, so review can take a while — a friendly
+ping on a quiet PR after a week or two is fine, and small focused PRs are
+much easier to review than large ones. Everyone taking part is expected to
+follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Security issues
 
