@@ -1840,10 +1840,23 @@ fn verified_outcome_feed(
     author_enabled: bool,
     max_drafts_per_day: usize,
 ) -> ariadne_agent::VerifiedOutcomeHook {
+    // #117 — ingestion runs on the dedicated consumer thread behind a bounded
+    // queue sink; the agent thread only does an O(1) try_send (drop-on-full),
+    // so ledger IO never lands in the tool round. Push-only invariant (I9):
+    // the producer calls in, the consumer never pulls from the agent.
+    let sink = enabled.then(|| {
+        ariadne_learn::task_outcome::VerifiedOutcomeSink::spawn(
+            skills_root.clone(),
+            learn_dir.clone(),
+            author_enabled,
+            max_drafts_per_day,
+            ariadne_learn::task_outcome::SINK_CAPACITY,
+        )
+    });
     Arc::new(move |pr: &ariadne_exec::ProposalResult| {
-        if !enabled {
-            return;
-        }
+        let Some(sink) = sink.as_ref() else {
+            return; // feed disabled — no consumer spawned
+        };
         let criteria = pr
             .verification
             .iter()
@@ -1864,6 +1877,7 @@ fn verified_outcome_feed(
                     .collect()
             })
             .unwrap_or_default();
+        let task_id_for_log = pr.task_id.clone();
         let outcome = ariadne_learn::task_outcome::VerifiedTaskOutcome {
             task_id: pr.task_id.clone(),
             graph_digest: pr.graph_digest.clone(),
@@ -1871,19 +1885,11 @@ fn verified_outcome_feed(
             criteria,
             tools,
         };
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if let Err(e) = ariadne_learn::task_outcome::ingest_verified_outcome(
-            &outcome,
-            &skills_root,
-            &learn_dir,
-            author_enabled,
-            max_drafts_per_day,
-            now_unix,
-        ) {
-            eprintln!("ariadne: verified-outcome learn feed skipped: {e}");
+        if !sink.try_send(outcome) {
+            eprintln!(
+                "ariadne: verified-outcome learn sink full or closed — dropped outcome for task '{}'",
+                task_id_for_log
+            );
         }
     })
 }
