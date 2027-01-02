@@ -671,12 +671,14 @@ impl LlmClient for OpenAiClient {
                     }
                 }
             });
+            let mut last_activity = Instant::now();
             loop {
                 if interrupt.load(Ordering::Relaxed) {
                     return Err(LlmError::Interrupted { partial: Box::new(acc.into_message()) });
                 }
                 match line_rx.recv_timeout(Duration::from_millis(50)) {
                     Ok(Ok(line)) => {
+                        last_activity = Instant::now();
                         for d in acc.feed_line(&line) {
                             if first_tok_at.is_none() {
                                 first_tok_at = Some(Instant::now());
@@ -691,7 +693,19 @@ impl LlmClient for OpenAiClient {
                         cut = Some(e);
                         break;
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if self.retry.stall_timeout_ms > 0
+                            && last_activity.elapsed()
+                                >= Duration::from_millis(self.retry.stall_timeout_ms)
+                        {
+                            cut = Some(format!(
+                                "stream stalled after {}ms without data",
+                                self.retry.stall_timeout_ms
+                            ));
+                            break;
+                        }
+                        continue;
+                    }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
@@ -820,6 +834,7 @@ mod tests {
             budget_ms: 10_000,
             retry_after_cap_ms: 1_000,
             retry_after_total_ms: 5_000,
+            ..RetryConfig::default()
         }
     }
 
@@ -1021,6 +1036,7 @@ mod tests {
             budget_ms: 5_000,
             retry_after_cap_ms: 1_000,
             retry_after_total_ms: 5_000,
+            ..RetryConfig::default()
         };
         let client = OpenAiClient::new(&format!("http://{addr}/v1"), "m", "", retry).unwrap();
         let flag = AtomicBool::new(false);
@@ -1042,5 +1058,76 @@ mod tests {
             }
             other => panic!("expected Transport error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn stream_stall_timeout_cuts_hung_stream_and_marks_wire_cut() {
+        use std::io::Write;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut req_buf = [0u8; 4096];
+                let _ = std::io::Read::read(&mut sock, &mut req_buf);
+                let _ = sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                );
+                let _ = sock.flush();
+                thread::sleep(Duration::from_millis(800));
+            }
+        });
+        let retry = RetryConfig {
+            attempts: 1,
+            budget_ms: 2_000,
+            stall_timeout_ms: 150,
+            ..RetryConfig::default()
+        };
+        let client = OpenAiClient::new(&format!("http://{addr}/v1"), "m", "", retry).unwrap();
+        let t0 = Instant::now();
+        let msg = client
+            .chat(&[Message::user("hi")], &[], &AtomicBool::new(false), &mut |_| {})
+            .expect("partial reply should be returned on mid-stream stall");
+        assert!(t0.elapsed() < Duration::from_millis(600), "stall took too long");
+        assert_eq!(msg.content, "hi");
+        assert_eq!(msg.finish_reason.as_deref(), Some("wire_cut"));
+        let _ = server.join();
+    }
+
+    #[test]
+    fn stream_stall_before_first_token_retries_and_errors() {
+        use std::io::Write;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 4096];
+                    let _ = std::io::Read::read(&mut sock, &mut req_buf);
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                    );
+                    let _ = sock.flush();
+                    thread::sleep(Duration::from_millis(500));
+                }
+            }
+        });
+        let retry = RetryConfig {
+            attempts: 2,
+            budget_ms: 2_000,
+            stall_timeout_ms: 120,
+            ..RetryConfig::default()
+        };
+        let client = OpenAiClient::new(&format!("http://{addr}/v1"), "m", "", retry).unwrap();
+        let mut retries = 0usize;
+        let err = client
+            .chat(&[Message::user("hi")], &[], &AtomicBool::new(false), &mut |ev| {
+                if matches!(ev, LlmEvent::Retry { .. }) {
+                    retries += 1;
+                }
+            })
+            .unwrap_err();
+        assert!(retries >= 1, "expected retry on stalled pre-token stream");
+        assert!(err.to_string().contains("stalled"), "unexpected error: {err}");
+        let _ = server.join();
     }
 }

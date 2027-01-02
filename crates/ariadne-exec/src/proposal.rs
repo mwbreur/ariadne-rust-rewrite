@@ -81,6 +81,7 @@ pub struct ProposalDraft {
 pub struct NodeSpec {
     pub depends_on: Vec<String>,
     pub acceptance_checks: Vec<String>,
+    pub budget: ProposalBudget,
     pub verification: bool,
     pub replaces: String,
 }
@@ -97,6 +98,7 @@ pub struct TaskMeta {
     pub requested_outcome: String,
     pub acceptance_criteria: Vec<String>,
     pub constraints: Vec<String>,
+    pub budget: ProposalBudget,
 }
 
 pub fn spec_from_draft(draft: &ProposalDraft) -> ProposalSpec {
@@ -107,6 +109,7 @@ pub fn spec_from_draft(draft: &ProposalDraft) -> ProposalSpec {
             .map(|n| NodeSpec {
                 depends_on: n.depends_on.clone(),
                 acceptance_checks: n.acceptance_checks.clone(),
+                budget: n.budget,
                 verification: n.verification,
                 replaces: n.replaces.clone(),
             })
@@ -119,7 +122,99 @@ pub fn task_meta_from_draft(draft: &ProposalDraft) -> TaskMeta {
         requested_outcome: draft.task.requested_outcome.clone(),
         acceptance_criteria: draft.task.acceptance_criteria.clone(),
         constraints: draft.task.constraints.clone(),
+        budget: draft.task.budget,
     }
+}
+
+fn budget_canonical(b: &ProposalBudget) -> Option<Value> {
+    let mut obj = serde_json::Map::new();
+    if let Some(v) = b.max_output_bytes {
+        obj.insert("max_output_bytes".into(), json!(v));
+    }
+    if let Some(v) = b.max_parallel {
+        obj.insert("max_parallel".into(), json!(v));
+    }
+    if let Some(v) = b.max_retries {
+        obj.insert("max_retries".into(), json!(v));
+    }
+    if let Some(v) = b.wall_ms {
+        obj.insert("wall_ms".into(), json!(v));
+    }
+    if obj.is_empty() {
+        None
+    } else {
+        Some(Value::Object(obj))
+    }
+}
+
+const MAX_PROPOSAL_NODES: usize = 64;
+const MAX_TASK_CRITERIA: usize = 32;
+const MAX_NODE_DEPS: usize = 64;
+const MAX_NODE_CHECKS: usize = 32;
+const MAX_BUDGET_WALL_MS: u64 = 3_600_000;
+const MAX_BUDGET_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_BUDGET_PARALLEL: u32 = 64;
+const MAX_BUDGET_RETRIES: u32 = 10;
+
+fn validate_budget(prefix: &str, b: &ProposalBudget, errors: &mut Vec<String>) {
+    if let Some(v) = b.wall_ms
+        && (v == 0 || v > MAX_BUDGET_WALL_MS)
+    {
+        errors.push(format!("{prefix}.wall_ms must be in 1..={MAX_BUDGET_WALL_MS}"));
+    }
+    if let Some(v) = b.max_output_bytes
+        && (v == 0 || v > MAX_BUDGET_OUTPUT_BYTES)
+    {
+        errors.push(format!(
+            "{prefix}.max_output_bytes must be in 1..={MAX_BUDGET_OUTPUT_BYTES}"
+        ));
+    }
+    if let Some(v) = b.max_parallel
+        && (v == 0 || v > MAX_BUDGET_PARALLEL)
+    {
+        errors.push(format!(
+            "{prefix}.max_parallel must be in 1..={MAX_BUDGET_PARALLEL}"
+        ));
+    }
+    if let Some(v) = b.max_retries
+        && v > MAX_BUDGET_RETRIES
+    {
+        errors.push(format!("{prefix}.max_retries must be in 0..={MAX_BUDGET_RETRIES}"));
+    }
+}
+
+/// Validate proposal structural caps and task/node resource budgets.
+pub fn validate_proposal_budgets_and_caps(draft: &ProposalDraft) -> Vec<String> {
+    let mut errors = Vec::new();
+    if draft.nodes.len() > MAX_PROPOSAL_NODES {
+        errors.push(format!(
+            "proposal exceeds max {MAX_PROPOSAL_NODES} nodes (got {})",
+            draft.nodes.len()
+        ));
+    }
+    if draft.task.acceptance_criteria.len() > MAX_TASK_CRITERIA {
+        errors.push(format!(
+            "task.acceptance_criteria exceeds max {MAX_TASK_CRITERIA} entries (got {})",
+            draft.task.acceptance_criteria.len()
+        ));
+    }
+    validate_budget("task.budget", &draft.task.budget, &mut errors);
+    for n in &draft.nodes {
+        if n.depends_on.len() > MAX_NODE_DEPS {
+            errors.push(format!(
+                "nodes[{}].depends_on exceeds max {MAX_NODE_DEPS} entries",
+                n.id
+            ));
+        }
+        if n.acceptance_checks.len() > MAX_NODE_CHECKS {
+            errors.push(format!(
+                "nodes[{}].acceptance_checks exceeds max {MAX_NODE_CHECKS} entries",
+                n.id
+            ));
+        }
+        validate_budget(&format!("nodes[{}].budget", n.id), &n.budget, &mut errors);
+    }
+    errors
 }
 
 fn sorted_copy(values: &[String]) -> Vec<String> {
@@ -135,6 +230,9 @@ fn sorted_copy(values: &[String]) -> Vec<String> {
 fn node_canonical(node: &ExecutionNode, spec: &NodeSpec) -> Value {
     let mut obj = serde_json::Map::new();
     obj.insert("acceptance_checks".into(), json!(sorted_copy(&spec.acceptance_checks)));
+    if let Some(b) = budget_canonical(&spec.budget) {
+        obj.insert("budget".into(), b);
+    }
     obj.insert("depends_on".into(), json!(sorted_copy(&spec.depends_on)));
     obj.insert("id".into(), json!(node.id));
     let mut op = serde_json::Map::new();
@@ -190,6 +288,9 @@ fn graph_canonical(
 
     let mut obj = serde_json::Map::new();
     obj.insert("acceptance_criteria".into(), json!(sorted_copy(&meta.acceptance_criteria)));
+    if let Some(b) = budget_canonical(&meta.budget) {
+        obj.insert("budget".into(), b);
+    }
     obj.insert("constraints".into(), json!(sorted_copy(&meta.constraints)));
     obj.insert("grants".into(), json!(grants_json));
     obj.insert("id".into(), json!(graph.task_id));
@@ -813,5 +914,61 @@ mod tests {
         let r = handler(&json!({}));
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("intercepted before registry dispatch"));
+    }
+
+    #[test]
+    fn budgets_validate_bounds_and_change_digests() {
+        let mut p = valid_proposal();
+        p["task"]["budget"] = json!({"wall_ms": 0, "max_parallel": 999});
+        p["nodes"][0]["budget"] = json!({"max_output_bytes": 0, "max_retries": 11});
+        let draft = parse_proposal(&p).expect("parsed");
+        let errs = validate_proposal_budgets_and_caps(&draft);
+        assert!(errs.iter().any(|e| e.contains("task.budget.wall_ms")));
+        assert!(errs.iter().any(|e| e.contains("task.budget.max_parallel")));
+        assert!(errs.iter().any(|e| e.contains("max_output_bytes")));
+        assert!(errs.iter().any(|e| e.contains("max_retries")));
+
+        let mut too_many = valid_proposal();
+        let nodes: Vec<Value> = (0..65)
+            .map(|i| json!({"id": format!("n{i}"), "tool": "read_file"}))
+            .collect();
+        too_many["nodes"] = Value::Array(nodes);
+        let draft_many = parse_proposal(&too_many).expect("parsed");
+        assert!(
+            validate_proposal_budgets_and_caps(&draft_many)
+                .iter()
+                .any(|e| e.contains("exceeds max 64 nodes"))
+        );
+
+        let contract = ariadne_tools::contract::builtin_contract("read_file");
+        let base_node = ExecutionNode {
+            id: "n1".into(),
+            call_index: 0,
+            tool: "read_file".into(),
+            toolset: "fs".into(),
+            raw_args: "{}".into(),
+            args: json!({}),
+            contract,
+            scope: ariadne_tools::contract::resolve_scope(&contract, "read_file", "fs", &json!({})),
+        };
+        let mut s_plain = NodeSpec::default();
+        let d_plain = node_digest(&base_node, &s_plain);
+        s_plain.budget.max_output_bytes = Some(1024);
+        assert_ne!(d_plain, node_digest(&base_node, &s_plain));
+
+        let g = ExecutionGraph {
+            task_id: "t1".into(),
+            workspace: "/w".into(),
+            source_revision: "rev".into(),
+            nodes: vec![base_node],
+            grants: Vec::new(),
+        };
+        let spec_plain = ProposalSpec {
+            nodes: vec![NodeSpec::default()],
+        };
+        let mut meta = TaskMeta::default();
+        let gd_plain = graph_digest(&g, &spec_plain, &meta, "r1");
+        meta.budget.wall_ms = Some(30_000);
+        assert_ne!(gd_plain, graph_digest(&g, &spec_plain, &meta, "r1"));
     }
 }

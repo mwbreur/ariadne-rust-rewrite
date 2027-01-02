@@ -296,6 +296,10 @@ impl Default for AgentConfig {
     }
 }
 
+fn default_stall_timeout_ms() -> u64 {
+    120_000
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RetryConfig {
@@ -303,6 +307,9 @@ pub struct RetryConfig {
     pub budget_ms: u64,
     pub retry_after_cap_ms: u64,
     pub retry_after_total_ms: u64,
+    /// Max idle time waiting for SSE data before cutting the stream (0 disables).
+    #[serde(default = "default_stall_timeout_ms")]
+    pub stall_timeout_ms: u64,
 }
 
 impl Default for RetryConfig {
@@ -312,6 +319,7 @@ impl Default for RetryConfig {
             budget_ms: 60_000,
             retry_after_cap_ms: 300_000,
             retry_after_total_ms: 240_000,
+            stall_timeout_ms: default_stall_timeout_ms(),
         }
     }
 }
