@@ -49,6 +49,15 @@ pub struct Config {
     pub delegation: DelegationConfig,
     /// Live server slots & metrics monitoring cadence (#61).
     pub server_status: ServerStatusConfig,
+    /// OpenAI-compatible HTTP server / Web Mission Control options.
+    pub serve: ServeConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServeConfig {
+    /// Bearer token required by `--serve` / `web` (also settable via `DD_SERVE_KEY` or `--serve-key`).
+    pub api_key: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1001,6 +1010,7 @@ impl Config {
                 ))
             })?;
         }
+        cfg.merge_knowledge_deep_aliases();
         Ok(cfg)
     }
 
@@ -1044,6 +1054,38 @@ impl Config {
         Self::from_yaml_str(&text)
     }
 
+    /// Mirror upstream `knowledge.deep_*` / `knowledge.budget.*` /
+    /// `knowledge.mid_turn.shift_deep_per_turn` into `memory.deep` when the
+    /// operator only configured the upstream `knowledge:` section.
+    fn merge_knowledge_deep_aliases(&mut self) {
+        let def_d = MemoryDeepConfig::default();
+        let def_k = KnowledgeConfig::default();
+        if self.memory.deep != def_d {
+            return;
+        }
+        if self.knowledge.deep_ms != def_k.deep_ms {
+            self.memory.deep.deep_ms = self.knowledge.deep_ms;
+        }
+        if self.knowledge.deep_recall_ms != def_k.deep_recall_ms {
+            self.memory.deep.deep_recall_ms = self.knowledge.deep_recall_ms;
+        }
+        if self.knowledge.proactive != def_k.proactive {
+            self.memory.deep.proactive = self.knowledge.proactive;
+        }
+        if self.knowledge.deep_required != def_k.deep_required {
+            self.memory.deep.deep_required = self.knowledge.deep_required;
+        }
+        if self.knowledge.budget.deep_tokens != def_k.budget.deep_tokens {
+            self.memory.deep.deep_tokens = self.knowledge.budget.deep_tokens;
+        }
+        if self.knowledge.budget.max_turn_tokens != def_k.budget.max_turn_tokens {
+            self.memory.deep.max_turn_tokens = self.knowledge.budget.max_turn_tokens;
+        }
+        if self.knowledge.mid_turn.shift_deep_per_turn != def_k.mid_turn.shift_deep_per_turn {
+            self.memory.deep.shift_deep_per_turn = self.knowledge.mid_turn.shift_deep_per_turn;
+        }
+    }
+
     /// Load `path` if it exists; return `Config::default()` if not found.
     pub fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
         match std::fs::read_to_string(path) {
@@ -1063,6 +1105,11 @@ impl Config {
             && !v.is_empty()
         {
             self.model.base_url = v;
+        }
+        if let Ok(v) = std::env::var("DD_SERVE_KEY")
+            && !v.is_empty()
+        {
+            self.serve.api_key = v;
         }
         if let Ok(v) = std::env::var("DD_MODEL")
             && !v.is_empty()
@@ -1650,5 +1697,16 @@ desktop:
         // Unset fields keep their documented defaults.
         assert_eq!(cfg.cron.script_timeout_seconds, 120);
         assert!(cfg.cron.scripts_dir.is_empty());
+    }
+
+    #[test]
+    fn knowledge_deep_aliases_propagate_into_memory_deep() {
+        let cfg = Config::from_yaml_str(
+            "knowledge:\n  deep_ms: 1234\n  deep_required: false\nserve:\n  api_key: secret-k\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.memory.deep.deep_ms, 1234);
+        assert!(!cfg.memory.deep.deep_required);
+        assert_eq!(cfg.serve.api_key, "secret-k");
     }
 }

@@ -168,7 +168,7 @@ fn apply_request_options(
             obj.insert(k.clone(), v.clone());
         }
         let eff = reasoning_effort.trim();
-        if !eff.is_empty() && !eff.eq_ignore_ascii_case("off") {
+        if !eff.is_empty() {
             obj.insert("reasoning_effort".to_owned(), json!(eff));
         }
     }
@@ -717,7 +717,11 @@ impl LlmClient for OpenAiClient {
             let mut metrics = acc.metrics();
             let elapsed_ms = call_t0.elapsed().as_millis() as u64;
             metrics.latency_ms = elapsed_ms;
-            let msg = acc.into_message();
+            let incomplete = !acc.is_complete();
+            let mut msg = acc.into_message();
+            if incomplete && msg.finish_reason.is_none() {
+                msg.finish_reason = Some("wire_cut".to_owned());
+            }
             if metrics.completion_tokens == 0 && (!msg.content.is_empty() || msg.reasoning.is_some()) {
                 let est = msg.content.len() + msg.reasoning.as_ref().map_or(0, String::len);
                 metrics.completion_tokens = (est / 4).max(1) as u64;
@@ -1003,7 +1007,7 @@ mod tests {
 
         let mut off_body = build_request_body("m", &[Message::user("hi")], &[]);
         apply_request_options(&mut off_body, "off", &serde_json::Map::new());
-        assert!(off_body.get("reasoning_effort").is_none());
+        assert_eq!(off_body["reasoning_effort"], "off");
     }
 
     #[test]

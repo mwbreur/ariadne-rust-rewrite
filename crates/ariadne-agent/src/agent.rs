@@ -768,6 +768,29 @@ impl Agent {
                 // W17 (#94): a proposal submission is intercepted before batch
                 // dispatch — it is never executed as an ordinary tool call, and
                 // the structured round result rides back on the ORIGINAL call id.
+                if calls.len() > 1 && calls.iter().any(|tc| tc.name == PROPOSAL_TOOL_NAME) {
+                    for tc in calls {
+                        sink(AgentEvent::ToolCall {
+                            id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            arguments: tc.arguments,
+                        });
+                        let err = if tc.name == PROPOSAL_TOOL_NAME {
+                            r#"{"error":"propose_execution_graph must be submitted alone, not mixed with other tool calls in the same batch"}"#
+                        } else {
+                            r#"{"error":"skipped because batch mixed propose_execution_graph with other tool calls"}"#
+                        };
+                        sink(AgentEvent::ToolResult {
+                            id: tc.id.clone(),
+                            name: tc.name,
+                            ok: false,
+                            output: err.to_owned(),
+                        });
+                        self.tape.push(Message::tool(tc.id, err));
+                    }
+                    sink(AgentEvent::TapeUpdated(self.tape.snapshot()));
+                    continue;
+                }
                 if let [tc] = calls.as_slice()
                     && tc.name == PROPOSAL_TOOL_NAME
                 {

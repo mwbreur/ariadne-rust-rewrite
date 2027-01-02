@@ -361,9 +361,12 @@ impl ExecutionCoordinator {
             return ProposalResult::rejected("proposal has no nodes", Vec::new());
         }
 
-        // Task acceptance criteria must be inside the shell-free grammar; a
-        // free-prose or command criterion is a validation error, not a risk.
+        // Task acceptance criteria must be non-empty and inside the shell-free
+        // grammar; a free-prose or command criterion is a validation error.
         let mut errors: Vec<String> = Vec::new();
+        if draft.task.acceptance_criteria.is_empty() {
+            errors.push("task.acceptance_criteria must not be empty".to_owned());
+        }
         for c in &draft.task.acceptance_criteria {
             if crate::verifier::parse_task_criterion(c).is_none() {
                 errors.push(format!("criterion outside grammar: {c}"));
@@ -501,6 +504,32 @@ impl ExecutionCoordinator {
                         .then_some(id.clone())
                 })
                 .collect();
+            // Reject resuming under a changed workspace, outcome, or criteria.
+            if !task.workspace.is_empty() && task.workspace != workspace {
+                errors.push(format!(
+                    "resume workspace '{}' differs from anchored '{}'",
+                    workspace, task.workspace
+                ));
+            }
+            if !task.requested_outcome.is_empty()
+                && task.requested_outcome != draft.task.requested_outcome
+            {
+                errors.push("resume requested_outcome differs from anchored revision".to_owned());
+            }
+            if !task.acceptance_criteria.is_empty()
+                && task.acceptance_criteria != draft.task.acceptance_criteria
+            {
+                errors.push("resume acceptance_criteria differ from anchored revision".to_owned());
+            }
+            // Committed nodes may not be silently omitted on resume.
+            for cid in &committed_ids {
+                if !seen_ids.contains(cid) {
+                    errors.push(format!(
+                        "committed node '{}' must be preserved on resume",
+                        cid
+                    ));
+                }
+            }
             for (idx, node) in graph.nodes.iter().enumerate() {
                 if committed_ids.contains(&node.id) {
                     pre_committed.push(node.id.clone());

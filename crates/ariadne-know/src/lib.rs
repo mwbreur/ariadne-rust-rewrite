@@ -419,6 +419,10 @@ impl Catalogue {
         if !root.is_dir() {
             return cards;
         }
+        let mut visited = std::collections::HashSet::new();
+        if let Ok(canon) = fs::canonicalize(root) {
+            visited.insert(canon);
+        }
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
             let Ok(rd) = fs::read_dir(&dir) else {
@@ -426,15 +430,18 @@ impl Catalogue {
             };
             for item in rd.flatten() {
                 let path = item.path();
-                let Ok(meta) = fs::symlink_metadata(&path) else {
+                // Follow symlinks safely using canonical directory tracking to avoid cycles.
+                let Ok(meta) = fs::metadata(&path) else {
                     continue;
                 };
-                if meta.file_type().is_symlink() {
-                    continue;
-                }
                 if meta.is_dir() {
                     if let Some(name) = path.file_name().and_then(|n| n.to_str())
                         && SKIP_DIRS.contains(&name)
+                    {
+                        continue;
+                    }
+                    if let Ok(canon) = fs::canonicalize(&path)
+                        && !visited.insert(canon)
                     {
                         continue;
                     }

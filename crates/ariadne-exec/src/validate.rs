@@ -95,14 +95,35 @@ pub fn scope_contains_path(grant_scope: &str, target_path: &str) -> Result<bool,
     }
 }
 
+fn canonical_capability(cap: &str) -> &str {
+    match cap.trim() {
+        "files.read" => "fs.read",
+        "files.write" => "fs.write",
+        "network.read" => "net.read",
+        other => other,
+    }
+}
+
 fn capability_matches(grant_cap: &str, required: &str) -> bool {
+    let grant_cap = canonical_capability(grant_cap);
+    let required = canonical_capability(required);
     grant_cap == required
         || grant_cap == "*"
         || (required == "process.spawn"
             && (grant_cap == "process.spawn:restricted" || grant_cap == "process.spawn:sandboxed"))
 }
 
+fn expires_unix_secs(raw: u64) -> u64 {
+    // Normalize upstream `expires_at_ns` timestamps (> ~year 2286 in seconds).
+    if raw > 10_000_000_000_000 {
+        raw / 1_000_000_000
+    } else {
+        raw
+    }
+}
+
 /// Validate one grant's issuer, capability, scope, budget, and expiry.
+/// `budget == 0` is treated as unbounded within the task (upstream `graph.hpp:34`).
 pub fn validate_grant(grant: &CapabilityGrant, now_unix: u64) -> Result<(), ValidationError> {
     if !TRUSTED_ISSUERS.contains(&grant.issuer.trim()) {
         return Err(ValidationError::new(
@@ -122,13 +143,8 @@ pub fn validate_grant(grant: &CapabilityGrant, now_unix: u64) -> Result<(), Vali
             "grant scope must not be empty",
         ));
     }
-    if grant.budget == 0 {
-        return Err(ValidationError::new(
-            "zero_budget",
-            format!("grant '{}' has zero budget", grant.capability),
-        ));
-    }
-    if grant.expires_unix > 0 && grant.expires_unix <= now_unix {
+    let exp = expires_unix_secs(grant.expires_unix);
+    if exp > 0 && exp <= now_unix {
         return Err(ValidationError::new(
             "expired_grant",
             format!("grant '{}' expired at {}", grant.capability, grant.expires_unix),
@@ -163,7 +179,7 @@ pub fn validate_graph(graph: &ExecutionGraph, now_unix: u64) -> Result<Vec<u64>,
             if !capability_matches(grant.capability.trim(), req_cap) {
                 continue;
             }
-            if usage[idx] >= grant.budget {
+            if grant.budget > 0 && usage[idx] >= grant.budget {
                 continue;
             }
             let scope_ok = match node.contract.effect {

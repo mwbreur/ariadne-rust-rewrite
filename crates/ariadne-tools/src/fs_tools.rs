@@ -417,26 +417,57 @@ pub fn grep_files_bounded(
     Ok(matches)
 }
 
+pub type ReadUriResolver =
+    Arc<dyn Fn(&str) -> Option<Result<String, String>> + Send + Sync>;
+
 pub fn fs_tool_entries() -> Vec<ToolEntry> {
+    fs_tool_entries_with_uri_resolver(None)
+}
+
+pub fn fs_tool_entries_with_uri_resolver(resolver: Option<ReadUriResolver>) -> Vec<ToolEntry> {
     vec![
         ToolEntry {
             name: "read_file".to_owned(),
             toolset: "fs".to_owned(),
-            description: "Read a UTF-8 text file (size-capped, binary files refused)".to_owned(),
+            description: "Read a UTF-8 text file (size-capped, binary refused; supports optional line offset/limit and mem:// or skill:// URIs)".to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "File path (absolute or relative to the working directory)"}
+                    "path": {"type": "string", "description": "File path (or mem://<id> / skill://<name> URI)"},
+                    "offset": {"type": "integer", "minimum": 1, "description": "Optional 1-based starting line number"},
+                    "limit": {"type": "integer", "minimum": 1, "description": "Optional max lines to return"}
                 },
                 "required": ["path"]
             }),
-            handler: Some(Arc::new(|args: &Value| {
+            handler: Some(Arc::new(move |args: &Value| {
                 let raw = args
                     .get("path")
                     .and_then(Value::as_str)
                     .ok_or_else(|| "missing string 'path'".to_owned())?;
+                if (raw.starts_with("mem://") || raw.starts_with("skill://"))
+                    && let Some(res) = resolver.as_ref().and_then(|r| r(raw))
+                {
+                    let content = res?;
+                    return Ok(json!({ "path": raw, "bytes": content.len(), "content": content }).to_string());
+                }
+                if raw.starts_with("mem://") || raw.starts_with("skill://") {
+                    return Err(format!("URI resolver not available for '{raw}'"));
+                }
                 validate_path_text(raw)?;
-                let content = read_file_bounded(Path::new(raw), DEFAULT_READ_CAP_BYTES)?;
+                let full = read_file_bounded(Path::new(raw), DEFAULT_READ_CAP_BYTES)?;
+                let offset = args.get("offset").and_then(Value::as_u64).map(|n| n as usize);
+                let limit = args.get("limit").and_then(Value::as_u64).map(|n| n as usize);
+                let content = if offset.is_some() || limit.is_some() {
+                    let start = offset.unwrap_or(1).saturating_sub(1);
+                    let iter = full.lines().skip(start);
+                    let sliced: Vec<&str> = match limit {
+                        Some(lim) => iter.take(lim).collect(),
+                        None => iter.collect(),
+                    };
+                    sliced.join("\n")
+                } else {
+                    full
+                };
                 Ok(json!({ "path": raw, "bytes": content.len(), "content": content }).to_string())
             })),
         },
