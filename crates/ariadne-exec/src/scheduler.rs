@@ -421,6 +421,48 @@ impl Scheduler {
                         outcome.status = OperationStatus::Failed;
                     }
                 }
+                // Proposal mode: enforce per-node output budget and shell-free
+                // node acceptance checks before committing the node.
+                if let Some(pr) = &opts.proposal
+                    && let Some(node_spec) = pr.spec.nodes.get(idx)
+                {
+                    if let Some(max_bytes) = node_spec.budget.max_output_bytes
+                        && (outcome.output.len() as u64) > max_bytes
+                    {
+                        let mut cut = (max_bytes as usize).min(outcome.output.len());
+                        while cut > 0 && !outcome.output.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        outcome.output.truncate(cut);
+                        outcome.output.push_str("\n[output truncated to node budget]");
+                    }
+                    if outcome.status == OperationStatus::Succeeded
+                        && !node_spec.acceptance_checks.is_empty()
+                    {
+                        let checks = crate::verifier::evaluate_node_acceptance_checks(
+                            &node_spec.acceptance_checks,
+                            Path::new(&graph.workspace),
+                        );
+                        if let Some(fail) = checks.iter().find(|r| !r.ok) {
+                            if let Some(j) = journal.as_deref_mut() {
+                                let _ = j.append(
+                                    &graph.task_id,
+                                    JournalEntryKind::NodeCheckFailed {
+                                        node_id: node.id.clone(),
+                                        adapter: "acceptance_check".to_owned(),
+                                        reason: fail.evidence.clone(),
+                                    },
+                                    Durability::Buffered,
+                                );
+                            }
+                            outcome.output = format!(
+                                "[acceptance-check] {}\n--- tool output ---\n{}",
+                                fail.evidence, outcome.output
+                            );
+                            outcome.status = OperationStatus::Failed;
+                        }
+                    }
+                }
                 // Proposal mode: a succeeded node that bypassed the commit gate
                 // (no adapters, or non-mutating) is committed here; when the
                 // gate ran it already recorded NodeVerified + NodeCommitted.

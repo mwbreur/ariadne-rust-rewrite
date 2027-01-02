@@ -445,6 +445,7 @@ fn sse_protocol_fragmentation_malformed_eof_and_cancellation_parity() {
         budget_ms: 5_000,
         retry_after_cap_ms: 1_000,
         retry_after_total_ms: 1_000,
+        ..RetryConfig::default()
     };
     let client = OpenAiClient::new(&format!("http://{addr}/v1"), "m", "", retry.clone()).unwrap();
     let mut text = String::new();

@@ -777,6 +777,51 @@ pub fn evaluate_task_criteria(
     results
 }
 
+/// Parse one node-level acceptance check against the shell-free invariant
+/// grammar. Accepts `invariant:file_exists:<path>`,
+/// `invariant:file_contains:<path>||<needle>`, and the bare forms
+/// `file_exists:<path>` / `file_contains:<path>||<needle>`.
+pub fn parse_node_acceptance_check(check: &str) -> Option<TaskCriterion> {
+    let trimmed = check.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if trimmed.starts_with("invariant:") {
+        trimmed.to_owned()
+    } else if trimmed.starts_with("file_exists:") || trimmed.starts_with("file_contains:") {
+        format!("invariant:{trimmed}")
+    } else {
+        return None;
+    };
+    let parsed = parse_task_criterion(&normalized)?;
+    (parsed.kind == TaskCriterionKind::Invariant).then_some(parsed)
+}
+
+/// Evaluate node-level shell-free acceptance checks against `workspace`.
+pub fn evaluate_node_acceptance_checks(
+    checks: &[String],
+    workspace: &Path,
+) -> Vec<TaskCriterionResult> {
+    let mut results = Vec::with_capacity(checks.len());
+    for check in checks {
+        let Some(parsed) = parse_node_acceptance_check(check) else {
+            results.push(TaskCriterionResult {
+                criterion: check.clone(),
+                ok: false,
+                evidence: format!("node acceptance check outside grammar: {check}"),
+            });
+            continue;
+        };
+        let (ok, evidence) = workspace_file_invariant(&parsed.invariant, workspace);
+        results.push(TaskCriterionResult {
+            criterion: check.clone(),
+            ok,
+            evidence,
+        });
+    }
+    results
+}
+
 /// Shell-free file invariant resolved against the workspace (upstream
 /// `workspace_file_invariant`). `file_exists:<path>` and
 /// `file_contains:<path>||<needle>`; paths must be relative and stay inside
@@ -1316,5 +1361,36 @@ mod tests {
         let (t, cap) = plain.shell_limits().unwrap();
         assert_eq!(t, CHECK_TIMEOUT_DEFAULT_SECS);
         assert_eq!(cap, CHECK_OUTPUT_DEFAULT_BYTES);
+    }
+
+    #[test]
+    fn node_acceptance_checks_parse_and_evaluate() {
+        assert!(parse_node_acceptance_check("invariant:file_exists:a.txt").is_some());
+        assert!(parse_node_acceptance_check("file_exists:a.txt").is_some());
+        assert!(parse_node_acceptance_check("file_contains:a.txt||hello").is_some());
+        assert!(parse_node_acceptance_check("task:all_committed").is_none());
+        assert!(parse_node_acceptance_check("shell:true").is_none());
+        assert!(parse_node_acceptance_check("").is_none());
+
+        let ws = std::env::temp_dir().join(format!("ariadne-nchk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.txt"), "hello world").unwrap();
+
+        let res = evaluate_node_acceptance_checks(
+            &[
+                "file_exists:a.txt".to_owned(),
+                "invariant:file_contains:a.txt||hello".to_owned(),
+                "file_contains:a.txt||nope".to_owned(),
+                "shell:rm -rf /".to_owned(),
+            ],
+            &ws,
+        );
+        assert_eq!(res.len(), 4);
+        assert!(res[0].ok);
+        assert!(res[1].ok);
+        assert!(!res[2].ok);
+        assert!(!res[3].ok);
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

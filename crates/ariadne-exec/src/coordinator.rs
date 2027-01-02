@@ -364,12 +364,23 @@ impl ExecutionCoordinator {
         // Task acceptance criteria must be non-empty and inside the shell-free
         // grammar; a free-prose or command criterion is a validation error.
         let mut errors: Vec<String> = Vec::new();
+        errors.extend(crate::proposal::validate_proposal_budgets_and_caps(&draft));
         if draft.task.acceptance_criteria.is_empty() {
             errors.push("task.acceptance_criteria must not be empty".to_owned());
         }
         for c in &draft.task.acceptance_criteria {
             if crate::verifier::parse_task_criterion(c).is_none() {
                 errors.push(format!("criterion outside grammar: {c}"));
+            }
+        }
+        for node in &draft.nodes {
+            for chk in &node.acceptance_checks {
+                if crate::verifier::parse_node_acceptance_check(chk).is_none() {
+                    errors.push(format!(
+                        "node '{}' acceptance_check outside grammar: {}",
+                        node.id, chk
+                    ));
+                }
             }
         }
 
@@ -612,11 +623,17 @@ impl ExecutionCoordinator {
             return ProposalResult::rejected(format!("revision anchor failed: {e}"), Vec::new());
         }
 
+        let eff_parallel = draft
+            .task
+            .budget
+            .max_parallel
+            .map_or(self.opts.max_parallel, |bp| self.opts.max_parallel.min(bp as usize))
+            .max(1);
         let artifacts = self.opts.artifact_dir.as_ref().map(ArtifactStore::new);
         let sched_opts = SchedulerOptions {
-            max_parallel: self.opts.max_parallel.max(1),
+            max_parallel: eff_parallel,
             gate: ResourceGate {
-                max_parallel: self.opts.max_parallel.max(1),
+                max_parallel: eff_parallel,
             },
             artifact_threshold_bytes: self.opts.artifact_threshold_bytes,
             external_cancels: self.opts.external_cancels.clone(),
@@ -1221,5 +1238,57 @@ mod tests {
         assert!(res.refused);
         assert!(res.decline_reason.contains("journal directory"));
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn run_proposal_enforces_node_acceptance_checks() {
+        let ws = temp_dir("ws_nchk");
+        let jdir = temp_dir("j_nchk");
+        fs::write(ws.join("a.txt"), "ok-content").unwrap();
+        let coord = proposal_coord(&ws, Some(jdir.clone()), proposal_registry());
+
+        // Passing node check commits.
+        let p_ok = json!({
+            "task": {"requested_outcome": "read", "acceptance_criteria": ["task:all_committed"]},
+            "nodes": [{
+                "id": "n1",
+                "tool": "read_file",
+                "arguments": {"path": ws.join("a.txt")},
+                "acceptance_checks": ["file_contains:a.txt||ok-content"]
+            }],
+        });
+        let r_ok = coord.run_proposal(&p_ok.to_string());
+        assert!(!r_ok.refused, "{}", r_ok.decline_reason);
+        assert_eq!(r_ok.task_state, "succeeded");
+
+        // Failing node check marks node failed and blocks task success.
+        let p_fail = json!({
+            "task": {"requested_outcome": "read", "acceptance_criteria": ["task:all_committed"]},
+            "nodes": [{
+                "id": "n1",
+                "tool": "read_file",
+                "arguments": {"path": ws.join("a.txt")},
+                "acceptance_checks": ["file_contains:a.txt||missing-needle"]
+            }],
+        });
+        let r_fail = coord.run_proposal(&p_fail.to_string());
+        assert!(!r_fail.refused, "{}", r_fail.decline_reason);
+        assert_ne!(r_fail.task_state, "succeeded");
+
+        // Invalid shell check is refused before execution.
+        let p_bad = json!({
+            "task": {"requested_outcome": "read", "acceptance_criteria": ["task:all_committed"]},
+            "nodes": [{
+                "id": "n1",
+                "tool": "read_file",
+                "arguments": {"path": ws.join("a.txt")},
+                "acceptance_checks": ["shell:true"]
+            }],
+        });
+        let r_bad = coord.run_proposal(&p_bad.to_string());
+        assert!(r_bad.refused);
+
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&jdir);
     }
 }
