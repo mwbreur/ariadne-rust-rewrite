@@ -17,14 +17,15 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 
 use ariadne_agent::{
-    AgentEvent, CallMetrics, OpenAiClient, RunOutcome, clean_model_display_name,
+    AgentEvent, CallMetrics, OpenAiClient, RunOutcome, TapeSnapshot, clean_model_display_name,
     fetch_model_context_length, fetch_models_list, probe_models_endpoint, probe_server_props,
 };
+use ariadne_core::config::CompressionConfig;
 use ariadne_core::{
-    AriadneHome, Config, HistoryIndex, HistoryLoadOptions, HistoryStep, LogLevel, Logbook, Message,
-    ModelConfig, ProviderProfile, ProviderStore, Session, SessionHistory, builtin_provider_presets,
-    derive_title, list_sessions, load_session, load_session_history_with_sessions, new_session_id,
-    now_unix, save_session,
+    AriadneHome, Config, HistoryIndex, HistoryLoadOptions, HistoryStep, LogLevel, Logbook,
+    Message, ModelConfig, ProviderProfile, ProviderStore, Session, SessionHistory,
+    builtin_provider_presets, derive_title, list_sessions, load_session,
+    load_session_history_with_sessions, new_session_id, now_unix, save_session,
 };
 use ariadne_cron::JobStore;
 use ariadne_gateway::DeviceStore;
@@ -476,11 +477,47 @@ enum CopyTarget {
 
 type CopyKey = (usize, Option<usize>);
 
+/// Compute `(fast_layer, high_at, rebase_at)` using the same watermark formula
+/// as `TapeWindow` / upstream `TapeEngine`, so the sidebar stays accurate even
+/// before the first LLM call.
+fn compute_tape_bounds(n_ctx: u64, cfg: &CompressionConfig) -> (u64, u64, u64) {
+    let win = n_ctx as i64;
+    let low = cfg.watermarks.low.clamp(0.10, 0.95);
+    let high = cfg.watermarks.high.clamp(low, 0.97);
+    let hard = cfg.watermarks.hard.clamp(high, 0.98);
+    let mut f = if cfg.fast_layer_tokens > 0 {
+        cfg.fast_layer_tokens as i64
+    } else {
+        win
+    };
+    if f > 0 && win > 0 {
+        f = f.min(win - win / 16);
+    }
+    let mut rebase_at = if f > 0 {
+        ((f as f64) * hard) as i64
+    } else if win > 0 {
+        ((win as f64) * hard) as i64
+    } else {
+        0
+    };
+    if win > 0 && rebase_at > 0 {
+        rebase_at = rebase_at.min((win - 1024).max(0));
+    }
+    let high_at = if f > 0 {
+        ((f as f64) * high) as i64
+    } else if rebase_at > 0 {
+        ((rebase_at as f64) * (high / hard.max(0.01))) as i64
+    } else {
+        0
+    };
+    (f.max(0) as u64, high_at.max(0) as u64, rebase_at.max(0) as u64)
+}
+
 enum WorkerMsg {
     Event(AgentEvent),
     Done(RunOutcome, Vec<Message>, i64, u64),
-    Compacted { before: i64, after: i64, changed: bool },
-    Rebased { before: i64, after: i64, epoch: u64 },
+    Compacted { before: i64, after: i64, changed: bool, snap: TapeSnapshot },
+    Rebased { before: i64, after: i64, epoch: u64, snap: TapeSnapshot },
     ApprovalRequest { name: String, args: String, reply: mpsc::Sender<bool> },
     MazeCounts(u64, u64),
     HistoryLoaded(HistoryIndex),
@@ -1155,6 +1192,11 @@ struct TuiState {
     active_plan: Option<(u32, String)>,
     est_tokens: i64,
     n_ctx: u64,
+    rebase_at: u64,
+    high_at: u64,
+    fast_layer: u64,
+    tape_level: &'static str,
+    rebases: u64,
     epoch: u64,
     msg_count: usize,
     calls_total: usize,
@@ -1285,6 +1327,7 @@ impl TuiState {
             let total_bytes: usize = info.agents_md.iter().map(|e| e.bytes).sum();
             format!("loaded AGENTS.md ({total_bytes} bytes)")
         };
+        let (fast_layer, high_at, rebase_at) = compute_tape_bounds(n_ctx, &cfg.compression);
         Self {
             entries,
             input,
@@ -1338,6 +1381,11 @@ impl TuiState {
             active_plan: None,
             est_tokens: 0,
             n_ctx,
+            rebase_at,
+            high_at,
+            fast_layer,
+            tape_level: "ok",
+            rebases: 0,
             epoch: 0,
             msg_count: init_msgs,
             calls_total: 0,
@@ -1604,9 +1652,25 @@ impl TuiState {
                 self.auto_scroll = true;
             }
             AgentEvent::WindowAdjusted { window } => {
+                if window > 0 {
+                    self.n_ctx = window as u64;
+                }
                 self.entries.push(Entry::Notice(format!(
-                    "context tape adjusted to fit window={window}"
+                    "⟲ context tape adjusted to fit window={window}"
                 )));
+            }
+            AgentEvent::TapeUpdated(snap) => {
+                self.est_tokens = snap.tokens;
+                self.epoch = snap.epoch;
+                self.msg_count = snap.msg_count;
+                self.rebase_at = snap.rebase_at.max(0) as u64;
+                self.high_at = snap.high_at.max(0) as u64;
+                self.fast_layer = snap.fast_layer.max(0) as u64;
+                self.tape_level = snap.level;
+                self.rebases = snap.rebases;
+                if snap.window > 0 && self.n_ctx == 0 {
+                    self.n_ctx = snap.window as u64;
+                }
             }
             AgentEvent::Finished { iterations } => {
                 self.turns_completed += 1;
@@ -2820,8 +2884,10 @@ impl TuiState {
         if tph > 0 {
             let m = &self.last_metrics;
             let est = self.est_tokens.max(0) as u64;
-            let rebase_at = if self.n_ctx > 0 {
-                (self.n_ctx * 85) / 100
+            let rebase_at = if self.rebase_at > 0 {
+                self.rebase_at
+            } else if self.n_ctx > 0 {
+                compute_tape_bounds(self.n_ctx, &self.cfg.compression).2
             } else {
                 32_000
             };
@@ -6426,14 +6492,19 @@ pub fn run_tui(
                 }
                 UiCmd::Compact => {
                     let (before, after, changed) = agent.compact();
-                    let _ = ev_tx.send(WorkerMsg::Compacted { before, after, changed });
+                    let snap = agent.tape_snapshot();
+                    let _ = ev_tx.send(WorkerMsg::Compacted { before, after, changed, snap });
                 }
                 UiCmd::Rebase(note) => {
                     let (before, after, epoch) = agent.rebase(note);
-                    let _ = ev_tx.send(WorkerMsg::Rebased { before, after, epoch });
+                    let snap = agent.tape_snapshot();
+                    let _ = ev_tx.send(WorkerMsg::Rebased { before, after, epoch, snap });
                 }
                 UiCmd::Reset => {
                     agent.reset();
+                    let _ = ev_tx.send(WorkerMsg::Event(AgentEvent::TapeUpdated(
+                        agent.tape_snapshot(),
+                    )));
                 }
                 UiCmd::RefreshServerStatus => {
                     let tx = worker_ev_tx.clone();
@@ -6498,6 +6569,9 @@ pub fn run_tui(
     state.tool_specs = tool_specs;
     state.history_tx = Some(history_tx);
     state.prompt_queue = Arc::clone(&prompt_queue);
+    if n_ctx > 0 {
+        let _ = cmd_tx.send(UiCmd::SetWindow(n_ctx as i64));
+    }
     apply_window_chrome(&state.theme);
     let mut should_quit = false;
     let mut last_key_at: Option<Instant> = None;
@@ -6576,8 +6650,8 @@ pub fn run_tui(
                         }
                     }
                 }
-                WorkerMsg::Compacted { before, after, changed } => {
-                    state.est_tokens = after;
+                WorkerMsg::Compacted { before, after, changed, snap } => {
+                    state.apply_agent_event(AgentEvent::TapeUpdated(snap));
                     if changed {
                         let note = format!("compacted tape: ~{before} -> ~{after} est tokens");
                         state.entries.push(Entry::Notice(note));
@@ -6588,9 +6662,8 @@ pub fn run_tui(
                         )));
                     }
                 }
-                WorkerMsg::Rebased { before, after, epoch } => {
-                    state.est_tokens = after;
-                    state.epoch = epoch;
+                WorkerMsg::Rebased { before, after, epoch, snap } => {
+                    state.apply_agent_event(AgentEvent::TapeUpdated(snap));
                     state.entries.push(Entry::Notice(format!(
                         "rebased context -> epoch {epoch} (~{before} -> ~{after} est tokens)"
                     )));
@@ -6629,6 +6702,10 @@ pub fn run_tui(
                         }
                         if n_ctx > 0 && (probed_model.is_empty() || probed_model == state.model) {
                             state.n_ctx = n_ctx;
+                            let (fl, hi, rb) = compute_tape_bounds(n_ctx, &state.cfg.compression);
+                            state.fast_layer = fl;
+                            state.high_at = hi;
+                            state.rebase_at = rb;
                             let _ = cmd_tx.send(UiCmd::SetWindow(n_ctx as i64));
                         }
                         if let Some(v) = vision {
@@ -7617,9 +7694,19 @@ fn handle_key(
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         };
+                        let rebase_str = if state.rebase_at > 0 {
+                            state.rebase_at.to_string()
+                        } else {
+                            "n/a".to_owned()
+                        };
+                        let high_str = if state.high_at > 0 {
+                            state.high_at.to_string()
+                        } else {
+                            "n/a".to_owned()
+                        };
                         state.entries.push(Entry::Notice(format!(
-                            "context: ~{} / {ctx_str} est tokens ({pct}) | epoch {} | {} messages | plan: {plan_str} | agents.md: {agents_md_str}",
-                            state.est_tokens, state.epoch, state.msg_count
+                            "context: ~{} / {ctx_str} tokens ({pct}, {}) | rebase_at {rebase_str} (high {high_str}) | epoch {} | rebases {} | {} messages | plan: {plan_str} | agents.md: {agents_md_str}",
+                            state.est_tokens, state.tape_level, state.epoch, state.rebases, state.msg_count
                         )));
                     }
                     SlashCmd::Tab(arg) => match arg.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
@@ -10815,5 +10902,36 @@ mod tests {
         st.input.insert_str("/turns 0");
         handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
         assert_eq!(st.max_turns, 6400);
+    }
+
+    #[test]
+    fn tape_updated_event_updates_sidebar_window_mid_turn() {
+        let (mut st, _tx, _interrupt, _confirm) = tools_modal_state();
+        st.busy = true;
+        st.n_ctx = 102_400;
+        st.apply_agent_event(AgentEvent::TapeUpdated(TapeSnapshot {
+            tokens: 51_200,
+            rebase_at: 91_200,
+            high_at: 84_480,
+            fast_layer: 96_000,
+            window: 102_400,
+            epoch: 2,
+            msg_count: 14,
+            rebases: 1,
+            level: "ok",
+        }));
+
+        let backend = ratatui::backend::TestBackend::new(140, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| st.draw(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let all: String = (0..40)
+            .map(|y| (0..140).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(all.contains("epoch 2"), "missing live epoch 2 in sidebar:\n{all}");
+        assert!(all.contains("14 msgs"), "missing live msg_count in sidebar:\n{all}");
+        assert!(all.contains("51.2k/91.2k"), "missing live window/rebase_at bar in sidebar:\n{all}");
     }
 }

@@ -515,6 +515,13 @@ fn run_one_subagent(
     let mut child = Agent::new(Box::new(llm), Arc::clone(child_registry), sys, opts)
         .with_interrupt(Arc::clone(parent_interrupt));
     child.set_context_policies(cfg.context.reasoning_window, cfg.context.image_window);
+    child.set_compression(
+        cfg.compression.fast_layer_tokens as i64,
+        cfg.compression.watermarks.low,
+        cfg.compression.watermarks.high,
+        cfg.compression.watermarks.hard,
+        cfg.compression.protect_last_n,
+    );
     if let Some(coord) = build_coordinator(
         None,
         cfg,
@@ -1620,6 +1627,13 @@ pub fn build_agent_with_interrupt(
         agent.set_window(n_ctx as i64);
     }
     agent.set_context_policies(cfg.context.reasoning_window, cfg.context.image_window);
+    agent.set_compression(
+        cfg.compression.fast_layer_tokens as i64,
+        cfg.compression.watermarks.low,
+        cfg.compression.watermarks.high,
+        cfg.compression.watermarks.hard,
+        cfg.compression.protect_last_n,
+    );
     // #95 layered & deferred deep-recall: ONE DeepRecall state machine shared by the turn-start wait,
     // the before-final hold (upstream Engine::before_final), the round-boundary handover and the
     // end-of-turn prefetch. The pod IS the MCP pod client — every leg degrades to "nothing to say".

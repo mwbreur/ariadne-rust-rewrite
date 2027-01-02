@@ -13,10 +13,15 @@ use ariadne_tools::{desktop_contract, ToolRegistry};
 
 use crate::llm::{LlmClient, LlmError, LlmEvent};
 use crate::sse::CallMetrics;
-use crate::tape::TapeWindow;
+use crate::tape::{TapeSnapshot, TapeWindow};
 
 /// Tool output text kept in the transcript per call (images are lifted out first).
 pub const TOOL_OUTPUT_CAP_BYTES: usize = 48 * 1024;
+
+/// How many times an empty reply (e.g. only thinking, no answer/tool call) is retried.
+const BLANK_REPLY_RETRIES: usize = 2;
+/// How many times a reply cut off mid-sentence (`length` / `wire_cut`) is continued.
+const CUT_REPLY_CONTINUATIONS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
@@ -31,6 +36,7 @@ pub enum AgentEvent {
     MemoryRecalled { chars: usize, summary: String },
     Steered(Vec<String>),
     WindowAdjusted { window: i64 },
+    TapeUpdated(TapeSnapshot),
     Finished { iterations: usize },
     Interrupted,
     Error(String),
@@ -378,16 +384,22 @@ impl Agent {
 
     /// Update the maximum tool-call iterations per user turn (clamped 1..=256).
     pub fn set_max_iterations(&mut self, max: usize) {
-        self.opts.max_iterations = max.clamp(1, 256);
+        self.opts.max_iterations = max.clamp(1, 100_000);
     }
 
     pub fn max_iterations(&self) -> usize {
         self.opts.max_iterations
     }
 
-    /// Rough token estimate for the current tape window.
+    /// Best known token count for the current tape window (calibrated server total
+    /// plus pending bytes once a call has answered).
     pub fn est_tokens(&self) -> i64 {
-        self.tape.estimate()
+        self.tape.tracked_tokens()
+    }
+
+    /// Live snapshot of the tape window's token usage, bounds, and epoch.
+    pub fn tape_snapshot(&self) -> TapeSnapshot {
+        self.tape.snapshot()
     }
 
     /// Prefix stability epoch (increments on reset, resume, or collapse).
@@ -413,6 +425,19 @@ impl Agent {
     /// Configure the known server KV context window size.
     pub fn set_window(&mut self, window: i64) {
         self.tape.set_window(window);
+    }
+
+    /// Wire `config.yaml`'s `compression` watermarks, fast-layer budget, and protected tail.
+    pub fn set_compression(
+        &mut self,
+        fast_layer_tokens: i64,
+        low: f64,
+        high: f64,
+        hard: f64,
+        protect_last_n: usize,
+    ) {
+        self.tape
+            .set_compression(fast_layer_tokens, low, high, hard, protect_last_n);
     }
 
     /// Epoch-boundary context policies (issue #62): newest `reasoning_window`
@@ -511,10 +536,14 @@ impl Agent {
         let mut user_msg = Message::user(user_content);
         user_msg.images = images;
         self.tape.push(user_msg);
+        sink(AgentEvent::TapeUpdated(self.tape.snapshot()));
         let tools = self.tools.openai_tools();
+        let tools_json_bytes = serde_json::to_string(&tools).map_or(0, |s| s.len());
         let max = self.opts.max_iterations.max(1);
         // #95: the memory is owed once per turn — after a held answer rides, the model answers again.
         let mut deep_reasked = false;
+        let mut blank_replies = 0usize;
+        let mut cut_replies = 0usize;
 
         for iteration in 1..=max {
             if self.interrupted() {
@@ -546,11 +575,14 @@ impl Agent {
                 });
             }
             if self.tape.keep_within() {
+                self.soak_trimmed_reasoning();
                 sink(AgentEvent::WindowAdjusted { window: self.tape.window() });
+                sink(AgentEvent::TapeUpdated(self.tape.snapshot()));
             }
             self.soak_trimmed_reasoning();
             sink(AgentEvent::TurnStarted { iteration });
 
+            let mut call_metrics;
             let reply = loop {
                 let mut payload = self.tape.payload().to_vec();
                 collapse_system_messages(&mut payload);
@@ -558,8 +590,14 @@ impl Agent {
                     drop_image_parts(&mut payload);
                 }
                 let req_tools: &[serde_json::Value] = if self.tools_unsupported { &[] } else { &tools };
+                call_metrics = None;
                 let res = {
-                    let mut on_event = |ev: LlmEvent| sink(map_llm(ev));
+                    let mut on_event = |ev: LlmEvent| {
+                        if let LlmEvent::Metrics(ref m) = ev {
+                            call_metrics = Some(m.clone());
+                        }
+                        sink(map_llm(ev));
+                    };
                     self.llm.chat(&payload, req_tools, &self.interrupt, &mut on_event)
                 };
                 match res {
@@ -574,7 +612,9 @@ impl Agent {
                         }
                         if self.tape.on_refusal(&body) {
                             if self.tape.adjust() {
+                                self.soak_trimmed_reasoning();
                                 sink(AgentEvent::WindowAdjusted { window: self.tape.window() });
+                                sink(AgentEvent::TapeUpdated(self.tape.snapshot()));
                                 continue;
                             }
                             sink(AgentEvent::Error(format!(
@@ -606,35 +646,119 @@ impl Agent {
             };
 
             let calls = reply.tool_calls.clone();
-            let final_reply = if calls.is_empty() {
+            let answered = !calls.is_empty() || !reply.content.is_empty();
+            let finish_reason = reply.finish_reason.clone();
+            let had_reasoning = reply.reasoning.as_deref().is_some_and(|r| !r.is_empty());
+            let final_reply = if calls.is_empty() && answered {
                 Some(reply.content.clone())
             } else {
                 None
             };
-            self.tape.push(reply);
-            if let Some(ans) = final_reply {
-                // #95 (upstream `before_final`): before the draft becomes the answer, a held or late
-                // deep-recall answer rides onto the tape and the model answers again — once per turn.
-                let held = if !deep_reasked {
-                    self.before_final_hook.as_ref().and_then(|h| h())
+            // A blank message never reaches the tape (upstream agent.cpp:665-674).
+            if answered {
+                self.tape.push(reply);
+            }
+            if let Some(m) = call_metrics {
+                let schema_chars = if self.tools_unsupported {
+                    0
                 } else {
-                    None
+                    tools_json_bytes
                 };
-                if let Some(note) = held.filter(|n| !n.trim().is_empty()) {
-                    deep_reasked = true;
-                    self.tape.push(Message::user(note.clone()));
-                    sink(AgentEvent::MemoryRecalled {
-                        chars: note.len(),
-                        summary: note.clone(),
+                self.tape
+                    .on_call(m.prompt_tokens, m.completion_tokens, schema_chars);
+            }
+            sink(AgentEvent::TapeUpdated(self.tape.snapshot()));
+
+            if calls.is_empty() {
+                if let Some(ans) = final_reply {
+                    if matches!(finish_reason.as_deref(), Some("length" | "wire_cut")) {
+                        cut_replies += 1;
+                        if cut_replies <= CUT_REPLY_CONTINUATIONS && !self.interrupted() {
+                            let near_ceiling = finish_reason.as_deref() == Some("length")
+                                && self.tape.window() > 0
+                                && self.tape.tracked_tokens() >= self.tape.rebase_at();
+                            if self.tape.keep_within()
+                                || (near_ceiling && self.tape.force_compact())
+                            {
+                                self.soak_trimmed_reasoning();
+                                sink(AgentEvent::WindowAdjusted {
+                                    window: self.tape.window(),
+                                });
+                                sink(AgentEvent::TapeUpdated(self.tape.snapshot()));
+                            }
+                            continue;
+                        }
+                        let by_what = if finish_reason.as_deref() == Some("wire_cut") {
+                            "the wire dying mid-reply"
+                        } else {
+                            "the token budget"
+                        };
+                        sink(AgentEvent::Content(format!(
+                            "\n\n(The reply was cut off by {by_what} {cut_replies} time(s) and could not be continued, so the turn ends here.)"
+                        )));
+                        sink(AgentEvent::Finished {
+                            iterations: iteration,
+                        });
+                        return RunOutcome::Finished;
+                    }
+                    // #95 (upstream `before_final`): before the draft becomes the answer, a held or late
+                    // deep-recall answer rides onto the tape and the model answers again — once per turn.
+                    let held = if !deep_reasked {
+                        self.before_final_hook.as_ref().and_then(|h| h())
+                    } else {
+                        None
+                    };
+                    if let Some(note) = held.filter(|n| !n.trim().is_empty()) {
+                        deep_reasked = true;
+                        self.tape.push(Message::user(note.clone()));
+                        sink(AgentEvent::MemoryRecalled {
+                            chars: note.len(),
+                            summary: note.clone(),
+                        });
+                        continue;
+                    }
+                    if let Some(hook) = &self.soak_hook
+                        && ans.trim().len() >= 40
+                    {
+                        hook(prompt, &ans);
+                    }
+                    sink(AgentEvent::Finished {
+                        iterations: iteration,
                     });
+                    return RunOutcome::Finished;
+                }
+
+                // Blank reply (no text and no tool calls, e.g. only <think> cut by token budget).
+                blank_replies += 1;
+                if blank_replies <= BLANK_REPLY_RETRIES && !self.interrupted() {
+                    if finish_reason.as_deref() == Some("length") {
+                        let compacted = self.tape.keep_within() || self.tape.force_compact();
+                        if compacted {
+                            self.soak_trimmed_reasoning();
+                            sink(AgentEvent::WindowAdjusted {
+                                window: self.tape.window(),
+                            });
+                            sink(AgentEvent::TapeUpdated(self.tape.snapshot()));
+                        }
+                    }
                     continue;
                 }
-                if let Some(hook) = &self.soak_hook
-                    && ans.trim().len() >= 40
-                {
-                    hook(prompt, &ans);
-                }
-                sink(AgentEvent::Finished { iterations: iteration });
+                let cut = match finish_reason.as_deref() {
+                    Some("length") => " (the reply was cut off by the token budget)",
+                    Some("wire_cut") => " (the reply was cut off when the wire died mid-reply)",
+                    _ => "",
+                };
+                let why_empty = if had_reasoning {
+                    " -- only thinking, no answer"
+                } else {
+                    " and no tool call"
+                };
+                sink(AgentEvent::Content(format!(
+                    "The model answered this turn with nothing{cut}{why_empty}. It was retried {blank_replies} time(s) and stayed empty, so the turn ends here."
+                )));
+                sink(AgentEvent::Finished {
+                    iterations: iteration,
+                });
                 return RunOutcome::Finished;
             }
 
@@ -662,6 +786,7 @@ impl Agent {
                         output: content.clone(),
                     });
                     self.tape.push(Message::tool(tc.id.clone(), content));
+                    sink(AgentEvent::TapeUpdated(self.tape.snapshot()));
                     // W17 (#94) Phase 4: only VERIFIED outcomes feed the learn pipeline;
                     // refused proposals were never executed and carry no verification reference.
                     if !pr.refused && let Some(hook) = &self.verified_outcome_hook {
@@ -689,6 +814,7 @@ impl Agent {
                         });
                         self.tape.push(msg);
                     }
+                    sink(AgentEvent::TapeUpdated(self.tape.snapshot()));
                     continue;
                 }
             }
@@ -735,6 +861,7 @@ impl Agent {
                 });
                 self.tape.push(msg);
             }
+            sink(AgentEvent::TapeUpdated(self.tape.snapshot()));
         }
 
         sink(AgentEvent::Error(format!("stopped after {max} iterations without a final answer")));
@@ -1512,5 +1639,128 @@ mod tests {
         agent.set_llm(llm2, false);
         assert_eq!(agent.run("new provider", &mut |_| {}), RunOutcome::Finished);
         assert_eq!(*seen2.lock().unwrap(), vec![1, 0]);
+    }
+
+    #[test]
+    fn blank_length_reply_compacts_and_retries_instead_of_stopping() {
+        let mut blank = Message::assistant("");
+        blank.reasoning = Some("thinking until window filled...".to_owned());
+        blank.finish_reason = Some("length".to_owned());
+
+        let mut ok = Message::assistant("recovered answer");
+        ok.finish_reason = Some("stop".to_owned());
+
+        let llm = FakeLlm::boxed(vec![Ok(blank), Ok(ok)]);
+        let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
+        agent.set_window(102_400);
+        // Seed prior step so compaction has something to collapse.
+        agent.restore_transcript(vec![
+            Message::system("sys"),
+            Message::user("earlier"),
+            Message::assistant("earlier reply"),
+        ]);
+
+        let mut events = Vec::new();
+        let outcome = agent.run("current question", &mut |ev| events.push(ev));
+        assert_eq!(outcome, RunOutcome::Finished);
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::WindowAdjusted { .. })));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Content(s) if s == "recovered answer")));
+        assert_eq!(agent.transcript().last().unwrap().content, "recovered answer");
+        // Blank reply must never be pushed onto the tape.
+        assert!(
+            agent
+                .transcript()
+                .iter()
+                .all(|m| !(m.role == "assistant" && m.content.is_empty() && m.tool_calls.is_empty()))
+        );
+    }
+
+    #[test]
+    fn cut_reply_with_finish_reason_length_continues() {
+        let mut cut = Message::assistant("part one ");
+        cut.finish_reason = Some("length".to_owned());
+        let mut rest = Message::assistant("part two");
+        rest.finish_reason = Some("stop".to_owned());
+
+        let llm = FakeLlm::boxed(vec![Ok(cut), Ok(rest)]);
+        let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
+        let mut events = Vec::new();
+        assert_eq!(agent.run("write", &mut |ev| events.push(ev)), RunOutcome::Finished);
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Content(s) if s == "part one ")));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Content(s) if s == "part two")));
+    }
+
+    #[test]
+    fn emits_live_tape_updated_during_multi_step_turn() {
+        struct MetricToolLlm(Mutex<VecDeque<(Message, CallMetrics)>>);
+        impl LlmClient for MetricToolLlm {
+            fn chat(
+                &self,
+                _messages: &[Message],
+                _tools: &[Value],
+                _interrupt: &AtomicBool,
+                on_event: &mut dyn FnMut(LlmEvent),
+            ) -> Result<Message, LlmError> {
+                let (m, metrics) = self.0.lock().unwrap().pop_front().unwrap();
+                on_event(LlmEvent::Metrics(metrics));
+                if !m.content.is_empty() {
+                    on_event(LlmEvent::Content(m.content.clone()));
+                }
+                Ok(m)
+            }
+            fn model(&self) -> &str {
+                "fake"
+            }
+        }
+
+        let mut tc = Message::assistant("");
+        tc.tool_calls.push(ToolCall {
+            id: "c1".to_owned(),
+            name: "echo".to_owned(),
+            arguments: r#"{"text":"hi"}"#.to_owned(),
+        });
+        let llm = Box::new(MetricToolLlm(Mutex::new(VecDeque::from([
+            (
+                tc,
+                CallMetrics {
+                    prompt_tokens: 42_000,
+                    completion_tokens: 500,
+                    ..CallMetrics::default()
+                },
+            ),
+            (
+                Message::assistant("done"),
+                CallMetrics {
+                    prompt_tokens: 43_000,
+                    completion_tokens: 100,
+                    ..CallMetrics::default()
+                },
+            ),
+        ]))));
+        let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
+        agent.set_window(102_400);
+
+        let mut snapshots = Vec::new();
+        assert_eq!(
+            agent.run("go", &mut |ev| {
+                if let AgentEvent::TapeUpdated(s) = ev {
+                    snapshots.push(s);
+                }
+            }),
+            RunOutcome::Finished
+        );
+        assert!(snapshots.len() >= 3);
+        assert!(snapshots.iter().any(|s| s.tokens >= 42_500 && s.tokens < 43_100));
+        assert_eq!(snapshots.last().unwrap().tokens, 43_100);
+    }
+
+    #[test]
+    fn set_max_iterations_allows_values_above_256() {
+        let llm = FakeLlm::boxed(vec![]);
+        let mut agent = Agent::new(llm, echo_registry(), "sys", AgentOptions::default());
+        agent.set_max_iterations(6_400);
+        assert_eq!(agent.max_iterations(), 6_400);
+        agent.set_max_iterations(0);
+        assert_eq!(agent.max_iterations(), 1);
     }
 }
