@@ -2,8 +2,8 @@
 
 **Reference:** moving branch `ITERFORM/Ariadne@RC-0.3.0`  
 **Upstream snapshot reviewed:** `4b02cc65b4608f86d259c442492efe9878ebd68c`  
-**Rust snapshot reviewed:** `1706832` (main, after PR #116)  
-**Audit date:** 2027-01-01 (late)
+**Rust snapshot reviewed:** `1328d0d5b8999bd139b2f4826906bae7d7d7ac74` (main, after PR #130)  
+**Audit date:** 2027-01-02
 
 This is a focused gap ledger, not a claim that the Rust project is incomplete overall. The Rust rewrite has substantial independent implementation work. The requirement is behavioral and integration compatibility with the original Ariadne ecosystem: reuse existing contracts and services, do not invent incompatible Rust-only protocols, and do not duplicate systems that already exist.
 
@@ -53,6 +53,13 @@ Bounded two-hop batch delegation in `crates/ariadne-tui/src/app.rs`: `Delegation
 
 - Live `/slots` + `/metrics` polling panel: `crates/ariadne-tui/src/server_status.rs` (fixture parsing, missing-field tolerance, malformed-input rejection) polled through `serve.rs`. A live-server compatibility probe is still required at release sign-off — automated fixture tests do not replace it.
 - Dedicated `/tools <name>` schema modal: read-only overlay with name/description/required fields/property types/full input schema, scrolling and narrow-window clamping (PR #115, `74ac437`).
+
+### 7. Issue #128 parity audit hardening — PRs #127, #129, #130 (RESOLVED / DOCUMENTED)
+
+- **Context & tape calibration (`v1.8.2`, PR #127)**: calibrated `on_call` server token tracking, `compression.*` watermarks, injected memory-note stripping, blank/`length`/`wire_cut` recovery, and live sidebar updates.
+- **Web Mission Control theme & SSE telemetry (PR #129)**: Mazemaker-docs dark/light theme, sidebar workspace, live `metrics` + `window_adjusted` SSE events.
+- **Security, fabric, tool, memory, transport & cron fixes (PR #130)**: `serve.api_key`/`DD_SERVE_KEY`, non-loopback key refusal, off-loopback cleartext `403`, `/health/detailed`, `409 busy` guard, scoped gateway tokens (`chat`/`memory`/`tools`/`admin`), fail-closed empty `fabric_grants`, capability aliases + `expires_at_ns` + unbounded `budget: 0`, mixed-batch proposal refusal, non-empty criteria + resume immutability checks, `apply_patch` `allow_delete` gate, `read_file` paging + `mem://`/`skill://` URIs, delegate safe default toolsets, all 22 `desktop_*` contracts classified, symlinked skills following with cycle detection, `knowledge.deep_*` alias merge, `in_window` dedup, `reasoning_effort: "off"`, `wire_cut` emission, and 5-field UTC cron expressions.
+- **Intentional / unported architectural differences** (now accurately marked `Partial` or `Missing` in [PARITY_MATRIX.md](PARITY_MATRIX.md)): single-binary CLI, JSON-in-CRC32C learn frames vs C++ binary frames, execution/lab journal cross-format, gateway relay/E2E/QR protocol, background delegate jobs, full retrieval-rebase + sidekick prewarm `TapeEngine`, and standalone C++ GLFW+GL Panel binary.
 
 ## Corrections to the previous audit
 
