@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (#117)
+
+- Verified-outcome learn ingestion no longer runs on the agent thread: a bounded,
+  drop-on-full queue sink (`ariadne-learn::task_outcome::VerifiedOutcomeSink`,
+  capacity 64) hands outcomes to a dedicated consumer thread that performs the
+  ledger IO. The producer side stays push-only (I9) and O(1); drops are counted
+  and logged, never fatal. Consumer exits cleanly when all senders drop.
+
 ### Added (#94)
 - **W17 autonomous execution loop (RC-0.3.0 parity, upstream `docs/PLAN-AUTONOMOUS-LOOP.md`)**: the model can now propose a structured execution graph through a compatible tool interface — `propose_execution_graph` is intercepted by the agent before registry dispatch and answered on the original call id with the structured round result (task id, graph digest, revision number, terminal state, per-criterion verification). Every node stays under the existing fabric enforcement: `validate_graph`, the trusted grant set (proposal-side grants are stripped), scheduler waves over `depends_on`, the hash-chained WAL, and the verifier. New `GraphRevisionAccepted` journal event anchors each accepted revision; task-level acceptance criteria (`task:all_committed`, `result:<node>:ok`, shell-free `invariant:...`) are evaluated after execution and drive the terminal state — failed criteria yield a bounded, explainable replan/resume path via `resume_task_id`. Committed nodes are immutable: resume replays them from the journal with zero side effects, and `replaces` targets failed nodes only (committed replacements are refused). Verified outcomes now feed the learning pipeline through `ariadne-learn::task_outcome`: ingestion rejects any record without a verification reference (journal task id + graph digest), success/failure produce deterministic strategy / failure-cause candidate drafts stamped probation through the existing Reviewer, kill switch and daily caps, and a producer-side agent hook (wired in the TUI parent agent) fires only for executed — never refused — rounds. `ariadne lab derive --journal <dir>` folds journaled bottlenecks (`TaskCheckFailed` / `NodeCheckFailed`) into deterministic hypotheses that cite their event seqs. Tests: 7 proposal-schema, 10 coordinator round-result/resume/replacement, verifier grammar + WAL-crash recovery, 4 learn ingestion-gate/determinism, 3 lab derive, and 2 agent intercept/hook tests; full workspace gate green (clippy `-D warnings` + `cargo test --workspace`). Documented deviations: synchronous verified-outcome feed on the agent thread (push-only invariant preserved) and no `ExperimentProposed` WAL publication from derive — both tracked as follow-ups (`docs/PARITY_MATRIX.md` §7).
 

@@ -8,10 +8,13 @@
 //! stamping, kill switch, daily caps).
 //!
 //! Deliberate deviation (documented in PARITY_MATRIX §7): the feed runs
-//! synchronously on the agent thread instead of through an async queue sink;
-//! the push-only invariant (I9) holds because only the producer side calls in.
+//! #117: ingestion runs on a dedicated consumer thread behind a bounded queue
+//! sink ([`VerifiedOutcomeSink`]) — drop-on-full, never blocking the agent
+//! thread. The push-only invariant (I9) still holds: only the producer side
+//! calls in, and the consumer never pulls from the agent.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -220,6 +223,104 @@ pub fn ingest_verified_outcome(
     )
 }
 
+/// #117 — bounded queue sink. Upstream RC-0.3.0 pushes verified outcomes into
+/// an async queue sink consumed by the learn thread; ingesting on the producer
+/// (agent) thread put ledger IO latency into every tool round. The push-only
+/// invariant (I9) still holds here: only the producer side calls in, and the
+/// consumer never pulls from the agent.
+pub const SINK_CAPACITY: usize = 64;
+
+/// Producer handle plus a dedicated consumer thread running
+/// [`ingest_verified_outcome`]. `try_send` is O(1) and non-blocking (bounded
+/// channel, drop-on-full), so the agent thread never waits on ledger IO. The
+/// consumer thread ends when every sender drops; [`VerifiedOutcomeSink::completed`]
+/// reports that exit so callers/tests can prove no thread leak.
+pub struct VerifiedOutcomeSink {
+    tx: std::sync::mpsc::SyncSender<VerifiedTaskOutcome>,
+    dropped: Arc<std::sync::atomic::AtomicUsize>,
+    consumed: Arc<std::sync::atomic::AtomicUsize>,
+    done: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl VerifiedOutcomeSink {
+    /// Spawn the consumer thread. `capacity` bounds the queue; excess outcomes
+    /// are dropped by [`VerifiedOutcomeSink::try_send`], never queued behind it.
+    pub fn spawn(
+        skills_root: std::path::PathBuf,
+        learn_dir: std::path::PathBuf,
+        author_enabled: bool,
+        max_drafts_per_day: usize,
+        capacity: usize,
+    ) -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (tx, rx) = std::sync::mpsc::sync_channel(capacity.max(1));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let (c_consumed, c_done) = (consumed.clone(), done.clone());
+        std::thread::Builder::new()
+            .name("ariadne-learn-sink".to_owned())
+            .spawn(move || {
+                // Blocks only this consumer thread; `iter` ends when every sender drops.
+                for o in rx.iter() {
+                    let now_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    match ingest_verified_outcome(
+                        &o,
+                        &skills_root,
+                        &learn_dir,
+                        author_enabled,
+                        max_drafts_per_day,
+                        now_unix,
+                    ) {
+                        Ok(_) => {
+                            c_consumed.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(e) => eprintln!("ariadne: verified-outcome sink ingest rejected: {e}"),
+                    }
+                }
+                c_done.store(true, Ordering::SeqCst);
+            })
+            .expect("spawn ariadne-learn-sink consumer thread");
+        Self { tx, dropped, consumed, done }
+    }
+
+    /// Non-blocking producer-side push. Returns false when the bounded queue is
+    /// full or the consumer exited — outcomes are dropped, never queued behind
+    /// agent-thread IO. Safe to call from any thread, including the agent loop.
+    pub fn try_send(&self, o: VerifiedTaskOutcome) -> bool {
+        match self.tx.try_send(o) {
+            Ok(()) => true,
+            Err(_) => {
+                self.dropped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                false
+            }
+        }
+    }
+
+    /// `(consumed, dropped)` counters for observability and tests.
+    pub fn counters(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering;
+        (
+            self.consumed.load(Ordering::SeqCst),
+            self.dropped.load(Ordering::SeqCst),
+        )
+    }
+
+    /// True once the consumer thread drained and exited (all senders dropped).
+    pub fn completed(&self) -> bool {
+        self.done.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Shared exit flag — survives `drop(self)`, so callers can wait for the
+    /// consumer to finish after releasing their sender.
+    pub fn exit_signal(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.done.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,6 +336,71 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn sink_consumes_verified_outcomes_off_the_producer_thread() {
+        // #117 — the producer push returns immediately; ingestion happens on
+        // the consumer thread, proven by the consumed counter appearing later.
+        let root = temp_root("sink");
+        let skills = root.join("skills");
+        let learn = root.join("learn");
+        let sink = VerifiedOutcomeSink::spawn(skills, learn, true, 10, 8);
+        let o = outcome("succeeded", &[("task:all_committed", true)]);
+        let started = std::time::Instant::now();
+        assert!(sink.try_send(o), "first push must queue");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(250),
+            "producer push must not wait on ledger IO"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while sink.counters().0 == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(sink.counters().0, 1, "consumer must ingest the outcome");
+    }
+
+    #[test]
+    fn sink_push_never_blocks_when_the_consumer_is_busy() {
+        // #117 — bounded queue with drop-on-full: a burst of pushes against a
+        // consumer doing real ledger writes stays O(1) per push on the producer.
+        let root = temp_root("sinkbusy");
+        let skills = root.join("skills");
+        let learn = root.join("learn");
+        let sink = VerifiedOutcomeSink::spawn(skills, learn, true, 10_000, 4);
+        let started = std::time::Instant::now();
+        let mut accepted = 0;
+        for i in 0..200usize {
+            let mut o = outcome("succeeded", &[("task:all_committed", true)]);
+            o.task_id = format!("t-{i}");
+            if sink.try_send(o) {
+                accepted += 1;
+            }
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            (1..=200).contains(&accepted),
+            "some pushes must queue, got {accepted}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "200 non-blocking pushes took {elapsed:?} — the producer waited on ingest"
+        );
+    }
+
+    #[test]
+    fn sink_consumer_exits_when_all_senders_drop() {
+        // No thread leak: releasing every sender ends the consumer cleanly.
+        let root = temp_root("sinkexit");
+        let sink = VerifiedOutcomeSink::spawn(root.join("skills"), root.join("learn"), false, 1, 2);
+        let done = sink.exit_signal();
+        assert!(!done.load(Ordering::SeqCst), "consumer starts alive");
+        drop(sink);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !done.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(done.load(Ordering::SeqCst), "consumer must exit when senders drop");
     }
 
     fn outcome(state: &str, criteria: &[(&str, bool)]) -> VerifiedTaskOutcome {
