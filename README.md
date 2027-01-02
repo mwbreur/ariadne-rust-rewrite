@@ -54,7 +54,7 @@ finished product.
   <img src="assets/ariadne-help.svg" alt="Terminal window showing the exact text printed by ariadne --help (v1.7.5): commands for the TUI, Web Mission Control, ask, init, doctor, cron, gateway, provider and more, plus all CLI flags" width="100%" />
 </p>
 
-<p align="center"><em>The real <code>ariadne --help</code> output (v1.7.5), rendered as text from the source string — not a mock-up. A true TUI screenshot is tracked in <a href="https://github.com/mwbreur/ariadne-rust-rewrite/issues/75">#75</a>.</em></p>
+<p align="center"><em>The real <code>ariadne --help</code> output (v1.7.5), rendered as text from the source string — not a mock-up.</em></p>
 
 ## What is Ariadne (Rust)?
 
@@ -68,7 +68,7 @@ It combines:
 - Runtime-discovered Model Context Protocol (MCP) tools and native coding, patch, shell, vision, web, skills, cron, MazeMaker, and `desktopd` tools.
 - An append-oriented `TapeWindow` designed for inference-prefix reuse, explicit epochs, KV watermarks, and `/rebase`.
 - External long-term memory through MazeMaker (auto-recall, redacted background turn soak, revisioned `/plan` ledger).
-- Cron scheduling with local output/session records and per-job model/base-URL overrides. The scheduler is a **partial upstream port**: provider routing, pre-run scripts, skills injection, tick/turn arbitration, and per-job watchdog semantics are not yet implemented. A cron reply of exactly `[SILENT]` suppresses the session record while keeping the auditable output file; see the [cron parity rows](docs/PARITY_MATRIX.md#5-tools-persistence-cron-gateway--security).
+- Cron scheduling with the full execution pipeline: per-job provider routing (with model/base-URL overrides), confined pre-run scripts, skill injection into the composed prompt, cross-process tick locking, arbitration with interactive turns, and a per-job watchdog (`cron.timeout_seconds`, default 600s). A cron reply of exactly `[SILENT]` suppresses the session record while keeping the auditable output file; see the [cron parity rows](docs/PARITY_MATRIX.md#5-tools-persistence-cron-gateway--security).
 - A concurrent `ratatui` TUI matching the upstream look and feel, with 7 skins and clickable copy icons.
 - An embedded **Web Mission Control** UI launchable in one step via `ariadne web` or `/web`.
 
@@ -242,7 +242,7 @@ cargo build --release --bin ariadne
 | `ariadne-exec` | Execution graph and tool contracts, capability-grant validation, conflict-aware scheduler, durable WAL/artifacts, commit-gate verifier, and Linux sandbox launcher primitives |
 | `ariadne-lab` | Evolution laboratory for isolated candidate evaluation in Git worktrees, scoring, gated promotion, and rollback |
 | `ariadne-limbo` | Native local inference stack manager for supervising model servers and routing configurations |
-| `ariadne-cron` | Cross-platform `fs2`-locked cron job store, schedule parser, and `cron_*` tools |
+| `ariadne-cron` | Cross-platform `fs2`-locked cron job store and schedule parser, confined pre-run scripts, prompt composition, and `cron_*` tools |
 | `ariadne-gateway` | Cross-platform `fs2`-locked device registry, CSPRNG pairing, constant-time verification, and bounded `NonceCache` |
 | `ariadne-know` | Local `SKILL.md` catalogue with BM25F search (prior-boosted) and strict path-contained `view()` |
 | `ariadne-learn` | Cross-platform multi-instance safe shared learning ledger (`fs2` file locks + rotating CRC32C journal + priors) |
