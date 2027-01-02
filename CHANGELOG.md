@@ -5,6 +5,13 @@ All notable changes to `ariadne-rust-rewrite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.1] - 2027-01-02
+
+### Fixed
+- **`OPTIONS` tab `max turns` display**: replaced hardcoded `max 64 turns` in `crates/ariadne-tui/src/tui.rs` with `self.max_turns` so configured `agent.max_iterations` / `agent.max_turns` values (e.g. `6400`, `10000`) display accurately.
+- **`/turns` runtime limit**: raised the accepted range from `1..=256` to `1..=100_000` to match `config.yaml` and `DD_MAX_TURNS`.
+- **Active vs. deferred tool counts**: subtracted `self.deferred_tools` via `TuiState::active_tool_count()` in the sidebar `tape` box, `C++` diagnostics view, and `OPTIONS` tab so deferred tools are no longer double-counted as active.
+
 ## [1.8.0] - 2027-01-02
 
 ### Added (#118)

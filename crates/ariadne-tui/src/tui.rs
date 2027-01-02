@@ -1741,6 +1741,10 @@ impl TuiState {
         lines
     }
 
+    fn active_tool_count(&self) -> usize {
+        self.tool_list.len().saturating_sub(self.deferred_tools)
+    }
+
     fn set_transient_note(&mut self, msg: impl Into<String>, is_err: bool) {
         let msg = msg.into();
         self.status_note = msg.clone();
@@ -2862,7 +2866,7 @@ impl TuiState {
                 ),
                 s_row(
                     "tools",
-                    format!("{} in · {} deferred", self.tool_list.len(), self.deferred_tools),
+                    format!("{} in · {} deferred", self.active_tool_count(), self.deferred_tools),
                     val,
                 ),
                 s_row(
@@ -3205,7 +3209,14 @@ impl TuiState {
                     Line::from(Span::styled("HARNESS", head)),
                     kv("runtime", "ariadne-rust-rewrite (9 crates)".to_owned()),
                     kv("epoch", self.epoch.to_string()),
-                    kv("tools", format!("{} active · {} deferred", self.tool_list.len(), self.deferred_tools)),
+                    kv(
+                        "tools",
+                        format!(
+                            "{} active · {} deferred",
+                            self.active_tool_count(),
+                            self.deferred_tools
+                        ),
+                    ),
                     kv("skills", self.catalogue.len().to_string()),
                     kv("cron / mcp", format!("{} / {}", self.cron_jobs, self.mcp_tools)),
                     kv(
@@ -4007,7 +4018,20 @@ impl TuiState {
                 lines.push(Line::from(vec![
                     Span::styled("  tools     ", Style::default().fg(th.label)),
                     Span::styled(
-                        format!("{} active · max 64 turns", self.tool_list.len()),
+                        if self.deferred_tools > 0 {
+                            format!(
+                                "{} active ({} deferred) · max {} turns",
+                                self.active_tool_count(),
+                                self.deferred_tools,
+                                self.max_turns
+                            )
+                        } else {
+                            format!(
+                                "{} active · max {} turns",
+                                self.active_tool_count(),
+                                self.max_turns
+                            )
+                        },
                         Style::default().fg(th.text),
                     ),
                 ]));
@@ -7221,11 +7245,11 @@ fn handle_key(
                     }
                     SlashCmd::Turns(arg) => match arg {
                         None => state.entries.push(Entry::Notice(format!(
-                            "max turns per prompt: {} (usage: /turns <1..=256>)",
+                            "max turns per prompt: {} (usage: /turns <1..=100000>)",
                             state.max_turns
                         ))),
                         Some(raw) => match raw.parse::<usize>() {
-                            Ok(n) if (1..=256).contains(&n) => {
+                            Ok(n) if (1..=100_000).contains(&n) => {
                                 state.max_turns = n;
                                 let _ = cmd_tx.send(UiCmd::SetMaxTurns(n));
                                 state.entries.push(Entry::Notice(format!(
@@ -7233,7 +7257,7 @@ fn handle_key(
                                 )));
                             }
                             _ => state.entries.push(Entry::Error(
-                                "usage: /turns <1..=256>".to_owned(),
+                                "usage: /turns <1..=100000>".to_owned(),
                             )),
                         },
                     },
@@ -10746,5 +10770,50 @@ mod tests {
             assert!(all.contains("read_file"), "missing tool name at {w}x{h}:\n{all}");
             assert!(all.contains("required: path"), "missing required field at {w}x{h}:\n{all}");
         }
+    }
+
+    #[test]
+    fn options_shows_configured_max_turns_and_active_deferred_counts() {
+        let (mut st, tx, interrupt, confirm) = tools_modal_state();
+        let mut quit = false;
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        st.tab = Tab::Options;
+        st.max_turns = 6400;
+        st.tool_list = (0..26).map(|i| format!("tool_{i}")).collect();
+        st.deferred_tools = 8;
+
+        let render = |st: &mut TuiState| -> String {
+            let backend = ratatui::backend::TestBackend::new(120, 40);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal.draw(|f| st.draw(f)).unwrap();
+            let buf = terminal.backend().buffer();
+            (0..40)
+                .map(|y| (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let with_deferred = render(&mut st);
+        assert!(
+            with_deferred.contains("18 active (8 deferred) · max 6400 turns"),
+            "unexpected OPTIONS tools line:\n{with_deferred}"
+        );
+        assert!(!with_deferred.contains("max 64 turns"));
+
+        st.deferred_tools = 0;
+        let without_deferred = render(&mut st);
+        assert!(
+            without_deferred.contains("26 active · max 6400 turns"),
+            "unexpected OPTIONS tools line:\n{without_deferred}"
+        );
+
+        st.input.insert_str("/turns 6400");
+        handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert_eq!(st.max_turns, 6400);
+
+        st.input.insert_str("/turns 0");
+        handle_key(press(KeyCode::Enter), &mut st, 120, &tx, &interrupt, &confirm, &mut quit);
+        assert_eq!(st.max_turns, 6400);
     }
 }
