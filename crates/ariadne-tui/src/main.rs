@@ -1244,14 +1244,11 @@ fn print_provider(home: &AriadneHome, cfg: &Config, subargs: &[String]) -> i32 {
         }
         "presets" => {
             for p in builtin_provider_presets() {
-                let key_hint = if p.api_key.is_empty() {
-                    "\"\"".to_owned()
-                } else {
-                    p.masked_api_key()
-                };
                 println!(
                     "ariadne provider add {} {} \"\" {}",
-                    p.name, p.base_url, key_hint
+                    p.name,
+                    p.base_url,
+                    if p.api_key.is_empty() { "\"\"" } else { &p.api_key }
                 );
             }
             0

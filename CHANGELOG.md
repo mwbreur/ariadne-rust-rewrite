@@ -12,7 +12,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - **Least-privilege workflow permissions**: added explicit top-level `permissions: { contents: read }` to `.github/workflows/ci.yml`, `.github/workflows/audit.yml`, and `.github/workflows/android.yml` (resolving Code Scanning alerts #1, #11, #12, #13).
-- **Hardened preset key hint output**: routed `ariadne provider presets` API key hints through `masked_api_key()` in `crates/ariadne-tui/src/main.rs`.
 
 ### Changed (#117)
 
