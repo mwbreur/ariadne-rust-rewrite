@@ -5,6 +5,21 @@ All notable changes to `ariadne-rust-rewrite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.3] - 2027-01-02
+
+### Added
+- **Mazemaker-themed Web Mission Control UI (#129)**: redesigned `crates/ariadne-tui/src/dashboard.html` to match the Mazemaker docs palette (obsidian `#0a0a0d`, `#13131a` cards, `#18181f` code blocks, `#23232b` hairlines, violet/ember/teal accents, glowing rotated diamond mark) with a Dark/Light toggle persisted in `localStorage`, sidebar workspace views, live `/health` version badge, toast notifications, `Esc` modal close, Tools/Logbook filters, and `/api/learn/report` wiring.
+- **SSE `metrics` & `window_adjusted` events (#129)**: forwarded `AgentEvent::Metrics` and `AgentEvent::WindowAdjusted` over the web dashboard SSE stream.
+
+### Security & Fixed (#128 / #130)
+- **Serve & gateway hardening**: added `ServeConfig` (`serve.api_key`) / `DD_SERVE_KEY`, non-loopback bind auth refusal, off-loopback cleartext `403`, authenticated `GET /health/detailed`, RAII-guarded `409 Conflict` busy guard, and scoped gateway pairing (`chat`, `memory`, `tools`, `admin`) with per-route `403 insufficient_scope` checks.
+- **Fabric & W17 enforcement**: added canonical capability aliases (`files.read`, `files.write`, `network.read`), `expires_at_ns` alias and ns normalization, unbounded `budget == 0`, fail-closed empty `fabric_grants`, mixed-batch `propose_execution_graph` refusal, non-empty `acceptance_criteria`, and resume immutability checks.
+- **Tools & skills parity**: added `apply_patch` `allow_delete` gate (default `false`), `read_file` `offset`/`limit` paging and `ReadUriResolver` (`mem://`/`skill://`), safe default toolsets + optional `toolsets` filter and 50-turn cap on `delegate_task`, full built-in `desktop_*` classification in `contract.rs`, and safe symlink following with cycle detection in `ariadne-know`.
+- **Memory, transport & cron**: merged `knowledge.deep_*` aliases into `memory.deep` inside `Config::from_yaml_str`, wired cross-turn `in_window` dedup, sent `reasoning_effort: "off"` verbatim, emitted `finish_reason: "wire_cut"` on incomplete SSE streams, and added 5-field UTC cron expression parsing in `ariadne-cron`.
+
+### Changed
+- **Honest parity documentation pass (#131)**: updated `docs/PARITY_MATRIX.md`, `docs/RC_0.3.0_GAP_AUDIT.md`, and `docs/UPSTREAM_SYNC.md` to match `ITERFORM/Ariadne@RC-0.3.0` (`4b02cc6`) and `main` (`1328d0d`).
+
 ## [1.8.2] - 2027-01-02
 
 ### Fixed
