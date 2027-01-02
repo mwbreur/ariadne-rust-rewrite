@@ -5,9 +5,9 @@ plugins {
 
 fun readCargoVersion(): String {
     val cargoToml = rootProject.file("../Cargo.toml")
-    if (!cargoToml.exists()) return "1.3.18"
+    if (!cargoToml.exists()) return "0.0.0" // no Cargo.toml: fail obvious, never ship a stale version
     val match = Regex("""(?m)^version\s*=\s*"([^"]+)"""").find(cargoToml.readText())
-    return match?.groupValues?.get(1) ?: "1.3.18"
+    return match?.groupValues?.get(1) ?: "0.0.0"
 }
 
 fun versionToCode(ver: String): Int {

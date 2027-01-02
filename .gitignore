@@ -1,6 +1,12 @@
 /target
 **/*.rs.bk
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
 *.swp
 *.swo
 .DS_Store
