@@ -5,7 +5,13 @@ All notable changes to `ariadne-rust-rewrite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.8.0] - 2027-01-02
+
+### Added (#118)
+- **Publish derived lab hypotheses as `ExperimentProposed` WAL events**: `ariadne lab derive --journal <dir> --publish [--out-journal <dir>]` durably appends hash-chained `JournalEntryKind::ExperimentProposed` events (with deterministic `exp-<sha256>` IDs, idempotent deduplication, and cited bottleneck event seqs) while refusing tampered/blocked journals. `ariadne lab run --from-journal <dir> --seed-cmd <prog> [--seed-arg <arg>...]` loads those events as candidate seeds (passing metadata via `LAB_EXPERIMENT_*` env vars) into the existing worktree runner and scoring pipeline.
+
+### Security
+- **Least-privilege workflow permissions**: added explicit top-level `permissions: { contents: read }` to `.github/workflows/ci.yml`, `.github/workflows/audit.yml`, and `.github/workflows/android.yml` (resolving Code Scanning alerts #1, #11, #12, #13).
 
 ### Changed (#117)
 

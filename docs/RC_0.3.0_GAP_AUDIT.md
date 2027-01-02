@@ -23,7 +23,7 @@ Upstream marks the closed autonomous loop implemented and verified (`docs/PLAN-A
 - Verified outcomes feed learning through `ariadne-learn::task_outcome` (ingestion gate requires journal task id + graph digest; drafts ride the Reviewer/probation/kill-switch/daily-cap path); agent-thread producer hook fires only for executed rounds.
 - Lab hypotheses derived from journaled bottlenecks with cited event seqs (`ariadne-lab::derive`, `ariadne lab derive --journal`).
 
-Requirement-by-requirement mapping with test names: [PARITY_MATRIX.md](PARITY_MATRIX.md) §7. Documented deviations (synchronous verified-outcome feed; no `ExperimentProposed` publication from derive): follow-ups #117 and #118. Tests: 7 proposal-schema, 10 coordinator round-result/resume/replacement, verifier grammar + WAL-crash recovery, 4 learn-ingestion, 3 lab-derive, 2 agent intercept/hook; workspace gate (clippy `-D warnings` + full test suite) green on the merged PR.
+Requirement-by-requirement mapping with test names: [PARITY_MATRIX.md](PARITY_MATRIX.md) §7. Both W17 follow-up deviations (#117 async queue sink and #118 `ExperimentProposed` WAL publication + runner seeding) are now resolved. Tests: 7 proposal-schema, 10 coordinator round-result/resume/replacement, verifier grammar + WAL-crash recovery, 4 learn-ingestion, 5 lab-derive/publish, and 2 agent intercept/hook; workspace gate (clippy `-D warnings` + full test suite) green.
 
 ### 2. Layered and deferred deep recall — #95 (RESOLVED, PR #114)
 
