@@ -34,9 +34,9 @@ pub use desktop_tools::{
 };
 pub use desktop_prompt::desktop_contract;
 pub use fs_tools::{
-    DEFAULT_READ_CAP_BYTES, ReadUriResolver, edit_file_exact, edit_file_with_fuzzy, fs_tool_entries,
-    fs_tool_entries_with_uri_resolver, grep_files_bounded, list_dir_entries, read_file_bounded,
-    validate_path_text, write_file_atomic,
+    DEFAULT_READ_CAP_BYTES, ReadUriResolver, edit_file_exact, edit_file_with_fuzzy,
+    find_files_bounded, fs_tool_entries, fs_tool_entries_with_uri_resolver, grep_files_bounded,
+    list_dir_entries, read_file_bounded, validate_path_text, write_file_atomic,
 };
 pub use hygiene::{
     camofox_identity, filtered_child_env, sanitize_tool_schema, scan_threat_patterns, strip_ansi,

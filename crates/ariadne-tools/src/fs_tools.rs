@@ -417,6 +417,112 @@ pub fn grep_files_bounded(
     Ok(matches)
 }
 
+/// Simple wildcard match supporting `*` (any sequence) and `?` (any char).
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Bounded recursive file-name / relative-path wildcard search skipping VCS/build dirs.
+pub fn find_files_bounded(
+    root: &Path,
+    pattern: &str,
+    max_results: usize,
+    case_insensitive: bool,
+) -> Result<Vec<String>, String> {
+    let pat = pattern.trim();
+    let pat_cmp = if case_insensitive {
+        pat.to_lowercase()
+    } else {
+        pat.to_owned()
+    };
+    let cap = max_results.clamp(1, 500);
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(cur) = stack.pop() {
+        if found.len() >= cap {
+            break;
+        }
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let Ok(rd) = fs::read_dir(&cur) else {
+                continue;
+            };
+            let mut kids = Vec::new();
+            for item in rd.flatten() {
+                let name = item.file_name();
+                if let Some(s) = name.to_str()
+                    && SKIP_DIRS.contains(&s)
+                {
+                    continue;
+                }
+                kids.push(item.path());
+            }
+            kids.sort();
+            for k in kids.into_iter().rev() {
+                stack.push(k);
+            }
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let rel = cur
+            .strip_prefix(root)
+            .unwrap_or(&cur)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let file_name = cur
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let matched = if pat_cmp.is_empty() || pat_cmp == "*" {
+            true
+        } else if case_insensitive {
+            glob_match(&pat_cmp, &file_name.to_lowercase())
+                || glob_match(&pat_cmp, &rel.to_lowercase())
+        } else {
+            glob_match(&pat_cmp, &file_name) || glob_match(&pat_cmp, &rel)
+        };
+        if matched {
+            found.push(rel);
+        }
+    }
+    found.sort();
+    found.truncate(cap);
+    Ok(found)
+}
+
 pub type ReadUriResolver =
     Arc<dyn Fn(&str) -> Option<Result<String, String>> + Send + Sync>;
 
@@ -589,6 +695,35 @@ pub fn fs_tool_entries_with_uri_resolver(resolver: Option<ReadUriResolver>) -> V
                 Ok(json!({ "pattern": pattern, "count": matches.len(), "matches": matches }).to_string())
             })),
         },
+        ToolEntry {
+            name: "find".to_owned(),
+            toolset: "fs".to_owned(),
+            description: "Find files recursively by glob pattern (* and ?), skipping VCS/build dirs".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Filename or relative-path glob pattern (default '*')"},
+                    "path": {"type": "string", "description": "Root directory (default '.')"},
+                    "max_results": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Max results (default 100)"},
+                    "case_insensitive": {"type": "boolean", "description": "Case-insensitive match (default false)"}
+                }
+            }),
+            handler: Some(Arc::new(|args: &Value| {
+                let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("*");
+                let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
+                validate_path_text(raw)?;
+                let max = args
+                    .get("max_results")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(100) as usize;
+                let ci = args
+                    .get("case_insensitive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let files = find_files_bounded(Path::new(raw), pattern, max, ci)?;
+                Ok(json!({ "pattern": pattern, "count": files.len(), "files": files }).to_string())
+            })),
+        },
     ]
 }
 
@@ -695,6 +830,33 @@ mod tests {
         write_file_atomic(&amb, "  a()\n    b()\n    a()\n      b()\n").unwrap();
         let err = edit_file_with_fuzzy(&amb, "a()\nb()", "x()\ny()", false).unwrap_err();
         assert!(err.contains("fuzzy-matched 2"), "got: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_files_matches_globs_and_skips_noisy_dirs() {
+        let dir = std::env::temp_dir().join(format!("ariadne-find-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::create_dir_all(dir.join("target")).unwrap();
+        fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
+        fs::write(dir.join("sub/note.txt"), "hi\n").unwrap();
+        fs::write(dir.join("target/skip.rs"), "skip\n").unwrap();
+
+        let rs = find_files_bounded(&dir, "*.rs", 10, false).unwrap();
+        assert_eq!(rs, vec!["main.rs".to_owned()]);
+
+        let sub = find_files_bounded(&dir, "sub/*.txt", 10, false).unwrap();
+        assert_eq!(sub, vec!["sub/note.txt".to_owned()]);
+
+        let ci = find_files_bounded(&dir, "SUB/NOTE.TXT", 10, true).unwrap();
+        assert_eq!(ci, vec!["sub/note.txt".to_owned()]);
+
+        let tools = fs_tool_entries();
+        let find_tool = tools.iter().find(|t| t.name == "find").expect("find tool");
+        let h = find_tool.handler.as_ref().unwrap();
+        assert!(h(&json!({"path": "../secret"})).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

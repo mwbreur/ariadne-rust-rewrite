@@ -344,10 +344,11 @@ pub fn is_builtin_tool(name: &str) -> bool {
 pub fn builtin_contract(name: &str) -> ToolContract {
     match name {
         // Pure reads
-        "read_file" | "list_dir" | "grep_files" | "read_image" => {
+        "read_file" | "list_dir" | "grep_files" | "find" | "read_image" => {
             ToolContract::new(Effect::Read, Retry::Safe, Parallel::PathScoped)
         }
-        "skills_search" | "skills_view" | "cron_list" | "tool_search" | "tool_describe"
+        "skills_search" | "skills_view" | "skills_list" | "skill_load" | "cron_list"
+        | "tool_search" | "tool_describe"
         | "mazemaker_recall" | "desktop_snapshot" | "desktop_health" | "desktop_windows"
         | "desktop_screenshot" | "desktop_status" | "desktop_detect_change"
         | "desktop_extract" | "desktop_find" | "desktop_wait"
@@ -595,6 +596,13 @@ mod tests {
         }
         for tool in ["desktop_act", "desktop_drag"] {
             assert_eq!(builtin_contract(tool).effect, Effect::ExternalWrite, "{tool}");
+        }
+    }
+
+    #[test]
+    fn find_and_skill_alias_tools_are_classified_as_reads() {
+        for tool in ["find", "skills_list", "skill_load"] {
+            assert_eq!(builtin_contract(tool).effect, Effect::Read, "{tool}");
         }
     }
 }

@@ -317,6 +317,8 @@ fn skills_tool_entries(
     ledger: Option<ariadne_learn::Ledger>,
 ) -> Vec<ToolEntry> {
     let s_cat = Arc::clone(&cat);
+    let l_cat = Arc::clone(&cat);
+    let load_cat = Arc::clone(&cat);
     let v_cat = cat;
     vec![
         ToolEntry {
@@ -351,6 +353,36 @@ fn skills_tool_entries(
             })),
         },
         ToolEntry {
+            name: "skills_list".to_owned(),
+            toolset: "skills".to_owned(),
+            description: "List available skills in the local catalogue".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Max skills to return (default 100)"}
+                }
+            }),
+            handler: Some(Arc::new(move |args: &Value| {
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(100)
+                    .clamp(1, 200) as usize;
+                let skills: Vec<Value> = l_cat
+                    .cards()
+                    .iter()
+                    .take(limit)
+                    .map(|c| {
+                        json!({
+                            "name": c.name,
+                            "description": c.description,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "count": skills.len(), "total": l_cat.len(), "skills": skills }).to_string())
+            })),
+        },
+        ToolEntry {
             name: "skills_view".to_owned(),
             toolset: "skills".to_owned(),
             description: "Read a skill's SKILL.md (or a relative file inside its directory)".to_owned(),
@@ -369,6 +401,27 @@ fn skills_tool_entries(
                     .ok_or_else(|| "missing string 'name'".to_owned())?;
                 let file = args.get("file").and_then(Value::as_str);
                 v_cat.view(name, file)
+            })),
+        },
+        ToolEntry {
+            name: "skill_load".to_owned(),
+            toolset: "skills".to_owned(),
+            description: "Load a skill's SKILL.md (or a relative file inside its directory); alias of skills_view".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Skill name"},
+                    "file": {"type": "string", "description": "Optional relative file inside the skill directory"}
+                },
+                "required": ["name"]
+            }),
+            handler: Some(Arc::new(move |args: &Value| {
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "missing string 'name'".to_owned())?;
+                let file = args.get("file").and_then(Value::as_str);
+                load_cat.view(name, file)
             })),
         },
     ]
@@ -680,6 +733,28 @@ fn run_one_subagent(
     }))
 }
 
+struct BgJobState {
+    done: bool,
+    result: Option<Result<Value, String>>,
+}
+
+#[derive(Clone)]
+pub struct BgDelegateJob {
+    id: String,
+    goal: String,
+    started_at: Instant,
+    job_interrupt: Arc<AtomicBool>,
+    state: Arc<(Mutex<BgJobState>, Condvar)>,
+}
+
+pub type BgDelegateStore = Arc<Mutex<std::collections::HashMap<String, BgDelegateJob>>>;
+
+fn new_bg_delegate_store() -> BgDelegateStore {
+    Arc::new(Mutex::new(std::collections::HashMap::new()))
+}
+
+static NEXT_BG_DELEGATE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Shared spawn context for the bounded delegation tree (#60). Held by every
 /// `delegate_task` handler so children and grandchildren spawn from the same
 /// tripwire-wrapped, gate-applied toolset and share the root interrupt flag.
@@ -693,6 +768,7 @@ pub struct DelegateSpawnCtx {
     /// Root interrupt flag; per-tree watchdogs copy it down the whole chain.
     pub interrupt: Arc<AtomicBool>,
     pub subagents: SubagentStore,
+    pub bg_jobs: BgDelegateStore,
 }
 
 const DEFAULT_CHILD_TOOLSETS: &[&str] = &["fs", "patch", "shell", "web", "skills", "vision"];
@@ -752,6 +828,9 @@ fn make_delegate_tool(ctx: Arc<DelegateSpawnCtx>, depth: u32) -> ToolEntry {
         parameters: json!({
             "type": "object",
             "properties": {
+                "action": {"type": "string", "enum": ["run", "start", "status", "wait", "collect", "kill"], "description": "Execution mode (default 'run')"},
+                "job_id": {"type": "string", "description": "Background job ID for status/wait/collect/kill"},
+                "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 300000, "description": "Optional wait timeout in ms (default 30000 for wait, 0 for collect)"},
                 "goal": {"type": "string", "description": "Concrete task for a single subagent"},
                 "context": {"type": "string", "description": "Optional extra context or constraints"},
                 "max_iterations": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Max turns for child (default 12, max 50)"},
@@ -765,7 +844,7 @@ fn make_delegate_tool(ctx: Arc<DelegateSpawnCtx>, depth: u32) -> ToolEntry {
                         "properties": {
                             "goal": {"type": "string", "description": "Concrete task for this subagent"},
                             "context": {"type": "string", "description": "Optional extra context or constraints"},
-                            "max_iterations": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Max turns for child (default 12)"}
+                            "max_iterations": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Max turns for child (default 12, max 50)"}
                         },
                         "required": ["goal"]
                     }
@@ -773,6 +852,117 @@ fn make_delegate_tool(ctx: Arc<DelegateSpawnCtx>, depth: u32) -> ToolEntry {
             }
         }),
         handler: Some(Arc::new(move |args: &Value| {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("run");
+
+            // Handle background job management actions before depth/spec validation.
+            match action {
+                "status" => {
+                    let jobs = ctx.bg_jobs.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(jid) = args.get("job_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                        let job = jobs.get(jid).ok_or_else(|| format!("unknown background delegation job '{jid}'"))?;
+                        let st = job.state.0.lock().unwrap_or_else(|p| p.into_inner());
+                        return Ok(json!({
+                            "ok": true,
+                            "job_id": job.id,
+                            "goal": job.goal,
+                            "done": st.done,
+                            "status": if st.done { "done" } else { "running" },
+                            "elapsed_ms": job.started_at.elapsed().as_millis() as u64,
+                        }).to_string());
+                    }
+                    let list: Vec<Value> = jobs.values().map(|job| {
+                        let st = job.state.0.lock().unwrap_or_else(|p| p.into_inner());
+                        json!({
+                            "job_id": job.id,
+                            "goal": job.goal,
+                            "done": st.done,
+                            "status": if st.done { "done" } else { "running" },
+                            "elapsed_ms": job.started_at.elapsed().as_millis() as u64,
+                        })
+                    }).collect();
+                    return Ok(json!({ "ok": true, "count": list.len(), "jobs": list }).to_string());
+                }
+                "kill" => {
+                    let jid = args.get("job_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+                        .ok_or_else(|| "missing string 'job_id'".to_owned())?;
+                    let jobs = ctx.bg_jobs.lock().unwrap_or_else(|p| p.into_inner());
+                    let job = jobs.get(jid).ok_or_else(|| format!("unknown background delegation job '{jid}'"))?;
+                    job.job_interrupt.store(true, Ordering::Relaxed);
+                    return Ok(json!({ "ok": true, "job_id": job.id, "status": "killing" }).to_string());
+                }
+                "wait" | "collect" => {
+                    let jid = args.get("job_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+                        .ok_or_else(|| "missing string 'job_id'".to_owned())?;
+                    let default_timeout = if action == "wait" { 30_000 } else { 0 };
+                    let timeout_ms = args
+                        .get("timeout_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(default_timeout)
+                        .min(300_000);
+                    let job = {
+                        let jobs = ctx.bg_jobs.lock().unwrap_or_else(|p| p.into_inner());
+                        jobs.get(jid).cloned().ok_or_else(|| format!("unknown background delegation job '{jid}'"))?
+                    };
+                    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                    let done = {
+                        let (lock, cv) = &*job.state;
+                        let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        while !st.done && timeout_ms > 0 {
+                            if ctx.interrupt.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let left = deadline.saturating_duration_since(Instant::now());
+                            if left.is_zero() {
+                                break;
+                            }
+                            let (next, _) = cv
+                                .wait_timeout(st, left.min(Duration::from_millis(50)))
+                                .unwrap_or_else(|p| p.into_inner());
+                            st = next;
+                        }
+                        st.done
+                    };
+                    if action == "wait" {
+                        let st = job.state.0.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut out = json!({
+                            "ok": done,
+                            "job_id": job.id,
+                            "done": done,
+                            "status": if done { "done" } else { "running" },
+                        });
+                        if let Some(Ok(ref val)) = st.result {
+                            out["result"] = val.clone();
+                        } else if let Some(Err(ref e)) = st.result {
+                            out["error"] = json!(e);
+                        }
+                        return Ok(out.to_string());
+                    }
+                    if !done {
+                        return Err(format!("background delegation job '{jid}' is still running"));
+                    }
+                    let removed = {
+                        let mut jobs = ctx.bg_jobs.lock().unwrap_or_else(|p| p.into_inner());
+                        jobs.remove(jid)
+                    };
+                    let Some(job) = removed else {
+                        return Err(format!("background delegation job '{jid}' already collected"));
+                    };
+                    let st = job.state.0.lock().unwrap_or_else(|p| p.into_inner());
+                    return match st.result.clone() {
+                        Some(Ok(val)) => Ok(val.to_string()),
+                        Some(Err(e)) => Err(e),
+                        None => Err(format!("background delegation job '{jid}' produced no result")),
+                    };
+                }
+                "run" | "start" => {}
+                other => return Err(format!("unknown delegate_task action '{other}'")),
+            }
+
             // Hard depth ceiling: a handler registered at `depth` may only spawn
             // children at `depth + 1`, and never beyond the configured ceiling.
             if depth + 1 > max_depth {
@@ -796,13 +986,12 @@ fn make_delegate_tool(ctx: Arc<DelegateSpawnCtx>, depth: u32) -> ToolEntry {
                 depth + 1,
                 requested_toolsets.as_deref(),
             );
-            if let Some(arr) = args.get("tasks").and_then(Value::as_array)
-                && !arr.is_empty()
-            {
-                // Issue #60 (batch contract): never silently drop requested
-                // tasks. The schema caps batches at `max_batch` lanes, so an
-                // oversized batch is an explicit error the caller can split,
-                // not a partial run reported as complete.
+            let is_batch = args
+                .get("tasks")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            let (specs, summary_goal) = if is_batch {
+                let arr = args.get("tasks").and_then(Value::as_array).unwrap();
                 if arr.len() > max_batch {
                     return Err(format!(
                         "'tasks' has {} entries but the batch ceiling is {max_batch}; split the work",
@@ -824,80 +1013,129 @@ fn make_delegate_tool(ctx: Arc<DelegateSpawnCtx>, depth: u32) -> ToolEntry {
                         .get("max_iterations")
                         .and_then(Value::as_u64)
                         .unwrap_or(12)
-                        .clamp(1, 32) as usize;
+                        .clamp(1, 50) as usize;
                     specs.push((g.to_owned(), extra.to_owned(), max_it));
                 }
-                let mut run_cfg = ctx.cfg.clone();
-                run_cfg.model = ctx
+                let g = format!("batch({} tasks)", specs.len());
+                (specs, g)
+            } else {
+                let goal = args
+                    .get("goal")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|g| !g.is_empty())
+                    .ok_or_else(|| {
+                        "missing non-empty string 'goal' or non-empty 'tasks' array".to_owned()
+                    })?;
+                let extra = args.get("context").and_then(Value::as_str).unwrap_or("");
+                let max_iterations = args
+                    .get("max_iterations")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(12)
+                    .clamp(1, 50) as usize;
+                (vec![(goal.to_owned(), extra.to_owned(), max_iterations)], goal.to_owned())
+            };
+
+            let run_once = move |run_ctx: Arc<DelegateSpawnCtx>,
+                                 child_reg: Arc<ToolRegistry>,
+                                 specs: Vec<(String, String, usize)>,
+                                 is_batch: bool|
+                  -> Result<Value, String> {
+                let mut run_cfg = run_ctx.cfg.clone();
+                run_cfg.model = run_ctx
                     .active_model
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .clone();
-                let results = run_delegation_batch(&run_cfg, &ctx, &child_registry, specs);
-                let mut items = Vec::with_capacity(results.len());
-                let mut all_ok = true;
-                for (idx, res) in results.into_iter().enumerate() {
-                    match res {
-                        Ok(mut v) => {
-                            if v.get("ok").and_then(Value::as_bool) != Some(true) {
+                let results = run_delegation_batch(&run_cfg, &run_ctx, &child_reg, specs);
+                if is_batch {
+                    let mut items = Vec::with_capacity(results.len());
+                    let mut all_ok = true;
+                    for (idx, res) in results.into_iter().enumerate() {
+                        match res {
+                            Ok(mut v) => {
+                                if v.get("ok").and_then(Value::as_bool) != Some(true) {
+                                    all_ok = false;
+                                }
+                                if let Some(obj) = v.as_object_mut() {
+                                    obj.insert("task_index".to_owned(), json!(idx));
+                                }
+                                items.push(v);
+                            }
+                            Err(e) => {
                                 all_ok = false;
+                                items.push(json!({
+                                    "ok": false,
+                                    "status": "failed",
+                                    "task_index": idx,
+                                    "error": e,
+                                }));
                             }
-                            if let Some(obj) = v.as_object_mut() {
-                                obj.insert("task_index".to_owned(), json!(idx));
-                            }
-                            items.push(v);
-                        }
-                        Err(e) => {
-                            all_ok = false;
-                            items.push(json!({
-                                "ok": false,
-                                "status": "failed",
-                                "task_index": idx,
-                                "error": e,
-                            }));
                         }
                     }
+                    Ok(json!({
+                        "ok": all_ok,
+                        "count": items.len(),
+                        "tasks": items,
+                    }))
+                } else {
+                    match results.into_iter().next() {
+                        Some(Ok(v)) => Ok(v),
+                        Some(Err(e)) => Err(e),
+                        None => Err("delegation produced no result".to_owned()),
+                    }
                 }
+            };
+
+            if action == "start" {
+                let jid = format!("bg-{}", NEXT_BG_DELEGATE_ID.fetch_add(1, Ordering::Relaxed));
+                let job_interrupt = Arc::new(AtomicBool::new(false));
+                let state = Arc::new((
+                    Mutex::new(BgJobState {
+                        done: false,
+                        result: None,
+                    }),
+                    Condvar::new(),
+                ));
+                let job = BgDelegateJob {
+                    id: jid.clone(),
+                    goal: summary_goal.clone(),
+                    started_at: Instant::now(),
+                    job_interrupt: Arc::clone(&job_interrupt),
+                    state: Arc::clone(&state),
+                };
+                ctx.bg_jobs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(jid.clone(), job);
+                let bg_ctx = Arc::new(DelegateSpawnCtx {
+                    cfg: ctx.cfg.clone(),
+                    active_model: Arc::clone(&ctx.active_model),
+                    base_registry: Arc::clone(&ctx.base_registry),
+                    gate: ctx.gate.clone(),
+                    interrupt: Arc::clone(&job_interrupt),
+                    subagents: Arc::clone(&ctx.subagents),
+                    bg_jobs: Arc::clone(&ctx.bg_jobs),
+                });
+                let worker_state = Arc::clone(&state);
+                std::thread::spawn(move || {
+                    let res = run_once(bg_ctx, child_registry, specs, is_batch);
+                    let (lock, cv) = &*worker_state;
+                    let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    st.result = Some(res);
+                    st.done = true;
+                    cv.notify_all();
+                });
                 return Ok(json!({
-                    "ok": all_ok,
-                    "count": items.len(),
-                    "tasks": items,
+                    "ok": true,
+                    "job_id": jid,
+                    "status": "running",
+                    "goal": summary_goal,
                 })
                 .to_string());
             }
 
-            let goal = args
-                .get("goal")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|g| !g.is_empty())
-                .ok_or_else(|| {
-                    "missing non-empty string 'goal' or non-empty 'tasks' array".to_owned()
-                })?;
-            let extra = args.get("context").and_then(Value::as_str).unwrap_or("");
-            let max_iterations = args
-                .get("max_iterations")
-                .and_then(Value::as_u64)
-                .unwrap_or(12)
-                .clamp(1, 32) as usize;
-
-            let mut run_cfg = ctx.cfg.clone();
-            run_cfg.model = ctx
-                .active_model
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            let results = run_delegation_batch(
-                &run_cfg,
-                &ctx,
-                &child_registry,
-                vec![(goal.to_owned(), extra.to_owned(), max_iterations)],
-            );
-            match results.into_iter().next() {
-                Some(Ok(v)) => Ok(v.to_string()),
-                Some(Err(e)) => Err(e),
-                None => Err("delegation produced no result".to_owned()),
-            }
+            run_once(Arc::clone(&ctx), child_registry, specs, is_batch).map(|v| v.to_string())
         })),
     }
 }
@@ -1618,6 +1856,7 @@ pub fn build_agent_with_interrupt(
         gate: gate.clone(),
         interrupt: Arc::clone(&interrupt),
         subagents: Arc::clone(&info.subagents),
+        bg_jobs: new_bg_delegate_store(),
     });
     let mut parent_reg = ToolRegistry::new();
     for entry in spawn_ctx.base_registry.all() {
@@ -3151,6 +3390,7 @@ mod tests {
             gate: ToolGate::default(),
             interrupt: Arc::new(AtomicBool::new(false)),
             subagents: Arc::clone(&subagents),
+            bg_jobs: new_bg_delegate_store(),
         });
         let entry = make_delegate_tool(Arc::clone(&ctx), 0);
         let handler = entry.handler.expect("delegate handler");
@@ -3210,6 +3450,7 @@ mod tests {
             gate: ToolGate::default(),
             interrupt: Arc::new(AtomicBool::new(false)),
             subagents: Arc::clone(&subagents),
+            bg_jobs: new_bg_delegate_store(),
         });
         (ctx, subagents)
     }
@@ -3568,6 +3809,7 @@ mod tests {
             gate,
             interrupt: Arc::new(AtomicBool::new(false)),
             subagents: Arc::clone(&subagents),
+            bg_jobs: new_bg_delegate_store(),
         });
 
         // Child and grandchild registries both inherit the parent's gate.
@@ -3613,6 +3855,7 @@ mod tests {
             gate: ToolGate::default(),
             interrupt: Arc::new(AtomicBool::new(false)),
             subagents: new_subagent_store(),
+            bg_jobs: new_bg_delegate_store(),
         });
         let entry = make_delegate_tool(Arc::clone(&ctx), 0);
         let handler = entry.handler.expect("delegate handler");
@@ -3723,5 +3966,96 @@ mod tests {
         assert_eq!(dedup.entries[0].scope, "global");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn skills_list_and_skill_load_work_with_catalogue() {
+        let dir = std::env::temp_dir().join(format!("ariadne-skills-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sk_dir = dir.join("alpha");
+        std::fs::create_dir_all(&sk_dir).unwrap();
+        std::fs::write(
+            sk_dir.join("SKILL.md"),
+            "---\nname: alpha\ndescription: Alpha helper\n---\n# Alpha Body\n",
+        )
+        .unwrap();
+        let cat = Arc::new(Catalogue::load_dir(&dir));
+        let entries = skills_tool_entries(cat, None);
+        let list_fn = entries
+            .iter()
+            .find(|e| e.name == "skills_list")
+            .and_then(|e| e.handler.as_ref())
+            .expect("skills_list");
+        let load_fn = entries
+            .iter()
+            .find(|e| e.name == "skill_load")
+            .and_then(|e| e.handler.as_ref())
+            .expect("skill_load");
+
+        let listed: Value = serde_json::from_str(&list_fn(&json!({})).unwrap()).unwrap();
+        assert_eq!(listed["count"], json!(1));
+        assert_eq!(listed["skills"][0]["name"], json!("alpha"));
+
+        let loaded = load_fn(&json!({"name": "alpha"})).unwrap();
+        assert!(loaded.contains("Alpha Body"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delegate_task_background_start_status_wait_collect_and_kill() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = read_http_request(&mut stream);
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"bg-ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let mut cfg = Config::default();
+        cfg.model.base_url = format!("http://{addr}/v1");
+        let (ctx, _) = test_spawn_ctx(cfg);
+        let entry = make_delegate_tool(Arc::clone(&ctx), 0);
+        let handler = entry.handler.expect("delegate handler");
+
+        let started: Value =
+            serde_json::from_str(&handler(&json!({"action": "start", "goal": "bg check"})).unwrap())
+                .unwrap();
+        assert_eq!(started["ok"], json!(true));
+        let jid = started["job_id"].as_str().unwrap().to_owned();
+
+        let status: Value = serde_json::from_str(
+            &handler(&json!({"action": "status", "job_id": jid})).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status["ok"], json!(true));
+
+        let waited: Value = serde_json::from_str(
+            &handler(&json!({"action": "wait", "job_id": jid, "timeout_ms": 5000})).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(waited["done"], json!(true));
+
+        let collected: Value = serde_json::from_str(
+            &handler(&json!({"action": "collect", "job_id": jid})).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(collected["ok"], json!(true));
+        assert!(collected["summary"].as_str().unwrap_or("").contains("bg-ok"));
+
+        // Collecting again must fail.
+        assert!(handler(&json!({"action": "collect", "job_id": jid})).is_err());
+
+        // Unknown kill must fail cleanly.
+        assert!(handler(&json!({"action": "kill", "job_id": "bg-missing"})).is_err());
+
+        let _ = server.join();
     }
 }
