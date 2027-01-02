@@ -19,4 +19,4 @@ pub use llm::{
     probe_models_endpoint, probe_server_props,
 };
 pub use sse::{CallMetrics, StreamAccumulator, StreamDelta};
-pub use tape::{TapeWindow, parse_window_refusal};
+pub use tape::{TapeSnapshot, TapeWindow, parse_window_refusal};

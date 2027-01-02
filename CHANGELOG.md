@@ -5,11 +5,14 @@ All notable changes to `ariadne-rust-rewrite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-Changes on `main` since 1.8.1, not yet in a release.
+## [1.8.2] - 2027-01-02
 
 ### Fixed
+- **Server-calibrated context tracking & watermarks (`RC-0.3.0` parity)**: `TapeWindow` now ingests real `CallMetrics` (`prompt_tokens`, `completion_tokens`) plus tool-schema size via `on_call(...)`, calibrates its token-to-char ratio (`0.8..=2.5`), and tracks pending tool output bytes so proactive compaction fires before hitting 100% `n_ctx`. Wired `compression.{fast_layer_tokens, watermarks.{low,high,hard}, protect_last_n}` from `config.yaml` into both parent and delegate agents using upstream `fast_layer = min(fast_layer_tokens, n_ctx - n_ctx/16)` math.
+- **Injected memory-note collapse & `<memory-context>` stripping**: `TapeWindow::adjust()` and `rebase()` now drop synthetic recalled-memory user messages (`[System note: The following is recalled memory context...]`, `[Recalled between turns...]`, `[The memory's answer above...]`) and strip historical `<memory-context>...</memory-context>` blocks instead of pinning them forever. Extended `parse_window_refusal` for llama.cpp's `"available context size"` phrasing.
+- **Blank & `finish_reason: "length"` reply recovery (`RC-0.3.0` parity)**: `Agent::run_inner` no longer pushes blank assistant messages or stops silently when the model hits `length`/`wire_cut`. Cut-off replies continue (up to 3 times, compacting if near `rebase_at`); blank replies (e.g. reasoning-only cut off at the context ceiling) compact and retry (up to 2 times) and emit an explicit explanation if still empty.
+- **Live `tape` / `window` sidebar & startup `n_ctx` wiring**: added `AgentEvent::TapeUpdated(TapeSnapshot)` emitted on user turn start, after each LLM call, after tool results, and on compaction/rebase so the sidebar `window` bar, `epoch`, `history` count, and `/context` update live mid-turn. Replaced hardcoded `(n_ctx * 85) / 100` with configured `rebase_at`, sent startup `/v1/models` `n_ctx` to the worker via `UiCmd::SetWindow`, and refreshed `TapeSnapshot` on `/compact`, `/rebase`, and `/new`.
+- **`Agent::set_max_iterations` clamp**: raised the runtime clamp from `1..=256` to `1..=100_000` to match the `v1.8.1` TUI `/turns` range.
 - **Stale Android version fallback (#124)**: `android/app/build.gradle.kts`
   derives the version from `Cargo.toml`, but its fallbacks still hardcoded
   `1.3.18`; they now fall back to `0.0.0` so a failed derivation is obvious

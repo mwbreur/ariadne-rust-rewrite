@@ -18,6 +18,57 @@ fn is_collapse_note(m: &Message) -> bool {
     m.role == "user" && m.content.contains(COLLAPSE_MARKER)
 }
 
+/// Synthetic memory/router notes injected as `role == "user"` messages during
+/// turns. They are background context, not operator prompts, so collapsing or
+/// rebasing may drop them instead of pinning them forever.
+fn is_injected_memory_note(m: &Message) -> bool {
+    if m.role != "user" {
+        return false;
+    }
+    let t = m.content.trim_start();
+    t.starts_with("[System note: The following is recalled memory context")
+        || t.starts_with("[Recalled between turns")
+        || t.starts_with("[The memory's answer above")
+}
+
+/// Strip a leading `<memory-context>...</memory-context>` block (and any
+/// whitespace after it) from a historical user message during collapse/rebase.
+fn strip_memory_context_block(content: &str) -> String {
+    let trimmed = content.trim_start();
+    if !trimmed.starts_with("<memory-context>") {
+        return content.to_owned();
+    }
+    if let Some(end) = trimmed.find("</memory-context>") {
+        let rest = &trimmed[end + "</memory-context>".len()..];
+        return rest.trim_start().to_owned();
+    }
+    content.to_owned()
+}
+
+fn message_wire_chars(m: &Message) -> usize {
+    let reasoning_len = m.reasoning.as_ref().map_or(0, String::len);
+    let tc_len: usize = m
+        .tool_calls
+        .iter()
+        .map(|tc| tc.name.len() + tc.arguments.len() + 24)
+        .sum();
+    m.content.len() + reasoning_len + tc_len + m.images.len() * 4096 + 16
+}
+
+/// Live context-tape telemetry snapshot surfaced to the TUI/caller during turns.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TapeSnapshot {
+    pub tokens: i64,
+    pub rebase_at: i64,
+    pub high_at: i64,
+    pub fast_layer: i64,
+    pub window: i64,
+    pub epoch: u64,
+    pub msg_count: usize,
+    pub rebases: u64,
+    pub level: &'static str,
+}
+
 fn parse_pos_after(text: &str, key: &str) -> Option<i64> {
     let idx = text.find(key)?;
     let rest = &text[idx + key.len()..];
@@ -58,6 +109,8 @@ pub fn parse_window_refusal(what: &str) -> Option<(i64, i64)> {
     }
 
     if t.contains("exceeds the context window")
+        || t.contains("exceeds the available context")
+        || t.contains("available context size")
         || t.contains("maximum context length")
         || t.contains("too long")
         || t.contains("too large")
@@ -67,6 +120,7 @@ pub fn parse_window_refusal(what: &str) -> Option<(i64, i64)> {
             .or_else(|| parse_pos_after(&t, "request ("))
             .or_else(|| parse_pos_after(&t, "prompt is "))?;
         let w = parse_pos_after(&t, "in the context (")
+            .or_else(|| parse_pos_after(&t, "available context size ("))
             .or_else(|| parse_pos_after(&t, "context size ("))
             .or_else(|| parse_pos_after(&t, "context is "))?;
         if p >= 0 && w > 0 {
@@ -86,6 +140,17 @@ pub struct TapeWindow {
     window: i64,
     epoch: u64,
     watermark_pct: u8,
+    compression_configured: bool,
+    fast_layer_tokens: i64,
+    low_watermark: f64,
+    high_watermark: f64,
+    hard_watermark: f64,
+    protect_last_n: usize,
+    server_tokens: i64,
+    pending_chars: usize,
+    tool_schema_chars: usize,
+    token_ratio: f64,
+    rebases: u64,
     /// Newest reasoning blocks kept whole at an epoch start (upstream `context.reasoning_window`).
     reasoning_window: usize,
     /// Newest image-bearing messages kept whole at an epoch start (< 0 keeps all;
@@ -103,6 +168,17 @@ impl Default for TapeWindow {
             window: 0,
             epoch: 0,
             watermark_pct: 85,
+            compression_configured: false,
+            fast_layer_tokens: 0,
+            low_watermark: 0.60,
+            high_watermark: 0.80,
+            hard_watermark: 0.90,
+            protect_last_n: 0,
+            server_tokens: 0,
+            pending_chars: 0,
+            tool_schema_chars: 0,
+            token_ratio: 1.0,
+            rebases: 0,
             reasoning_window: 3,
             image_window: 4,
             trimmed_reasoning: Vec::new(),
@@ -121,6 +197,154 @@ impl TapeWindow {
 
     pub fn set_watermark_pct(&mut self, pct: u8) {
         self.watermark_pct = pct.clamp(50, 98);
+    }
+
+    /// Wire `config.yaml`'s `compression` watermarks and fast-layer budget
+    /// (matching upstream `TapeEngine::fast_layer` / `rebase_at` / `high_at`).
+    pub fn set_compression(
+        &mut self,
+        fast_layer_tokens: i64,
+        low: f64,
+        high: f64,
+        hard: f64,
+        protect_last_n: usize,
+    ) {
+        let low = low.clamp(0.10, 0.95);
+        let high = high.clamp(low, 0.97);
+        let hard = hard.clamp(high, 0.98);
+        self.compression_configured = true;
+        self.fast_layer_tokens = fast_layer_tokens.max(0);
+        self.low_watermark = low;
+        self.high_watermark = high;
+        self.hard_watermark = hard;
+        self.protect_last_n = protect_last_n;
+        self.watermark_pct = (hard * 100.0).round().clamp(50.0, 98.0) as u8;
+    }
+
+    /// Upstream `TapeEngine::fast_layer()`: budget inside the server window,
+    /// keeping a sixteenth free for the reply.
+    pub fn fast_layer(&self) -> i64 {
+        let mut f = if self.fast_layer_tokens > 0 {
+            self.fast_layer_tokens
+        } else {
+            self.window
+        };
+        if f <= 0 {
+            return 0;
+        }
+        if self.window > 0 {
+            f = f.min(self.window - self.window / 16);
+        }
+        f
+    }
+
+    /// Token threshold at which proactive compaction/rebase triggers.
+    pub fn rebase_at(&self) -> i64 {
+        if self.compression_configured {
+            let f = self.fast_layer();
+            let mut lim = if f > 0 {
+                ((f as f64) * self.hard_watermark) as i64
+            } else if self.window > 0 {
+                (self.window * self.watermark_pct as i64) / 100
+            } else {
+                0
+            };
+            if self.window > 0 && lim > 0 {
+                lim = lim.min((self.window - 1024).max(0));
+            }
+            lim
+        } else if self.window > 0 {
+            ((self.window * self.watermark_pct as i64) / 100)
+                .min((self.window - 1024).max(0))
+        } else {
+            0
+        }
+    }
+
+    /// High watermark (prewarm / warning threshold).
+    pub fn high_at(&self) -> i64 {
+        if self.compression_configured && self.fast_layer() > 0 {
+            ((self.fast_layer() as f64) * self.high_watermark) as i64
+        } else {
+            let at = self.rebase_at();
+            if at > 0 {
+                ((at as f64) * (self.high_watermark / self.hard_watermark.max(0.01))) as i64
+            } else {
+                0
+            }
+        }
+    }
+
+    /// Watermark level (`"ok"`, `"low"`, `"high"`, or `"hard"`) for current tracked tokens.
+    pub fn level(&self) -> &'static str {
+        let tokens = self.tracked_tokens();
+        let f = self.fast_layer();
+        if self.compression_configured && f > 0 {
+            let fill = (tokens as f64) / (f as f64);
+            if fill >= self.hard_watermark {
+                return "hard";
+            }
+            if fill >= self.high_watermark {
+                return "high";
+            }
+            if fill >= self.low_watermark {
+                return "low";
+            }
+            return "ok";
+        }
+        let at = self.rebase_at();
+        if at <= 0 {
+            return "ok";
+        }
+        if tokens >= at {
+            "hard"
+        } else if tokens >= self.high_at() {
+            "high"
+        } else {
+            "ok"
+        }
+    }
+
+    /// Feed real server token counts after an LLM call (upstream `TapeEngine::on_call`).
+    /// Calibrates `token_ratio` so pending tool outputs are estimated at the server's
+    /// real density rather than a flat `chars / 4`.
+    pub fn on_call(&mut self, prompt_tokens: u64, completion_tokens: u64, tool_schema_chars: usize) {
+        self.tool_schema_chars = tool_schema_chars;
+        if prompt_tokens > 0 {
+            self.server_tokens = (prompt_tokens + completion_tokens) as i64;
+            self.pending_chars = 0;
+            let est = self.estimate() + (tool_schema_chars / 4) as i64;
+            if est > 1000 {
+                self.token_ratio = ((prompt_tokens as f64) / (est as f64)).clamp(0.8, 2.5);
+            }
+        }
+    }
+
+    /// Current best token count: last server total plus ratio-calibrated pending bytes,
+    /// or ratio-calibrated `estimate() + tool_schema_chars/4` before the first call.
+    pub fn tracked_tokens(&self) -> i64 {
+        if self.server_tokens > 0 {
+            self.server_tokens
+                + ((self.pending_chars as f64) / 4.0 * self.token_ratio.max(1.0)) as i64
+        } else {
+            (((self.estimate() + (self.tool_schema_chars / 4) as i64) as f64)
+                * self.token_ratio.max(1.0)) as i64
+        }
+    }
+
+    /// Live snapshot for TUI/event telemetry.
+    pub fn snapshot(&self) -> TapeSnapshot {
+        TapeSnapshot {
+            tokens: self.tracked_tokens(),
+            rebase_at: self.rebase_at(),
+            high_at: self.high_at(),
+            fast_layer: self.fast_layer(),
+            window: self.window,
+            epoch: self.epoch,
+            msg_count: self.items.len(),
+            rebases: self.rebases,
+            level: self.level(),
+        }
     }
 
     /// Newest reasoning blocks kept whole at an epoch start; older ones are dropped
@@ -151,6 +375,7 @@ impl TapeWindow {
     }
 
     pub fn push(&mut self, m: Message) {
+        self.pending_chars += message_wire_chars(&m);
         self.items.push(m);
     }
 
@@ -160,6 +385,8 @@ impl TapeWindow {
         let keep = usize::from(self.items.first().is_some_and(|m| m.role == "system"));
         self.items.truncate(keep);
         self.prompt_seen = 0;
+        self.server_tokens = 0;
+        self.pending_chars = 0;
         self.epoch += 1;
     }
 
@@ -167,6 +394,8 @@ impl TapeWindow {
     pub fn replace(&mut self, items: Vec<Message>) {
         self.items = items;
         self.prompt_seen = 0;
+        self.server_tokens = 0;
+        self.pending_chars = 0;
         self.epoch += 1;
         self.apply_epoch_policies();
     }
@@ -262,32 +491,48 @@ impl TapeWindow {
     }
 
     fn limit(&self) -> i64 {
-        if self.window > 0 {
-            ((self.window * self.watermark_pct as i64) / 100)
-                .min((self.window - 1024).max(0))
-        } else {
-            0
-        }
+        self.rebase_at()
     }
 
-    /// Collapse past non-user steps before the live tail into a single summary line.
-    pub fn adjust(&mut self) -> bool {
+    /// Minimal live tail start index: keeps the trailing tool group intact (or the
+    /// final message when it is not a tool result).
+    fn minimal_tail_start(&self) -> usize {
         let n = self.items.len();
-        if n < 3 {
-            return false;
+        if n <= 1 {
+            return n;
         }
-        // Keep the last assistant/tool group (or final user message) as the live tail.
         let mut tail = n - 1;
         while tail > 1 && self.items[tail].role == "tool" {
             tail -= 1;
         }
-        if tail <= 1 {
+        tail
+    }
+
+    /// Compute a protected tail keeping up to `protect_last_n` trailing messages,
+    /// snapped backward so a `tool` message is never orphaned from its `assistant`
+    /// `tool_calls` message.
+    fn protected_tail_start(&self, protect_last_n: usize) -> usize {
+        let n = self.items.len();
+        let mut tail = n.saturating_sub(protect_last_n).max(1);
+        while tail > 1 && self.items[tail].role == "tool" {
+            tail -= 1;
+        }
+        tail
+    }
+
+    /// Collapse past non-user steps and injected memory notes before `tail`,
+    /// stripping `<memory-context>...</memory-context>` blocks from kept user messages.
+    fn adjust_with_tail_start(&mut self, tail: usize) -> bool {
+        let n = self.items.len();
+        if n < 3 || tail <= 1 {
             return false;
         }
 
         let mut gone_names: Vec<String> = Vec::new();
         let mut steps = 0usize;
         let mut prior_steps = 0usize;
+        let mut stripped_any = false;
+        let mut kept_users: Vec<Message> = Vec::new();
 
         for m in &self.items[1..tail] {
             if is_collapse_note(m) {
@@ -299,7 +544,22 @@ impl TapeWindow {
                 }
                 continue;
             }
+            if is_injected_memory_note(m) {
+                steps += 1;
+                continue;
+            }
             if m.role == "user" {
+                let cleaned = strip_memory_context_block(&m.content);
+                if cleaned.len() < m.content.len() {
+                    stripped_any = true;
+                }
+                if !cleaned.is_empty() || !m.images.is_empty() {
+                    let mut kept = m.clone();
+                    kept.content = cleaned;
+                    kept_users.push(kept);
+                } else {
+                    steps += 1;
+                }
                 continue;
             }
             if m.role == "assistant" {
@@ -309,7 +569,7 @@ impl TapeWindow {
             }
             steps += 1;
         }
-        if steps == 0 {
+        if steps == 0 && !stripped_any {
             return false;
         }
 
@@ -325,29 +585,51 @@ impl TapeWindow {
         }
         line.push_str(COLLAPSE_MARKER);
 
-        let mut next = Vec::with_capacity(n - steps + 1);
+        let mut next = Vec::with_capacity(kept_users.len() + (n - tail) + 2);
         next.push(self.items[0].clone());
         next.push(Message::user(line));
-        for m in &self.items[1..tail] {
-            if m.role == "user" && !is_collapse_note(m) {
-                next.push(m.clone());
-            }
-        }
+        next.extend(kept_users);
         for m in &self.items[tail..n] {
             next.push(m.clone());
         }
         self.items = next;
+        self.server_tokens = 0;
+        self.pending_chars = 0;
         self.epoch += 1;
+        self.rebases += 1;
         self.apply_epoch_policies();
         true
     }
 
+    /// Collapse past non-user steps and injected memory notes before the live tail
+    /// into a single summary line.
+    pub fn adjust(&mut self) -> bool {
+        let tail = self.minimal_tail_start();
+        self.adjust_with_tail_start(tail)
+    }
+
     pub fn keep_within(&mut self) -> bool {
         let lim = self.limit();
-        if lim == 0 || self.estimate() <= lim {
+        if lim == 0 || self.tracked_tokens() <= lim {
             return false;
         }
-        self.adjust()
+        let mut changed = false;
+        if self.protect_last_n > 0 {
+            let mut candidate = self.clone();
+            let ptail = candidate.protected_tail_start(self.protect_last_n);
+            if candidate.adjust_with_tail_start(ptail) && candidate.tracked_tokens() <= lim {
+                *self = candidate;
+                return true;
+            }
+        }
+        if self.adjust() {
+            changed = true;
+        }
+        if self.tracked_tokens() > lim && self.items.len() > 3 {
+            self.rebase(None);
+            changed = true;
+        }
+        changed
     }
 
     /// Manually collapse older non-user steps regardless of server window limit.
@@ -369,15 +651,29 @@ impl TapeWindow {
         let body_start = usize::from(has_sys);
         let body = &self.items[body_start..];
 
-        // Find the last user message and keep it (and its trailing assistant reply if present).
+        // Find the last real user message (skipping collapse notes and synthetic
+        // memory injections) and keep it (and its trailing assistant reply if present).
         let tail_start = body
             .iter()
-            .rposition(|m| m.role == "user" && !is_collapse_note(m))
+            .rposition(|m| {
+                m.role == "user" && !is_collapse_note(m) && !is_injected_memory_note(m)
+            })
             .unwrap_or(body.len());
         let tail: Vec<Message> = body[tail_start..]
             .iter()
-            .filter(|m| m.role == "user" || (m.role == "assistant" && m.tool_calls.is_empty()))
-            .cloned()
+            .filter(|m| {
+                (m.role == "user" && !is_injected_memory_note(m))
+                    || (m.role == "assistant" && m.tool_calls.is_empty())
+            })
+            .map(|m| {
+                if m.role == "user" {
+                    let mut cloned = m.clone();
+                    cloned.content = strip_memory_context_block(&cloned.content);
+                    cloned
+                } else {
+                    m.clone()
+                }
+            })
             .collect();
         let collapsed = tail_start;
 
@@ -402,7 +698,10 @@ impl TapeWindow {
         next.extend(tail);
         self.items = next;
         self.prompt_seen = 0;
+        self.server_tokens = 0;
+        self.pending_chars = 0;
         self.epoch += 1;
+        self.rebases += 1;
         self.apply_epoch_policies();
         (before, self.estimate(), self.epoch)
     }
@@ -611,5 +910,102 @@ mod tests {
         let e1 = tw.estimate();
         tw.push(img_msg);
         assert_eq!(tw.estimate() - e1, 4 + 1024);
+    }
+
+    #[test]
+    fn calibrated_on_call_tracks_server_tokens_and_triggers_keep_within() {
+        let mut tw = TapeWindow::new();
+        tw.set_window(102_400);
+        tw.set_compression(128_000, 0.70, 0.88, 0.95, 0);
+        // fast_layer = min(128_000, 102_400 - 102_400/16) = 96_000
+        // rebase_at  = 96_000 * 0.95 = 91_200
+        assert_eq!(tw.fast_layer(), 96_000);
+        assert_eq!(tw.rebase_at(), 91_200);
+        assert_eq!(tw.high_at(), 84_480);
+
+        tw.push(Message::system("sys"));
+        tw.push(Message::user("goal"));
+        tw.push(Message::assistant("step 1 ".repeat(1000)));
+        tw.push(Message::assistant("step 2 ".repeat(1000)));
+        let naive = tw.estimate();
+        assert!(naive < tw.rebase_at());
+
+        // Real server count exceeds rebase_at even though naive chars/4 did not.
+        tw.on_call(91_800, 200, 20_000);
+        assert_eq!(tw.tracked_tokens(), 92_000);
+        assert_eq!(tw.level(), "hard");
+        assert!(tw.keep_within());
+        assert_eq!(tw.epoch(), 1);
+        assert_eq!(tw.snapshot().rebases, 1);
+    }
+
+    #[test]
+    fn adjust_drops_injected_memory_notes_and_strips_memory_context() {
+        let mut tw = TapeWindow::new();
+        tw.push(Message::system("sys"));
+        tw.push(Message::user(
+            "<memory-context>\nold recalled facts\n</memory-context>\n\nreal operator question",
+        ));
+        tw.push(Message::user(
+            "[System note: The following is recalled memory context, NOT new user input.]\nnoise 1",
+        ));
+        tw.push(Message::user(
+            "[Recalled between turns, about the work this session has in flight]\nnoise 2",
+        ));
+        tw.push(Message::user(
+            "[The memory's answer above landed after your reply]\nnoise 3",
+        ));
+        tw.push(Message::assistant("final answer"));
+
+        assert!(tw.adjust());
+        let joined: Vec<&str> = tw.payload().iter().map(|m| m.content.as_str()).collect();
+        assert!(joined.iter().any(|c| c.contains("real operator question")));
+        assert!(joined.iter().all(|c| !c.contains("<memory-context>")));
+        assert!(joined.iter().all(|c| !c.contains("noise 1")));
+        assert!(joined.iter().all(|c| !c.contains("noise 2")));
+        assert!(joined.iter().all(|c| !c.contains("noise 3")));
+    }
+
+    #[test]
+    fn parse_window_refusal_matches_llama_cpp_available_context_size() {
+        assert_eq!(
+            parse_window_refusal(
+                "request (103000 tokens) exceeds the available context size (102400 tokens), try increasing it"
+            ),
+            Some((103_000, 102_400))
+        );
+    }
+
+    #[test]
+    fn protect_last_n_preserves_tool_pairs_and_falls_back_when_still_over_limit() {
+        let mut tw = TapeWindow::new();
+        tw.set_window(10_000);
+        tw.set_compression(0, 0.70, 0.85, 0.90, 2);
+        tw.push(Message::system("sys"));
+        tw.push(Message::user("old prompt 1 ".repeat(100)));
+        let mut tc_msg = Message::assistant("");
+        tc_msg.tool_calls.push(ToolCall {
+            id: "t1".to_owned(),
+            name: "read_file".to_owned(),
+            arguments: "{}".to_owned(),
+        });
+        tw.push(tc_msg);
+        tw.push(Message::tool("t1", "old tool output ".repeat(500)));
+        let mut tc_msg2 = Message::assistant("");
+        tc_msg2.tool_calls.push(ToolCall {
+            id: "t2".to_owned(),
+            name: "read_file".to_owned(),
+            arguments: "{}".to_owned(),
+        });
+        tw.push(tc_msg2);
+        tw.push(Message::tool("t2", "tiny"));
+
+        tw.on_call(9_500, 100, 0);
+        assert!(tw.keep_within());
+        // Never orphan the trailing tool result from its assistant tool_calls message.
+        let n = tw.payload().len();
+        assert_eq!(tw.payload()[n - 1].role, "tool");
+        assert_eq!(tw.payload()[n - 2].role, "assistant");
+        assert!(!tw.payload()[n - 2].tool_calls.is_empty());
     }
 }
