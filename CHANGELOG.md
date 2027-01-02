@@ -5,6 +5,27 @@ All notable changes to `ariadne-rust-rewrite` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Changes on `main` since 1.8.1, not yet in a release.
+
+### Fixed
+- **Stale Android version fallback (#124)**: `android/app/build.gradle.kts`
+  derives the version from `Cargo.toml`, but its fallbacks still hardcoded
+  `1.3.18`; they now fall back to `0.0.0` so a failed derivation is obvious
+  instead of silently shipping an old version number. `.gitignore` also now
+  covers secret files (`.env.*` except `.env.example`, `*.pem`, `*.key`,
+  `*.p12`, `*.pfx`).
+
+### Changed
+- **README cron status (#123)**: the cron pipeline is documented as
+  implemented (full execution pipeline, see the 1.8.0 entry), and a stale
+  screenshot note was dropped.
+- **Docs pass**: added a [docs index](docs/README.md), a
+  [Code of Conduct](CODE_OF_CONDUCT.md), a Discussions contact link in the
+  issue-template chooser, and questions/review-pace notes in
+  [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
 ## [1.8.1] - 2027-01-02
 
 ### Fixed

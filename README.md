@@ -17,7 +17,7 @@
 
 ---
 
-**Quick links:** [`docs/SETUP.md`](docs/SETUP.md) · [`docs/PARITY_MATRIX.md`](docs/PARITY_MATRIX.md) · [`docs/RC_0.3.0_GAP_AUDIT.md`](docs/RC_0.3.0_GAP_AUDIT.md) · [`PLAN.md`](PLAN.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`docs/PODS.md`](docs/PODS.md)
+**Quick links:** [`docs/`](docs/README.md) · [`docs/SETUP.md`](docs/SETUP.md) · [`docs/PARITY_MATRIX.md`](docs/PARITY_MATRIX.md) · [`docs/RC_0.3.0_GAP_AUDIT.md`](docs/RC_0.3.0_GAP_AUDIT.md) · [`PLAN.md`](PLAN.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`docs/PODS.md`](docs/PODS.md)
 
 ## Try it in two minutes
 
@@ -273,6 +273,7 @@ This is a hobby project and free to use. If you find it useful and would like to
 
 [AGPL-3.0-or-later](LICENSE) (matching upstream [`ITERFORM/Ariadne`](https://github.com/ITERFORM/Ariadne) and `ariadne-desktop`).
 
-Contributions: see [`CONTRIBUTING.md`](CONTRIBUTING.md). Security reports:
+Contributions: see [`CONTRIBUTING.md`](CONTRIBUTING.md) and the
+[Code of Conduct](CODE_OF_CONDUCT.md). Security reports:
 see [`SECURITY.md`](SECURITY.md) — please report privately, not as a public
 issue.

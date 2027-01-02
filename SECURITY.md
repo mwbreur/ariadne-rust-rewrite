@@ -5,8 +5,9 @@ security reports are taken seriously.
 
 ## Supported versions
 
-Only the latest release line receives security fixes. Please reproduce on the
-latest release (or `main`) before reporting.
+Only the latest release line receives security fixes (currently the 1.8.x
+line, latest release 1.8.1; older lines are unsupported). Please reproduce on
+the latest release (or `main`) before reporting.
 
 ## Reporting a vulnerability
 
