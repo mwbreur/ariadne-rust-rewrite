@@ -1256,6 +1256,34 @@ fn handle_conn(
                         let _ = stream.write_all(line.as_bytes());
                         let _ = stream.flush();
                     }
+                    AgentEvent::Metrics(m) => {
+                        let line = format_sse_event(
+                            &req_id,
+                            &active_model,
+                            json!({
+                                "type": "metrics",
+                                "prompt_tokens": m.prompt_tokens,
+                                "completion_tokens": m.completion_tokens,
+                                "cached_tokens": m.cached_tokens,
+                                "gen_tps": m.gen_tps,
+                                "latency_ms": m.latency_ms,
+                            }),
+                        );
+                        let _ = stream.write_all(line.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    AgentEvent::WindowAdjusted { window } => {
+                        let line = format_sse_event(
+                            &req_id,
+                            &active_model,
+                            json!({
+                                "type": "window_adjusted",
+                                "window": window,
+                            }),
+                        );
+                        let _ = stream.write_all(line.as_bytes());
+                        let _ = stream.flush();
+                    }
                     AgentEvent::Error(e) => {
                         logbook.error("serve", &e);
                         let line = format_sse_event(
@@ -1704,6 +1732,11 @@ mod tests {
         let html = send_raw(addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(html.starts_with("HTTP/1.1 200 OK"));
         assert!(html.contains("ARIADNE MISSION CONTROL"));
+        assert!(!html.contains("v1.3.12"), "stale hardcoded version found in dashboard.html");
+        assert!(html.contains("data-theme=\"dark\""));
+        assert!(html.contains("#0a0a0d"));
+        assert!(html.contains("#8b5cf6"));
+        assert!(html.contains("#f0873f"));
 
         let unauth = send_raw(addr, "GET /api/overview HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized"));
