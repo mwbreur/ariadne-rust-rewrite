@@ -43,7 +43,8 @@ pub struct CapabilityGrant {
     pub scope: String,
     pub issuer: String,
     pub budget: u64,
-    #[serde(default)]
+    /// Expiry timestamp in Unix seconds (`expires_at_ns` alias accepted and normalized).
+    #[serde(default, alias = "expires_at_ns")]
     pub expires_unix: u64,
 }
 
@@ -197,10 +198,20 @@ pub fn grants_from_config(
     out
 }
 
+fn canonical_cap(cap: &str) -> &str {
+    match cap.trim() {
+        "files.read" => "fs.read",
+        "files.write" => "fs.write",
+        "network.read" => "net.read",
+        other => other,
+    }
+}
+
 fn capability_allowed_for_toolsets(cap: &str, allowed_toolsets: &[String]) -> bool {
     if allowed_toolsets.is_empty() {
         return true;
     }
+    let cap = canonical_cap(cap);
     let has = |ts: &str| allowed_toolsets.iter().any(|t| t == ts || t == "*");
     if cap == "fs.read" {
         has("fs") || has("vision") || has("skills")
@@ -239,12 +250,18 @@ pub fn narrow_child_grants(
             continue;
         }
         let used = parent_usage.get(idx).copied().unwrap_or(0);
-        let remaining = g.budget.saturating_sub(used);
-        if remaining == 0 {
-            continue;
-        }
+        let remaining = if g.budget == 0 {
+            0 // 0 means unbounded within the task (upstream graph.hpp:34).
+        } else {
+            let rem = g.budget.saturating_sub(used);
+            if rem == 0 {
+                continue;
+            }
+            rem
+        };
+        let canon = canonical_cap(cap);
         let is_mut =
-            cap == "fs.write" || cap == "process.spawn" || cap.starts_with("process.spawn:");
+            canon == "fs.write" || canon == "process.spawn" || canon.starts_with("process.spawn:");
         let scope = if is_mut && g.scope.trim() == "*" && !ws.is_empty() {
             ws.clone()
         } else {

@@ -35,6 +35,8 @@ pub enum GatewayError {
     Random(String),
     #[error("invalid device name: {0}")]
     InvalidName(String),
+    #[error("invalid scope: {0}")]
+    InvalidScope(String),
     #[error("invalid nonce")]
     InvalidNonce,
     #[error("replayed nonce detected")]
@@ -83,6 +85,12 @@ impl NonceCache {
     }
 }
 
+pub const ALL_SCOPES: &[&str] = &["chat", "memory", "tools", "admin"];
+
+fn default_all_scopes() -> Vec<String> {
+    ALL_SCOPES.iter().map(|s| (*s).to_owned()).collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Device {
     pub id: String,
@@ -90,6 +98,17 @@ pub struct Device {
     pub token_sha256: String,
     pub paired_unix: u64,
     pub revoked: bool,
+    #[serde(default = "default_all_scopes")]
+    pub scopes: Vec<String>,
+}
+
+impl Device {
+    /// True when this device holds `scope` or `"admin"`.
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.scopes
+            .iter()
+            .any(|s| s == "admin" || s == scope)
+    }
 }
 
 pub fn now_unix() -> u64 {
@@ -243,15 +262,42 @@ impl DeviceStore {
         Ok(())
     }
 
-    /// Pair a new device, storing only the SHA-256 hash of its CSPRNG token.
+    /// Pair a new device with full scopes, storing only the SHA-256 hash of its CSPRNG token.
     /// Returns `(device, plaintext_token)` where `plaintext_token` is shown once.
     pub fn pair(&self, name: &str) -> Result<(Device, String), GatewayError> {
+        self.pair_with_scopes(name, default_all_scopes())
+    }
+
+    /// Pair a new device restricted to `scopes` (subset of `ALL_SCOPES`).
+    pub fn pair_with_scopes(
+        &self,
+        name: &str,
+        scopes: Vec<String>,
+    ) -> Result<(Device, String), GatewayError> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(GatewayError::InvalidName("name cannot be empty".to_owned()));
         }
         if trimmed.len() > 128 {
             return Err(GatewayError::InvalidName("name exceeds 128 bytes".to_owned()));
+        }
+        let mut clean_scopes = Vec::new();
+        for s in scopes {
+            let norm = s.trim().to_ascii_lowercase();
+            if !ALL_SCOPES.contains(&norm.as_str()) {
+                return Err(GatewayError::InvalidScope(format!(
+                    "'{norm}' (allowed: {})",
+                    ALL_SCOPES.join(", ")
+                )));
+            }
+            if !clean_scopes.contains(&norm) {
+                clean_scopes.push(norm);
+            }
+        }
+        if clean_scopes.is_empty() {
+            return Err(GatewayError::InvalidScope(
+                "at least one scope is required".to_owned(),
+            ));
         }
 
         let _lk = FileLock::acquire(&self.dir)?;
@@ -267,6 +313,7 @@ impl DeviceStore {
             token_sha256: sha256_hex(token.as_bytes()),
             paired_unix: now_unix(),
             revoked: false,
+            scopes: clean_scopes,
         };
         devices.push(device.clone());
         self.save_unlocked(&devices)?;

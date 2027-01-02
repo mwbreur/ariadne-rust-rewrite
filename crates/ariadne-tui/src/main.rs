@@ -1362,12 +1362,12 @@ fn main() {
         }
         Command::Serve(addr) => {
             let cfg = load_config(&home, &ov);
-            let key = ov.serve_key.as_deref().unwrap_or("");
+            let key = ov.serve_key.as_deref().unwrap_or(cfg.serve.api_key.as_str());
             serve::run_serve(&home, &cfg, &addr, key, ov.open, false)
         }
         Command::Web(target) => {
             let cfg = load_config(&home, &ov);
-            let key = ov.serve_key.as_deref().unwrap_or("");
+            let key = ov.serve_key.as_deref().unwrap_or(cfg.serve.api_key.as_str());
             let addr = serve::resolve_web_bind(target.as_deref());
             serve::run_serve(&home, &cfg, &addr, key, true, true)
         }

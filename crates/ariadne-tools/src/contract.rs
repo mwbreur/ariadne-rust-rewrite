@@ -348,7 +348,10 @@ pub fn builtin_contract(name: &str) -> ToolContract {
             ToolContract::new(Effect::Read, Retry::Safe, Parallel::PathScoped)
         }
         "skills_search" | "skills_view" | "cron_list" | "tool_search" | "tool_describe"
-        | "mazemaker_recall" | "desktop_snapshot" | "desktop_health" | "desktop_windows" => {
+        | "mazemaker_recall" | "desktop_snapshot" | "desktop_health" | "desktop_windows"
+        | "desktop_screenshot" | "desktop_status" | "desktop_detect_change"
+        | "desktop_extract" | "desktop_find" | "desktop_wait"
+        | "desktop_wait_for_element" => {
             ToolContract::new(Effect::Read, Retry::Safe, Parallel::Safe)
         }
         // Filesystem mutations
@@ -365,7 +368,7 @@ pub fn builtin_contract(name: &str) -> ToolContract {
         // External state writes
         "cron_create" | "mazemaker_remember" | "desktop_click" | "desktop_type"
         | "desktop_key" | "desktop_hotkey" | "desktop_scroll" | "desktop_close"
-        | "desktop_launch" => {
+        | "desktop_launch" | "desktop_act" | "desktop_drag" => {
             ToolContract::new(Effect::ExternalWrite, Retry::Once, Parallel::Exclusive)
         }
         "cron_pause" | "cron_resume" | "cron_remove" | "todo" | "desktop_clipboard_set"
@@ -575,5 +578,23 @@ mod tests {
         assert!(!validate_arguments(&schema, &json!({"path": 123})).is_empty());
         assert!(!validate_arguments(&schema, &json!({"path": "a.rs", "mode": "yolo"})).is_empty());
         assert!(!validate_arguments(&schema, &json!({"path": "a.rs", "extra": true})).is_empty());
+    }
+
+    #[test]
+    fn all_builtin_desktop_tools_are_classified() {
+        for tool in [
+            "desktop_screenshot",
+            "desktop_status",
+            "desktop_detect_change",
+            "desktop_extract",
+            "desktop_find",
+            "desktop_wait",
+            "desktop_wait_for_element",
+        ] {
+            assert_eq!(builtin_contract(tool).effect, Effect::Read, "{tool}");
+        }
+        for tool in ["desktop_act", "desktop_drag"] {
+            assert_eq!(builtin_contract(tool).effect, Effect::ExternalWrite, "{tool}");
+        }
     }
 }

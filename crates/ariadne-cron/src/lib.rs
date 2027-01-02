@@ -217,10 +217,107 @@ pub fn compute_next_run(schedule: &str, now: u64) -> Result<Option<u64>, CronErr
             candidate.saturating_add(day_secs)
         }));
     }
+    if s.split_whitespace().count() == 5 {
+        return compute_next_cron_5(s, now).map(Some);
+    }
     Err(CronError::InvalidSchedule(
         s.to_owned(),
-        "use hourly, every:<secs>, daily:HH:MM, or once:<unix>".to_owned(),
+        "use hourly, every:<secs>, daily:HH:MM, once:<unix>, or 5-field cron (min hour dom mon dow)".to_owned(),
     ))
+}
+
+fn parse_cron_field(field: &str, min: u32, max: u32, schedule: &str) -> Result<Vec<bool>, CronError> {
+    let mut allowed = vec![false; (max + 1) as usize];
+    for part in field.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            return Err(CronError::InvalidSchedule(schedule.to_owned(), format!("empty cron item in '{field}'")));
+        }
+        let (range_str, step) = if let Some((r, st)) = p.split_once('/') {
+            let s = st.parse::<u32>().map_err(|_| CronError::InvalidSchedule(schedule.to_owned(), format!("invalid step '{st}'")))?;
+            if s == 0 {
+                return Err(CronError::InvalidSchedule(schedule.to_owned(), "cron step must be >= 1".to_owned()));
+            }
+            (r, s)
+        } else {
+            (p, 1)
+        };
+        let (start, end) = if range_str == "*" {
+            (min, max)
+        } else if let Some((a, b)) = range_str.split_once('-') {
+            let lo = a.parse::<u32>().map_err(|_| CronError::InvalidSchedule(schedule.to_owned(), format!("invalid range '{range_str}'")))?;
+            let hi = b.parse::<u32>().map_err(|_| CronError::InvalidSchedule(schedule.to_owned(), format!("invalid range '{range_str}'")))?;
+            if lo < min || hi > max || lo > hi {
+                return Err(CronError::InvalidSchedule(schedule.to_owned(), format!("range '{range_str}' out of bounds {min}..={max}")));
+            }
+            (lo, hi)
+        } else {
+            let v = range_str.parse::<u32>().map_err(|_| CronError::InvalidSchedule(schedule.to_owned(), format!("invalid value '{range_str}'")))?;
+            if v < min || v > max {
+                return Err(CronError::InvalidSchedule(schedule.to_owned(), format!("value {v} out of bounds {min}..={max}")));
+            }
+            (v, if step > 1 { max } else { v })
+        };
+        let mut cur = start;
+        while cur <= end {
+            allowed[cur as usize] = true;
+            cur = cur.saturating_add(step);
+        }
+    }
+    Ok(allowed)
+}
+
+/// Convert Unix seconds to `(year, month 1..=12, day 1..=31, hour 0..=23, min 0..=59, dow 0..=6 Sun=0)` in UTC.
+fn unix_to_utc_parts(ts: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (ts / 86_400) as i64;
+    let secs_of_day = (ts % 86_400) as u32;
+    let hour = secs_of_day / 3600;
+    let min = (secs_of_day % 3600) / 60;
+    let dow = ((days + 4).rem_euclid(7)) as u32; // 1970-01-01 was Thursday (4)
+    // Howard Hinnant's civil_from_days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    (y, m as u32, d as u32, hour, min, dow)
+}
+
+fn compute_next_cron_5(schedule: &str, now: u64) -> Result<u64, CronError> {
+    let parts: Vec<&str> = schedule.split_whitespace().collect();
+    if parts.len() != 5 {
+        return Err(CronError::InvalidSchedule(schedule.to_owned(), "expected 5 cron fields".to_owned()));
+    }
+    let mins = parse_cron_field(parts[0], 0, 59, schedule)?;
+    let hours = parse_cron_field(parts[1], 0, 23, schedule)?;
+    let doms = parse_cron_field(parts[2], 1, 31, schedule)?;
+    let mons = parse_cron_field(parts[3], 1, 12, schedule)?;
+    let mut dows = parse_cron_field(parts[4], 0, 7, schedule)?;
+    if dows[7] {
+        dows[0] = true; // 7 is Sunday alias
+    }
+    let start = ((now / 60) + 1) * 60;
+    let max_scan = 366 * 24 * 60u64;
+    for i in 0..max_scan {
+        let cand = start + i * 60;
+        let (_y, mon, dom, hour, min, dow) = unix_to_utc_parts(cand);
+        if mins[min as usize]
+            && hours[hour as usize]
+            && doms[dom as usize]
+            && mons[mon as usize]
+            && dows[dow as usize]
+        {
+            return Ok(cand);
+        }
+    }
+    Err(CronError::InvalidSchedule(schedule.to_owned(), "no matching run time within 366 days".to_owned()))
 }
 
 struct FileLock {
@@ -848,5 +945,24 @@ mod tests {
         gate.release();
         assert!(!gate.is_busy());
         assert!(gate.cron_may_run());
+    }
+
+    #[test]
+    fn parses_5_field_utc_cron_expressions() {
+        // 2027-01-02T00:00:00Z (Saturday = dow 6)
+        let now = 1_798_848_000u64;
+        assert_eq!(compute_next_run("*/5 * * * *", now).unwrap(), Some(now + 300));
+        // Next Monday 09:30 UTC (2027-01-04T09:30:00Z = now + 2*86400 + 9*3600 + 1800)
+        assert_eq!(
+            compute_next_run("30 9 * * 1-5", now).unwrap(),
+            Some(now + 2 * 86_400 + 9 * 3_600 + 1_800)
+        );
+        // 0 0 1 * * -> 2027-02-01T00:00:00Z (30 days after Jan 2)
+        assert_eq!(
+            compute_next_run("0 0 1 * *", now).unwrap(),
+            Some(now + 30 * 86_400)
+        );
+        assert!(compute_next_run("60 * * * *", now).is_err());
+        assert!(compute_next_run("*/0 * * * *", now).is_err());
     }
 }

@@ -7,7 +7,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,7 +19,7 @@ use ariadne_core::{
 };
 use ariadne_cron::JobStore;
 use ariadne_gateway::{
-    DEFAULT_MAX_SKEW_SECS, DeviceStore, NonceCache, sha256_hex, verify_timestamp_skew,
+    DEFAULT_MAX_SKEW_SECS, Device, DeviceStore, NonceCache, sha256_hex, verify_timestamp_skew,
 };
 use base64::Engine as _;
 use ariadne_know::Catalogue;
@@ -174,7 +174,47 @@ fn write_json(stream: &mut TcpStream, status: &str, body: &Value) {
     let _ = stream.flush();
 }
 
-fn is_authorized(req: &ParsedRequest, api_key: &str, store: &DeviceStore) -> bool {
+enum AuthPrincipal {
+    Admin,
+    Scoped(Device),
+}
+
+impl AuthPrincipal {
+    fn allows(&self, scope: &str) -> bool {
+        match self {
+            Self::Admin => true,
+            Self::Scoped(dev) => dev.has_scope(scope),
+        }
+    }
+}
+
+fn required_scope(method: &str, path: &str) -> &'static str {
+    if path == "/health/detailed"
+        || path == "/v1/models"
+        || path == "/v1/chat/completions"
+        || path == "/api/models"
+        || path.starts_with("/api/sessions/")
+    {
+        return "chat";
+    }
+    if path.starts_with("/api/maze/") {
+        return "memory";
+    }
+    if path.starts_with("/api/skills/")
+        || path == "/api/git"
+        || path.starts_with("/api/desktop/")
+    {
+        return "tools";
+    }
+    let _ = method;
+    "admin"
+}
+
+fn authorize_request(
+    req: &ParsedRequest,
+    api_key: &str,
+    store: &DeviceStore,
+) -> Option<AuthPrincipal> {
     let token = req
         .auth
         .as_deref()
@@ -183,18 +223,46 @@ fn is_authorized(req: &ParsedRequest, api_key: &str, store: &DeviceStore) -> boo
         && let Some(tok) = token
         && constant_time_eq(tok.as_bytes(), api_key.as_bytes())
     {
-        return true;
+        return Some(AuthPrincipal::Admin);
     }
     if let Some(tok) = token
-        && store.verify_token(tok).ok().flatten().is_some()
+        && let Ok(Some(dev)) = store.verify_token(tok)
     {
-        return true;
+        return Some(AuthPrincipal::Scoped(dev));
     }
-    api_key.is_empty()
+    if api_key.is_empty()
         && store
             .list()
             .map(|v| v.iter().all(|d| d.revoked))
             .unwrap_or(true)
+    {
+        return Some(AuthPrincipal::Admin);
+    }
+    None
+}
+
+#[cfg(test)]
+fn is_authorized(req: &ParsedRequest, api_key: &str, store: &DeviceStore) -> bool {
+    authorize_request(req, api_key, store).is_some()
+}
+
+fn is_loopback_bind(bind_addr: &str) -> bool {
+    let host = if let Some(rest) = bind_addr.strip_prefix('[') {
+        rest.split_once(']').map(|(h, _)| h).unwrap_or(rest)
+    } else if let Some((h, _)) = bind_addr.rsplit_once(':') {
+        h
+    } else {
+        bind_addr
+    };
+    let h = host.trim().to_ascii_lowercase();
+    h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+struct BusyGuard(Arc<AtomicBool>);
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 fn message_text(m: &Value) -> Option<String> {
@@ -345,6 +413,7 @@ fn providers_payload(base: &Config, store: &ProviderStore) -> Value {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_conn(
     mut stream: TcpStream,
     home: Arc<AriadneHome>,
@@ -353,6 +422,7 @@ fn handle_conn(
     devices: Arc<DeviceStore>,
     nonces: Arc<NonceCache>,
     logbook: Arc<Logbook>,
+    busy: Arc<AtomicBool>,
 ) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
@@ -396,12 +466,53 @@ fn handle_conn(
         return;
     }
 
-    if !is_authorized(&req, &api_key, &devices) {
+    let is_off_loopback_cleartext = stream
+        .peer_addr()
+        .map(|a| !a.ip().is_loopback())
+        .unwrap_or(false);
+    if is_off_loopback_cleartext {
+        logbook.warn(
+            "serve",
+            &format!("403 off-loopback cleartext {} {}", req.method, req.path),
+        );
+        write_json(
+            &mut stream,
+            "403 Forbidden",
+            &json!({
+                "error": {
+                    "message": "this request arrived over plain HTTP from off-loopback, where a bearer token would cross the wire unread. Terminate TLS in a proxy forwarding to 127.0.0.1.",
+                    "type": "transport_error"
+                }
+            }),
+        );
+        return;
+    }
+
+    let Some(principal) = authorize_request(&req, &api_key, &devices) else {
         logbook.warn("serve", &format!("401 unauthorized {} {}", req.method, req.path));
         write_json(
             &mut stream,
             "401 Unauthorized",
             &json!({ "error": { "message": "unauthorized", "type": "auth_error" } }),
+        );
+        return;
+    };
+
+    let need_scope = required_scope(&req.method, &req.path);
+    if !principal.allows(need_scope) {
+        logbook.warn(
+            "serve",
+            &format!("403 missing scope '{need_scope}' {} {}", req.method, req.path),
+        );
+        write_json(
+            &mut stream,
+            "403 Forbidden",
+            &json!({
+                "error": {
+                    "message": format!("token lacks required scope '{need_scope}'"),
+                    "type": "insufficient_scope"
+                }
+            }),
         );
         return;
     }
@@ -417,6 +528,22 @@ fn handle_conn(
     }
 
     match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/health/detailed") => {
+            let (reg, _info) = build_registry(&home, &eff);
+            write_json(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "status": "ok",
+                    "agent": "ariadne",
+                    "version": VERSION,
+                    "model": eff.model.name,
+                    "home": home.root().display().to_string(),
+                    "tools": reg.len(),
+                    "busy": busy.load(Ordering::Acquire),
+                }),
+            );
+        }
         ("GET", "/api/overview") => {
             let (reg, info) = build_registry(&home, &eff);
             let devs: Vec<Value> = devices
@@ -429,6 +556,7 @@ fn handle_conn(
                         "name": d.name,
                         "paired_unix": d.paired_unix,
                         "revoked": d.revoked,
+                        "scopes": d.scopes,
                     })
                 })
                 .collect();
@@ -571,7 +699,18 @@ fn handle_conn(
                 return;
             };
             let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim();
-            match devices.pair(name) {
+            let pair_res = match body.get("scopes").and_then(Value::as_array) {
+                Some(arr) => {
+                    let scopes: Vec<String> = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                    devices.pair_with_scopes(name, scopes)
+                }
+                None => devices.pair(name),
+            };
+            match pair_res {
                 Ok((dev, token)) => {
                     logbook.info("gateway", &format!("paired {} ({})", dev.id, dev.name));
                     write_json(
@@ -583,6 +722,7 @@ fn handle_conn(
                                 "name": dev.name,
                                 "paired_unix": dev.paired_unix,
                                 "revoked": dev.revoked,
+                                "scopes": dev.scopes,
                             },
                             "token": token,
                         }),
@@ -1145,6 +1285,23 @@ fn handle_conn(
                 );
                 return;
             };
+            if busy
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                write_json(
+                    &mut stream,
+                    "409 Conflict",
+                    &json!({
+                        "error": {
+                            "message": "ariadne is in a turn; one turn at a time",
+                            "type": "busy"
+                        }
+                    }),
+                );
+                return;
+            }
+            let _busy_guard = BusyGuard(Arc::clone(&busy));
             let (mut agent, _) = match build_agent(&home, &eff) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1444,6 +1601,7 @@ fn serve_loop(
         .unwrap_or_default();
     let devices = Arc::new(DeviceStore::new(home.gateway()));
     let nonces = Arc::new(NonceCache::new());
+    let busy = Arc::new(AtomicBool::new(false));
     let logbook = Arc::new(Logbook::for_config(&home.logs(), &cfg.logging));
     let live = Arc::new(AtomicUsize::new(0));
     logbook.info("serve", &format!("started on http://{actual} model={}", cfg.model.name));
@@ -1497,10 +1655,11 @@ fn serve_loop(
         let dev_c = Arc::clone(&devices);
         let nonces_c = Arc::clone(&nonces);
         let log_c = Arc::clone(&logbook);
+        let busy_c = Arc::clone(&busy);
         let live_c = Arc::clone(&live);
         let spawned = thread::Builder::new().spawn(move || {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                handle_conn(stream, home_c, cfg_c, key_c, dev_c, nonces_c, log_c);
+                handle_conn(stream, home_c, cfg_c, key_c, dev_c, nonces_c, log_c, busy_c);
             }));
             live_c.fetch_sub(1, Ordering::AcqRel);
         });
@@ -1544,6 +1703,18 @@ pub fn run_serve(
     open_in_browser: bool,
     fallback_port: bool,
 ) -> i32 {
+    if !is_loopback_bind(bind_addr) && api_key.trim().is_empty() {
+        let has_active_device = DeviceStore::new(home.gateway())
+            .list()
+            .map(|v| v.iter().any(|d| !d.revoked))
+            .unwrap_or(false);
+        if !has_active_device {
+            eprintln!(
+                "ariadne --serve: refusing to bind non-loopback address '{bind_addr}' without authentication. Set --serve-key, DD_SERVE_KEY, serve.api_key in config.yaml, or pair a device first."
+            );
+            return 1;
+        }
+    }
     let listener = match bind_listener(bind_addr, fallback_port) {
         Ok(l) => l,
         Err(e) => {
@@ -1620,6 +1791,7 @@ mod tests {
                     Arc::clone(&devices),
                     Arc::clone(&nonces),
                     Arc::clone(&logbook),
+                    Arc::new(AtomicBool::new(false)),
                 );
             }
         });
@@ -1725,6 +1897,7 @@ mod tests {
                     Arc::clone(&devices),
                     Arc::clone(&nonces),
                     Arc::clone(&logbook),
+                    Arc::new(AtomicBool::new(false)),
                 );
             }
         });
@@ -1784,6 +1957,7 @@ mod tests {
                     Arc::clone(&devices),
                     Arc::clone(&nonces),
                     Arc::clone(&logbook),
+                    Arc::new(AtomicBool::new(false)),
                 );
             }
         });
@@ -1888,6 +2062,7 @@ mod tests {
                     Arc::clone(&devices),
                     Arc::clone(&nonces),
                     Arc::clone(&logbook),
+                    Arc::new(AtomicBool::new(false)),
                 );
             }
         });
@@ -1931,6 +2106,7 @@ mod tests {
                     Arc::clone(&devices),
                     Arc::clone(&nonces),
                     Arc::clone(&logbook),
+                    Arc::new(AtomicBool::new(false)),
                 );
             }
         });
@@ -2030,6 +2206,7 @@ mod tests {
                     Arc::clone(&devices),
                     Arc::clone(&nonces),
                     Arc::clone(&logbook),
+                    Arc::new(AtomicBool::new(false)),
                 );
             }
         });
@@ -2084,6 +2261,7 @@ mod tests {
                     Arc::clone(&devices),
                     Arc::clone(&nonces),
                     Arc::clone(&logbook),
+                    Arc::new(AtomicBool::new(false)),
                 );
             }
         });
@@ -2183,6 +2361,7 @@ mod tests {
                     Arc::clone(&devices),
                     Arc::clone(&nonces),
                     Arc::clone(&logbook),
+                    Arc::new(AtomicBool::new(false)),
                 );
             }
         });
@@ -2322,7 +2501,16 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
-            handle_conn(s, home, cfg, key, devices, nonces, logbook);
+            handle_conn(
+                s,
+                home,
+                cfg,
+                key,
+                devices,
+                nonces,
+                logbook,
+                Arc::new(AtomicBool::new(false)),
+            );
         });
 
         let req_body = r#"{"model":"test-model","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
@@ -2342,6 +2530,89 @@ mod tests {
 
         server.join().unwrap();
         llm_srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&home_dir);
+    }
+
+    #[test]
+    fn non_loopback_bind_requires_auth_and_scopes_and_busy_409_work() {
+        assert!(is_loopback_bind("127.0.0.1:8090"));
+        assert!(is_loopback_bind("localhost:8090"));
+        assert!(is_loopback_bind("[::1]:8090"));
+        assert!(!is_loopback_bind("0.0.0.0:8090"));
+        assert!(!is_loopback_bind("192.168.1.8:8090"));
+
+        let mut cfg = Config::default();
+        cfg.memory.mazemaker_url.clear();
+        cfg.desktop.enabled = false;
+        let home_dir = std::env::temp_dir().join(format!(
+            "ariadne-serve-scopes-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home_dir);
+        let home = Arc::new(AriadneHome::new(&home_dir));
+        assert_eq!(run_serve(&home, &cfg, "0.0.0.0:8090", "", false, false), 1);
+
+        let cfg = Arc::new(cfg);
+        let key = Arc::new("admin-key".to_owned());
+        let devices = Arc::new(DeviceStore::new(home.gateway()));
+        let (_, chat_tok) = devices
+            .pair_with_scopes("chat-only", vec!["chat".to_owned()])
+            .unwrap();
+        let nonces = Arc::new(NonceCache::new());
+        let logbook = Arc::new(Logbook::for_config(&home.logs(), &cfg.logging));
+        let busy = Arc::new(AtomicBool::new(true));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (s, _) = listener.accept().unwrap();
+                handle_conn(
+                    s,
+                    Arc::clone(&home),
+                    Arc::clone(&cfg),
+                    Arc::clone(&key),
+                    Arc::clone(&devices),
+                    Arc::clone(&nonces),
+                    Arc::clone(&logbook),
+                    Arc::clone(&busy),
+                );
+            }
+        });
+
+        // Chat-scoped token can read /health/detailed (sees busy: true).
+        let det = send_raw(
+            addr,
+            &format!(
+                "GET /health/detailed HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {chat_tok}\r\n\r\n"
+            ),
+        );
+        assert!(det.starts_with("HTTP/1.1 200 OK"), "{det}");
+        assert!(det.contains("\"busy\":true"), "{det}");
+
+        // Chat-scoped token cannot hit admin-scoped /api/overview.
+        let denied = send_raw(
+            addr,
+            &format!(
+                "GET /api/overview HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {chat_tok}\r\n\r\n"
+            ),
+        );
+        assert!(denied.starts_with("HTTP/1.1 403 Forbidden"), "{denied}");
+        assert!(denied.contains("insufficient_scope"), "{denied}");
+
+        // Concurrent /v1/chat/completions while busy returns 409 Conflict.
+        let body = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+        let conflict = send_raw(
+            addr,
+            &format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {chat_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert!(conflict.starts_with("HTTP/1.1 409 Conflict"), "{conflict}");
+        assert!(conflict.contains("\"type\":\"busy\""), "{conflict}");
+
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(&home_dir);
     }
 }

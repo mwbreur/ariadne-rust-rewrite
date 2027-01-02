@@ -34,8 +34,9 @@ pub use desktop_tools::{
 };
 pub use desktop_prompt::desktop_contract;
 pub use fs_tools::{
-    DEFAULT_READ_CAP_BYTES, edit_file_exact, edit_file_with_fuzzy, fs_tool_entries,
-    grep_files_bounded, list_dir_entries, read_file_bounded, validate_path_text, write_file_atomic,
+    DEFAULT_READ_CAP_BYTES, ReadUriResolver, edit_file_exact, edit_file_with_fuzzy, fs_tool_entries,
+    fs_tool_entries_with_uri_resolver, grep_files_bounded, list_dir_entries, read_file_bounded,
+    validate_path_text, write_file_atomic,
 };
 pub use hygiene::{
     camofox_identity, filtered_child_env, sanitize_tool_schema, scan_threat_patterns, strip_ansi,
@@ -46,7 +47,7 @@ pub use mcp::{
     McpClient, McpToolSpec, expand_env_vars, load_cached_mcp_specs, mcp_tool_entries,
     mcp_tool_entries_with_cache, save_cached_mcp_specs, validate_header,
 };
-pub use patch_apply::{apply_patch_text, patch_tool_entries};
+pub use patch_apply::{apply_patch_text, apply_patch_text_with_options, patch_tool_entries};
 pub use shell::{
     EnforcementCollector, JobManager, SandboxLauncher, is_secret_env_name, run_shell,
     run_shell_interruptible, run_shell_isolated, shell_danger, shell_tool_entries,

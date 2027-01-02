@@ -549,7 +549,16 @@ fn format_rollback_error(
     }
 }
 
+#[cfg(test)]
 fn apply_patch_with_fs(patch_text: &str, fs_impl: &dyn PatchFs) -> Result<Value, String> {
+    apply_patch_with_fs_opts(patch_text, fs_impl, true)
+}
+
+fn apply_patch_with_fs_opts(
+    patch_text: &str,
+    fs_impl: &dyn PatchFs,
+    allow_delete: bool,
+) -> Result<Value, String> {
     // Phase 1: Validate and capture exact original bytes for all Update/Delete targets.
     let ops = parse_patch(patch_text)?;
     let mut writes: BTreeMap<String, (Vec<u8>, bool)> = BTreeMap::new(); // (bytes, is_add)
@@ -572,6 +581,11 @@ fn apply_patch_with_fs(patch_text: &str, fs_impl: &dyn PatchFs) -> Result<Value,
                 writes.insert(path, (body.into_bytes(), true));
             }
             PatchOp::Delete { path } => {
+                if !allow_delete {
+                    return Err(format!(
+                        "Delete File: removing '{path}' requires allow_delete=true"
+                    ));
+                }
                 if writes.contains_key(&path) || deletes.contains(&path) {
                     return Err(format!("patch touches '{path}' more than once"));
                 }
@@ -708,20 +722,31 @@ fn apply_patch_with_fs(patch_text: &str, fs_impl: &dyn PatchFs) -> Result<Value,
 /// rename/unlink syscall, a narrow TOCTOU window remains between the final
 /// read-compare check and the OS rename/remove operation.
 pub fn apply_patch_text(patch_text: &str) -> Result<Value, String> {
-    apply_patch_with_fs(patch_text, &RealPatchFs)
+    apply_patch_with_fs_opts(patch_text, &RealPatchFs, true)
+}
+
+pub fn apply_patch_text_with_options(
+    patch_text: &str,
+    allow_delete: bool,
+) -> Result<Value, String> {
+    apply_patch_with_fs_opts(patch_text, &RealPatchFs, allow_delete)
 }
 
 pub fn patch_tool_entries() -> Vec<ToolEntry> {
     vec![ToolEntry {
         name: "apply_patch".to_owned(),
         toolset: "fs".to_owned(),
-        description: "Apply a multi-file V4A patch (Add/Update/Delete) with staged rollback-safe commit and explicit partial-rollback reporting".to_owned(),
+        description: "Apply a multi-file V4A patch (Add/Update/Delete) with staged rollback-safe commit and explicit partial-rollback reporting. Deletes require allow_delete=true.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "patch": {
                     "type": "string",
                     "description": "Patch text framed by '*** Begin Patch' and '*** End Patch'"
+                },
+                "allow_delete": {
+                    "type": "boolean",
+                    "description": "Must be true to delete files (default false)"
                 }
             },
             "required": ["patch"]
@@ -731,7 +756,12 @@ pub fn patch_tool_entries() -> Vec<ToolEntry> {
                 .get("patch")
                 .and_then(Value::as_str)
                 .ok_or_else(|| "missing string 'patch'".to_owned())?;
-            Ok(apply_patch_text(patch)?.to_string())
+            let allow_delete = match args.get("allow_delete") {
+                Some(Value::Bool(b)) => *b,
+                Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),
+                _ => false,
+            };
+            Ok(apply_patch_text_with_options(patch, allow_delete)?.to_string())
         })),
     }]
 }
@@ -1357,6 +1387,23 @@ mod tests {
         assert_eq!(fs::read(&del1).unwrap(), concurrent);
         assert_eq!(fs::read(&del2).unwrap(), b"delete-two\n");
         assert!(no_tmp_leftovers(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_requires_allow_delete_true() {
+        let dir = temp_dir("allow-del");
+        let target = dir.join("bye.txt");
+        fs::write(&target, "goodbye\n").unwrap();
+        let patch = format!(
+            "*** Begin Patch\n*** Delete File: {}\n*** End Patch\n",
+            target.display()
+        );
+        let err = apply_patch_text_with_options(&patch, false).unwrap_err();
+        assert!(err.contains("allow_delete=true"), "got: {err}");
+        assert!(target.exists());
+        assert!(apply_patch_text_with_options(&patch, true).is_ok());
+        assert!(!target.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

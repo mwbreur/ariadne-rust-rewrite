@@ -26,10 +26,10 @@ use ariadne_know::{
 use ariadne_know::deep::{DeepConfig, DeepRecall, Pod};
 use ariadne_tools::{
     DeferredConfig, DesktopActionBudget, DesktopPerceiver, EnforcementCollector, MazeClient,
-    McpClient, SandboxLauncher, ToolEntry, ToolGate, ToolRegistry, WebsitePolicy,
-    desktop_tool_entries_full,
-    fs_tool_entries, maze_tool_entries, mcp_tool_entries_with_cache, patch_tool_entries,
-    shell_tool_entries_sandboxed, vision_tool_entries, web_tool_entries_with_policy,
+    McpClient, ReadUriResolver, SandboxLauncher, ToolEntry, ToolGate, ToolRegistry, WebsitePolicy,
+    desktop_tool_entries_full, fs_tool_entries_with_uri_resolver, maze_tool_entries,
+    mcp_tool_entries_with_cache, patch_tool_entries, shell_tool_entries_sandboxed,
+    vision_tool_entries, web_tool_entries_with_policy,
 };
 use serde_json::{Value, json};
 
@@ -695,14 +695,40 @@ pub struct DelegateSpawnCtx {
     pub subagents: SubagentStore,
 }
 
+const DEFAULT_CHILD_TOOLSETS: &[&str] = &["fs", "patch", "shell", "web", "skills", "vision"];
+
 /// Build the tool registry handed to children spawned at `depth` (parent = 0).
+/// Restricts children to `allowed_toolsets` (defaulting to safe core toolsets,
+/// excluding `cron`/`gateway`/`exec`/`mcp` unless explicitly requested).
 /// Children strictly below `delegation.max_depth` receive their own
 /// `delegate_task` pointing one level deeper; children at the ceiling get no
 /// delegation tool at all — the hard two-hop stop from the upstream contract.
-pub fn child_registry_at_depth(ctx: &Arc<DelegateSpawnCtx>, depth: u32) -> Arc<ToolRegistry> {
+#[cfg(test)]
+pub fn child_registry_at_depth(
+    ctx: &Arc<DelegateSpawnCtx>,
+    depth: u32,
+) -> Arc<ToolRegistry> {
+    child_registry_with_toolsets(ctx, depth, None)
+}
+
+pub fn child_registry_with_toolsets(
+    ctx: &Arc<DelegateSpawnCtx>,
+    depth: u32,
+    allowed_toolsets: Option<&[String]>,
+) -> Arc<ToolRegistry> {
     let mut reg = ToolRegistry::new();
     for entry in ctx.base_registry.all() {
-        reg.register(entry.clone());
+        let allowed = match allowed_toolsets {
+            Some(list) if !list.is_empty() => list
+                .iter()
+                .any(|t| t == "*" || t.eq_ignore_ascii_case(&entry.toolset)),
+            _ => DEFAULT_CHILD_TOOLSETS
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&entry.toolset)),
+        };
+        if allowed {
+            reg.register(entry.clone());
+        }
     }
     // Re-apply the parent's declarative tool gate at every hop so disabled or
     // mutating-policy tools can never be laundered through a descendant (#60).
@@ -728,7 +754,8 @@ fn make_delegate_tool(ctx: Arc<DelegateSpawnCtx>, depth: u32) -> ToolEntry {
             "properties": {
                 "goal": {"type": "string", "description": "Concrete task for a single subagent"},
                 "context": {"type": "string", "description": "Optional extra context or constraints"},
-                "max_iterations": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Max turns for child (default 12)"},
+                "max_iterations": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Max turns for child (default 12, max 50)"},
+                "toolsets": {"type": "array", "items": {"type": "string"}, "description": "Optional toolset allowlist for child (defaults to fs, patch, shell, web, skills, vision)"},
                 "tasks": {
                     "type": "array",
                     "maxItems": max_batch,
@@ -754,7 +781,21 @@ fn make_delegate_tool(ctx: Arc<DelegateSpawnCtx>, depth: u32) -> ToolEntry {
                     depth + 1
                 ));
             }
-            let child_registry = child_registry_at_depth(&ctx, depth + 1);
+            let requested_toolsets: Option<Vec<String>> = args
+                .get("toolsets")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                });
+            let child_registry = child_registry_with_toolsets(
+                &ctx,
+                depth + 1,
+                requested_toolsets.as_deref(),
+            );
             if let Some(arr) = args.get("tasks").and_then(Value::as_array)
                 && !arr.is_empty()
             {
@@ -1331,7 +1372,31 @@ pub fn build_registry_with_interrupt(
     interrupt: Arc<AtomicBool>,
 ) -> (Arc<ToolRegistry>, RuntimeInfo) {
     let mut reg = ToolRegistry::new();
-    for entry in fs_tool_entries() {
+    let skills_root_uri = home.skills();
+    let maze_url_uri = cfg.memory.mazemaker_url.clone();
+    let uri_resolver: ReadUriResolver = Arc::new(move |raw: &str| {
+        if let Some(name) = raw.strip_prefix("skill://") {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Some(Err("empty skill:// URI".to_owned()));
+            }
+            return Some(Catalogue::load_dir(&skills_root_uri).view(trimmed, None));
+        }
+        if let Some(id_str) = raw.strip_prefix("mem://") {
+            if maze_url_uri.trim().is_empty() {
+                return Some(Err("MazeMaker is not configured".to_owned()));
+            }
+            let Ok(id) = id_str.trim().parse::<u64>() else {
+                return Some(Err(format!("invalid mem:// id '{id_str}'")));
+            };
+            return Some(
+                MazeClient::new(&maze_url_uri)
+                    .and_then(|c| c.call_tool("mazemaker_get", json!({ "ids": [id] }))),
+            );
+        }
+        None
+    });
+    for entry in fs_tool_entries_with_uri_resolver(Some(uri_resolver)) {
         reg.register(entry);
     }
     for entry in patch_tool_entries() {
@@ -1668,9 +1733,11 @@ pub fn build_agent_with_interrupt(
         let tcfg = TriggerConfig { shift_deep_per_turn: cfg.memory.deep.shift_deep_per_turn, ..Default::default() };
         let tracker = Arc::new(Mutex::new(TurnTriggerTracker::new(tcfg)));
         let anchor = Arc::new(Mutex::new(String::new()));
+        let in_window: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
         let deep_r = Arc::clone(deep_ref);
         let tracker_w = Arc::clone(&tracker);
         let anchor_w = Arc::clone(&anchor);
+        let in_window_w = Arc::clone(&in_window);
         agent.set_recall_hook(Box::new(move |prompt: &str| {
             let trimmed = prompt.trim();
             if trimmed.chars().count() < 12 {
@@ -1698,9 +1765,21 @@ pub fn build_agent_with_interrupt(
             // #95 turn-start wait: the deep job runs on its own thread (the pod's room, not the
             // turn's); what lands within the patience rides inline here, otherwise it rides late().
             let block = {
+                let seen_ids = in_window_w
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
                 let mut g = deep_r.lock().unwrap_or_else(|p| p.into_inner());
-                g.turn_start(&query, &HashSet::new(), &[], Some(Arc::clone(&intr_w)))
-                    .map(|r| r.block)
+                g.turn_start(&query, &seen_ids, &[], Some(Arc::clone(&intr_w)))
+                    .map(|r| {
+                        if !r.ids.is_empty() {
+                            let mut w = in_window_w.lock().unwrap_or_else(|p| p.into_inner());
+                            for id in r.ids {
+                                w.insert(id);
+                            }
+                        }
+                        r.block
+                    })
                     .filter(|b| !b.trim().is_empty())
             };
             // #88: standing_memory notices ride ahead of the recall, router-style (upstream f213e3e).
@@ -1913,49 +1992,11 @@ fn fabric_grants(
     workspace: &Path,
     child_toolsets: Option<&[String]>,
 ) -> Vec<CapabilityGrant> {
-    let ws_str = workspace.display().to_string();
-    let mut grants = if cfg.execution.fabric.grants.is_empty() {
-        let mut g = vec![CapabilityGrant {
-            capability: "fs.read".to_owned(),
-            scope: ws_str.clone(),
-            issuer: "local_policy".to_owned(),
-            budget: 512,
-            expires_unix: 0,
-        }];
-        if !cfg.tools.read_only {
-            g.push(CapabilityGrant {
-                capability: "fs.write".to_owned(),
-                scope: ws_str.clone(),
-                issuer: "local_policy".to_owned(),
-                budget: 256,
-                expires_unix: 0,
-            });
-            g.push(CapabilityGrant {
-                capability: "process.spawn".to_owned(),
-                scope: ws_str.clone(),
-                issuer: "local_policy".to_owned(),
-                budget: 256,
-                expires_unix: 0,
-            });
-            g.push(CapabilityGrant {
-                capability: "ext.write".to_owned(),
-                scope: "*".to_owned(),
-                issuer: "local_policy".to_owned(),
-                budget: 128,
-                expires_unix: 0,
-            });
-        }
-        g.push(CapabilityGrant {
-            capability: "net.read".to_owned(),
-            scope: "*".to_owned(),
-            issuer: "local_policy".to_owned(),
-            budget: 128,
-            expires_unix: 0,
-        });
-        g
-    } else {
-        grants_from_config(&cfg.execution.fabric.grants, workspace)
-    };
+    // Fail closed: an empty grants list mints zero capabilities (RC-0.3.0 parity).
+    if cfg.execution.fabric.grants.is_empty() {
+        return Vec::new();
+    }
+    let mut grants = grants_from_config(&cfg.execution.fabric.grants, workspace);
     if let Some(allowed) = child_toolsets {
         grants = narrow_child_grants(&grants, &[], allowed, workspace);
     }
@@ -3474,14 +3515,14 @@ mod tests {
         // an allowed tool, and a tripwire-vetoed tool.
         let entry = |name: &str| ToolEntry {
             name: name.to_owned(),
-            toolset: "test".to_owned(),
+            toolset: "fs".to_owned(),
             description: String::new(),
             parameters: json!({}),
             handler: None,
         };
         let vetoed = ToolEntry {
             name: "dangerous_tool".to_owned(),
-            toolset: "test".to_owned(),
+            toolset: "fs".to_owned(),
             description: String::new(),
             parameters: json!({}),
             handler: Some(Arc::new(|_args: &Value| -> Result<String, String> {
@@ -3492,6 +3533,13 @@ mod tests {
         base.register(entry("run_terminal"));
         base.register(entry("write_file"));
         base.register(entry("web_fetch"));
+        base.register(ToolEntry {
+            name: "cron_create".to_owned(),
+            toolset: "cron".to_owned(),
+            description: String::new(),
+            parameters: json!({}),
+            handler: None,
+        });
         let mut eng = TripwireEngine::new();
         eng.add_rule(ariadne_know::TripwireRule {
             id: "veto-danger".to_owned(),
@@ -3529,6 +3577,7 @@ mod tests {
             assert!(reg.get("write_file").is_none(), "read-only policy leaked at depth {depth}");
             assert!(reg.get("web_fetch").is_some(), "allowed tool missing at depth {depth}");
             assert!(reg.get("dangerous_tool").is_some());
+            assert!(reg.get("cron_create").is_none(), "cron tool leaked into default child registry at depth {depth}");
         }
         // Depth ceiling still applies on top of the gate.
         assert!(child_registry_at_depth(&ctx, 1).get("delegate_task").is_some());
