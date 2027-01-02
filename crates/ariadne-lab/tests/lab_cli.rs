@@ -266,3 +266,56 @@ fn usage_errors_and_missing_corpus_exit_cleanly() {
 
     fs::remove_dir_all(&home).unwrap();
 }
+
+#[test]
+fn derive_publish_seeds_run_from_journal_end_to_end() {
+    let home = temp_dir("derive-home");
+    let repo = temp_repo("derive-repo");
+    let src_jdir = home.join("source-journal");
+    fs::create_dir_all(&src_jdir).unwrap();
+    let mut journal = ariadne_exec::Journal::open(&src_jdir).unwrap();
+    let fail = journal
+        .append(
+            "t-seed",
+            ariadne_exec::JournalEntryKind::TaskCheckFailed {
+                verification_id: "t-seed:v".to_owned(),
+                criterion: "task:all_committed".to_owned(),
+                evidence: "node failed".to_owned(),
+                verifier: "task_criteria".to_owned(),
+            },
+            ariadne_exec::Durability::Sync,
+        )
+        .unwrap();
+    drop(journal);
+
+    assert_eq!(
+        run_lab(&args(&["derive", "--journal", src_jdir.to_str().unwrap(), "--publish"]), &home),
+        0
+    );
+
+    let proposed = ariadne_lab::derive::load_proposed_experiments(&src_jdir).unwrap();
+    assert_eq!(proposed.len(), 1);
+    assert_eq!(proposed[0].cited_seqs, vec![fail.seq]);
+
+    assert_eq!(
+        run_lab(
+            &args(&[
+                "run",
+                "--from-journal",
+                src_jdir.to_str().unwrap(),
+                "--seed-cmd",
+                "true",
+                "--repo",
+                repo.to_str().unwrap(),
+                "--name",
+                "derived-exp",
+            ]),
+            &home,
+        ),
+        0
+    );
+    assert_eq!(run_lab(&args(&["score", "derived-exp"]), &home), 0);
+
+    fs::remove_dir_all(&home).unwrap();
+    fs::remove_dir_all(&repo).unwrap();
+}

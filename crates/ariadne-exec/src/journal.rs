@@ -127,6 +127,15 @@ pub enum JournalEntryKind {
         state: String,
         graph_digest: String,
     },
+    /// A derived bottleneck hypothesis published as a durable lab experiment seed (W17 §8, #118).
+    ExperimentProposed {
+        experiment_id: String,
+        signature: String,
+        pattern: String,
+        cited_seqs: Vec<u64>,
+        task_ids: Vec<String>,
+        suggestion: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

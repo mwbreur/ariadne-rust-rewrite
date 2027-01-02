@@ -130,7 +130,7 @@ The upstream `RC-0.3.0` branch now documents W17 as implemented and verified. It
 
 **Documented deviations (compatibility rationale):**
 1. ~~Synchronous verified-outcome ingest~~ **Resolved by #117**: ingestion now runs on a dedicated consumer thread behind a bounded, drop-on-full queue sink (`ariadne-learn::task_outcome::VerifiedOutcomeSink`, capacity 64); the agent thread only does an O(1) `try_send`, so ledger IO never lands in the tool round. Push-only invariant (I9) still holds — only the producer side calls in, the consumer never pulls from the agent.
-2. `ariadne lab derive` prints seq-cited hypotheses but does **not** journal them as `ExperimentProposed` WAL events (upstream §8 publishes experiment events). The fold itself is upstream-equivalent; the publication channel is tracked as a follow-up issue.
+2. ~~No `ExperimentProposed` WAL publication from derive~~ **Resolved by #118**: `ariadne lab derive --journal <dir> --publish [--out-journal <dir>]` durably journals `JournalEntryKind::ExperimentProposed` events (idempotent per `(signature, cited_seqs)`, refuses tampered/blocked journals), and `ariadne lab run --from-journal <dir> --seed-cmd <prog>` consumes them as candidate seeds.
 3. The criterion grammar is the shell-free subset of upstream's evaluator (documented in `verifier.rs`); free-form shell criteria are rejected at parse time rather than evaluated.
 
 ## 8. Moving RC-0.3.0 Baseline Notes

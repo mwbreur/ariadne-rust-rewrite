@@ -76,6 +76,8 @@ pub fn help_text() -> String {
      USAGE:\n\
      \x20   ariadne lab list\n\
      \x20   ariadne lab run [flags] <corpus.json>\n\
+     \x20   ariadne lab run [flags] --from-journal <dir> --seed-cmd <prog> [--seed-arg <arg>...]\n\
+     \x20   ariadne lab derive --journal <dir> [--publish] [--out-journal <dir>]\n\
      \x20   ariadne lab score <experiment>\n\
      \x20   ariadne lab promote <experiment> <candidate> [--min-score F]\n\
      \x20   ariadne lab rollback <experiment>\n\
@@ -85,7 +87,10 @@ pub fn help_text() -> String {
      \x20   --repo PATH        git repository to experiment on (default: current directory)\n\
      \x20   --rev REF          revision each worktree checks out (default: HEAD)\n\
      \x20   --timeout SECS     per-candidate wall-clock cap (default: 300)\n\
-     \x20   --name EXP         experiment name override (default: corpus file stem)\n\
+     \x20   --name EXP         experiment name override (default: corpus file stem or 'derived')\n\
+     \x20   --from-journal DIR seed candidates from ExperimentProposed events in DIR\n\
+     \x20   --seed-cmd CMD     command program run for each seeded candidate\n\
+     \x20   --seed-arg ARG     repeatable argument passed to --seed-cmd\n\
      \n\
      GATES:\n\
      \x20   promote requires a journal verdict of Clean, the candidate's own\n\
@@ -120,9 +125,12 @@ fn dispatch(args: &[String], home: &Path) -> Result<i32, LabError> {
 }
 
 /// `ariadne lab derive` — fold verified journaled bottlenecks into seq-cited
-/// hypotheses (W17 #94 Phase 5). Pure fold over journal bytes; nothing cached.
+/// hypotheses (W17 #94 Phase 5). With `--publish`, durably appends
+/// `ExperimentProposed` WAL events (W17 #118).
 fn cmd_derive(rest: &[String], _home: &Path) -> Result<i32, LabError> {
     let mut journal: Option<PathBuf> = None;
+    let mut out_journal: Option<PathBuf> = None;
+    let mut publish = false;
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -134,11 +142,47 @@ fn cmd_derive(rest: &[String], _home: &Path) -> Result<i32, LabError> {
                 ));
                 i += 2;
             }
+            "--out-journal" => {
+                out_journal = Some(PathBuf::from(rest.get(i + 1).ok_or_else(|| {
+                    LabError::Usage("--out-journal needs a directory".to_owned())
+                })?));
+                i += 2;
+            }
+            "--publish" => {
+                publish = true;
+                i += 1;
+            }
             other => return Err(LabError::Usage(format!("unknown derive argument '{other}'"))),
         }
     }
     let journal =
         journal.ok_or_else(|| LabError::Usage("derive needs --journal <dir>".to_owned()))?;
+    if publish {
+        let target = out_journal.as_deref().unwrap_or(&journal);
+        let proposed = crate::derive::derive_and_publish(&journal, target)?;
+        if proposed.is_empty() {
+            println!("no journaled bottlenecks found in {}", journal.display());
+            return Ok(0);
+        }
+        for p in &proposed {
+            let cites: Vec<String> = p.cited_seqs.iter().map(u64::to_string).collect();
+            println!(
+                "- [{}] {} (event seq {}, {})",
+                p.signature,
+                p.pattern,
+                p.seq,
+                p.experiment_id
+            );
+            println!("  tasks: {} | cited seqs: {}", p.task_ids.join(", "), cites.join(", "));
+            println!("  suggestion: {}", p.suggestion);
+        }
+        println!(
+            "published {} ExperimentProposed event(s) to {}",
+            proposed.len(),
+            target.display()
+        );
+        return Ok(0);
+    }
     let hypotheses = crate::derive::derive(&journal)?;
     if hypotheses.is_empty() {
         println!("no journaled bottlenecks found in {}", journal.display());
@@ -200,7 +244,10 @@ fn cmd_list(home: &Path) -> Result<i32, LabError> {
 }
 
 struct RunFlags {
-    corpus: PathBuf,
+    corpus: Option<PathBuf>,
+    from_journal: Option<PathBuf>,
+    seed_cmd: Option<String>,
+    seed_args: Vec<String>,
     repo: PathBuf,
     rev: String,
     timeout: Duration,
@@ -216,6 +263,9 @@ fn next_value<'a>(rest: &'a [String], i: &mut usize, flag: &str) -> Result<&'a s
 
 fn parse_run_flags(rest: &[String]) -> Result<RunFlags, LabError> {
     let mut corpus = None;
+    let mut from_journal = None;
+    let mut seed_cmd = None;
+    let mut seed_args = Vec::new();
     let mut repo = std::env::current_dir().map_err(|source| LabError::Io {
         context: "current directory".to_string(),
         source,
@@ -229,6 +279,11 @@ fn parse_run_flags(rest: &[String]) -> Result<RunFlags, LabError> {
         match rest[i].as_str() {
             "--repo" => repo = PathBuf::from(next_value(rest, &mut i, "--repo")?),
             "--rev" => rev = next_value(rest, &mut i, "--rev")?.to_string(),
+            "--from-journal" => {
+                from_journal = Some(PathBuf::from(next_value(rest, &mut i, "--from-journal")?));
+            }
+            "--seed-cmd" => seed_cmd = Some(next_value(rest, &mut i, "--seed-cmd")?.to_string()),
+            "--seed-arg" => seed_args.push(next_value(rest, &mut i, "--seed-arg")?.to_string()),
             "--timeout" => {
                 let raw = next_value(rest, &mut i, "--timeout")?;
                 let secs: u64 = raw.parse().map_err(|_| {
@@ -254,9 +309,21 @@ fn parse_run_flags(rest: &[String]) -> Result<RunFlags, LabError> {
         i += 1;
     }
 
-    let corpus = corpus.ok_or_else(|| LabError::Usage("run needs a corpus JSON file".into()))?;
+    if corpus.is_some() && from_journal.is_some() {
+        return Err(LabError::Usage(
+            "pass either a corpus JSON file or --from-journal, not both".into(),
+        ));
+    }
+    if corpus.is_none() && from_journal.is_none() {
+        return Err(LabError::Usage(
+            "run needs a corpus JSON file or --from-journal <dir>".into(),
+        ));
+    }
     Ok(RunFlags {
         corpus,
+        from_journal,
+        seed_cmd,
+        seed_args,
         repo,
         rev,
         timeout,
@@ -266,17 +333,47 @@ fn parse_run_flags(rest: &[String]) -> Result<RunFlags, LabError> {
 
 fn cmd_run(rest: &[String], home: &Path) -> Result<i32, LabError> {
     let flags = parse_run_flags(rest)?;
-    let corpus = corpus::load_corpus(&flags.corpus)?;
-    let exp = match flags.name {
-        Some(n) => n,
-        None => flags
-            .corpus
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(str::to_string)
-            .ok_or_else(|| {
-                LabError::Usage("corpus file name is not valid UTF-8; pass --name".into())
-            })?,
+    let (corpus, exp) = if let Some(from_journal) = flags.from_journal {
+        let report = Journal::verify_and_recover(&from_journal)?;
+        if let RecoveryStatus::BlockedForOperator { reason } = report.status {
+            return Err(LabError::State(format!(
+                "seed journal blocked for operator: {reason} — run refused"
+            )));
+        }
+        let proposed = derive::load_proposed_experiments(&from_journal)?;
+        if proposed.is_empty() {
+            return Err(LabError::State(format!(
+                "no ExperimentProposed events in {}",
+                from_journal.display()
+            )));
+        }
+        let raw_cmd = flags.seed_cmd.ok_or_else(|| {
+            LabError::Usage("--from-journal requires --seed-cmd <program>".into())
+        })?;
+        let command = if flags.seed_args.is_empty() {
+            raw_cmd.split_whitespace().map(str::to_string).collect()
+        } else {
+            let mut v = vec![raw_cmd];
+            v.extend(flags.seed_args);
+            v
+        };
+        let candidates = derive::proposed_to_candidate_seeds(&proposed, &command)?;
+        let exp = flags.name.unwrap_or_else(|| "derived".to_string());
+        (corpus::Corpus { candidates }, exp)
+    } else {
+        let corpus_path = flags.corpus.expect("validated by parse_run_flags");
+        let corpus = corpus::load_corpus(&corpus_path)?;
+        let exp = match flags.name {
+            Some(n) => n,
+            None => corpus_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    LabError::Usage("corpus file name is not valid UTF-8; pass --name".into())
+                })?,
+        };
+        (corpus, exp)
     };
     require_id("experiment name", &exp)?;
 
